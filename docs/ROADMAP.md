@@ -5,7 +5,7 @@ Implementation is divided into five incremental stages. Whenever protocol behavi
 ## Stage 1 — Protocol Skeleton, PKCE Sign-In, and Roster
 - TypeScript project setup and ConnectRPC framing using `1.17+` protobuf definitions.
 - Self-hosted PKCE browser sign-in (**Mode A** default: `/auth/use-mc-auth-sot`, `/loginDeepControl`, `/auth/poll`, `/oauth/token` with 60s rotation grace window, `/auth/logout`; optional Mode B OIDC/JWKS), `/updates/*` `204` neutralization, and `DashboardService/GetMe` + `GetTeams`.
-- Safe idle ConnectRPC stubs for the desktop app's bundled `local-exec-daemon` (`RegisterSandMachine`, `IssueGrokBotUserComputerCredential`, `WatchGrokBotUserComputerRequests`, `PollGrokBotUserComputerRequests`, `WithdrawGrokBotUserComputerPresence`, `ReportGrokBotUserComputerStop`).
+- Safe idle ConnectRPC stubs for background client streams and out-of-scope read-only UI tabs: `GrokBotService/WatchSandBoxMigration` (held open quietly), `local-exec-daemon` (`RegisterSandMachine`, `IssueGrokBotUserComputerCredential`, `WatchGrokBotUserComputerRequests`, `PollGrokBotUserComputerRequests`, `WithdrawGrokBotUserComputerPresence`, `ReportGrokBotUserComputerStop`), and empty proto3 `{}` responses for pruned read-only queries (`ListGrokBotAgentTasks`, `ListGrokBotConnections`, `ListGrokBotThirdPartyConnections`, `GetGrokBotAgentPlugins`, `ListGrokBotMcpTools`).
 - SQLite storage for accounts, agents, rooms, runtime settings, and ordered transcript entries (`seq DESC` pagination, `clientNonce` echo deduplication, and `GrokBotAgentLiveState` TTL renewals).
 - `WatchGrokBotTranscripts` multiplexed stream and basic roster/room CRUD.
 
@@ -24,5 +24,5 @@ Implementation is divided into five incremental stages. Whenever protocol behavi
 
 ## Stage 5 — Multi-Bot Rooms, Memory Synthesis, Automations, and Packaging
 - Multi-bot `GroupChatOrchestrator` (`@mention` routing and chain limits).
-- Two-stage background `MemorySynthesisService` and server-side `Automation` scheduler.
+- Two-stage background `MemorySynthesisService`, side-panel queries (`ListGrokBotUserBotMemories`, files, skills, subagents), and server-side `Automation` scheduler.
 - Interactive cards (forms, widgets, drafts, approvals), FTS search, optional STT/TTS forwarding, and standalone Docker images.

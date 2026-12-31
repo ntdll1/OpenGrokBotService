@@ -114,7 +114,15 @@ When `PUBLIC_BASE_URL` is an `https://` FQDN (non-IP hostname with ≥3 labels n
 2. `GET /.well-known/jwks.json` serves the server's ES256 (`P-256`) public key (`use: "sig"`, `alg: "ES256"`, `kid`).
 3. `GET /auth/poll` returns `{ xaiAccessToken, xaiRefreshToken, xaiAccessTokenExpiresAt, xaiIssuer }` where the JWT carries `iss: PUBLIC_BASE_URL`, `aud: "opengrokbot"`, `sub: "<userId>"`, and `exp`.
 4. **Refresh Endpoint Behavior (`xai-identity-auth.cjs` `Kn()` / `Ir()`):**
-   - When `xaiTokenRelay: false` (recommended for Mode B), refresh requests use standard `application/x-www-form-urlencoded` at `POST /oauth2/token` (`grant_type=refresh_token&refresh_token=...&client_id=opengrokbot`).
+   - When `xaiTokenRelay: false` (recommended for Mode B), refresh requests use standard `application/x-www-form-urlencoded` at `POST /oauth2/token` (`grant_type=refresh_token&refresh_token=...&client_id=opengrokbot`). Verified against `xai-identity-auth.cjs` (`Nt()`), the response MUST be `HTTP 200 OK` (no `3xx` redirects) and MUST include `"token_type": "Bearer"`:
+     ```json
+     {
+       "access_token": "<new_jwt>",
+       "refresh_token": "<new_refresh_token>",
+       "token_type": "Bearer",
+       "expires_in": 3600
+     }
+     ```
    - When `xaiTokenRelay: true`, refresh requests hit `POST /auth/xai-browser-session/oauth2/token` with JSON body `{"form": "grant_type=refresh_token&refresh_token=...&client_id=opengrokbot"}` **and** attach the old (potentially expired) `Authorization: Bearer <old_jwt>` header; the server MUST exempt that route from `exp` rejection on the Bearer header and authenticate using `refresh_token` (with the same 60-second rotation grace window).
 
 ---

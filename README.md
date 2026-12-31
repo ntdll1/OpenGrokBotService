@@ -35,12 +35,17 @@ Instead of Cursor's proprietary `InferenceService`, `OpenGrokBotService` support
 docker run -d \
   --name grokbot-sand \
   --shm-size=2g \
-  -p 127.0.0.1:1337:1337 -p 127.0.0.1:6080:6080 \
+  -p 127.0.0.1:1337:1337 \
+  -p 127.0.0.1:1340:1340 \
+  -p 127.0.0.1:6080:6080 \
+  -p 127.0.0.1:6081:6081 \
   -e SAND_DISABLE_TELEMETRY=1 \
   -e SAND_BOX_AUTO_UPDATE=0 \
+  -e SAND_GATEWAY_BIND_HOST=0.0.0.0 \
+  -e SAND_GATEWAY_TOKEN=change-me-gateway-token \
   public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest
 ```
-*(Official images default `/exec-daemon` to `--auth-token local`. Never expose `:1337` or `:6080` on a public interface: bind to `127.0.0.1`, a WireGuard/private VLAN IP, or override `--auth-token` with a high-entropy secret matched by `SANDBOX_EXEC_TOKEN`.)*
+*(Official images default `/exec-daemon` (`:1337`) to `--auth-token local`, while `:1340` (`sand-host` desktop window status) requires an explicit `SAND_GATEWAY_TOKEN` whenever `SAND_GATEWAY_BIND_HOST=0.0.0.0` is set. Never expose `1337`, `1340`, `6080`, or `6081` on a public interface: bind to `127.0.0.1`, a WireGuard/private VLAN IP, and override `--auth-token` / `SAND_GATEWAY_TOKEN` across hosts.)*
 
 ### 2. Start `OpenGrokBotService`
 
@@ -59,7 +64,10 @@ docker run -d \
   -e OPENAI_MODEL=gpt-4.1 \
   -e SANDBOX_EXEC_URL=http://10.0.0.20:1337 \
   -e SANDBOX_EXEC_TOKEN=local \
+  -e SANDBOX_GATEWAY_URL=http://10.0.0.20:1340 \
+  -e SANDBOX_GATEWAY_TOKEN=change-me-gateway-token \
   -e SANDBOX_VNC_URL=http://10.0.0.20:6080 \
+  -e SANDBOX_FORK_VNC_URL=http://10.0.0.20:6081 \
   open-grokbot-service:latest
 ```
 

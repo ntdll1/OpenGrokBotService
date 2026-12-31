@@ -24,22 +24,23 @@ Because `OpenGrokBotService` (Host A) and `sand` (Host B) share no filesystem:
 ### 1.4 `EnsureSandBox` and Same-Origin VNC / Box-Gateway Reverse Proxy
 Verified against `main-app.cjs` (`cle()`, `iot()`, `bPn()`, `Kit()`, `offset 2108150–2210500`) and `node-agent-coordinator/main.cjs` (`fg()`, `xv()`, `mg()`, `offset 472200–474200`):
 
-1. **Mandatory `network_token`, Primary `?path=`, and Forked Window (`mg()`) Contract:**
-   - Even when agents use `harness: "temporal"`, the desktop coordinator queries `EnsureSandBoxResponse.gateway_url` for live virtual-desktop window metadata (`getForeverBoxStatus`, `ensureForeverBox`, and `/events` `forever-box` channel, which remain active on `:1340` in official `sand` images).
+1. **Container `:1340` / `:6081` Setup and Mandatory `EnsureSandBoxResponse` Fields:**
+   - Even when agents use `harness: "temporal"`, the desktop coordinator queries `EnsureSandBoxResponse.gateway_url` for live virtual-desktop window metadata (`getForeverBoxStatus`, `ensureForeverBox`, and `/events` `forever-box` channel on `:1340`).
+   - Verified against `/opt/sand/sand-host/host-main.cjs` (`CNn()`), `sand-host:1340` defaults to `127.0.0.1` inside the container and generates a random 32-byte token when bound to `0.0.0.0` unless `SAND_GATEWAY_TOKEN` is set. Therefore, `sand` workers start with `-e SAND_GATEWAY_BIND_HOST=0.0.0.0 -e SAND_GATEWAY_TOKEN=<secret>` and expose `1337`, `1340`, `6080`, and `6081` only on loopback or a private backend network.
    - `iot()` disables `vncProxy` unless `EnsureSandBoxResponse` returns non-empty `network_token`, `vnc_url`, `fork_vnc_base_url`, and `gateway_url`.
    - For the primary `:6080` desktop, `xv()` uses `vnc_url` verbatim, whereas `bPn(vncUrl)` and noVNC resolve `?path=` relative to **`url.origin` root**.
-   - Crucially, for `:6081` forked Chromium windows, `mg()` in `node-agent-coordinator/main.cjs` constructs `${forkBaseUrl}/vnc.html?network_token=<token>&...&path=websockify%3Ftoken%3D<windowIndex>%26network_token%3D<token>`, which noVNC resolves to **root `ws(s)://${PUBLIC_BASE_URL}/websockify?token=<windowIndex>&network_token=<token>`**.
+   - For `:6081` forked Chromium windows, `mg()` in `node-agent-coordinator/main.cjs` constructs `${forkBaseUrl}/vnc.html?network_token=<token>&...&path=websockify%3Ftoken%3D<windowIndex>%26network_token%3D<token>`, which noVNC resolves to **root `ws(s)://${PUBLIC_BASE_URL}/websockify?token=<windowIndex>&network_token=<token>`**.
    - Therefore, `EnsureSandBoxResponse` mints a short-lived HMAC-signed `network_token` binding `{ userId, workerId, exp }` and returns:
      - `networkToken`: `<signed_worker_token>`
      - `vncUrl`: `${PUBLIC_BASE_URL}/box-vnc/<worker_id>/vnc.html?path=box-vnc/<worker_id>/websockify&network_token=<signed_worker_token>`
      - `forkVncBaseUrl`: `${PUBLIC_BASE_URL}/box-fork-vnc/<worker_id>`
      - `gatewayUrl`: `${PUBLIC_BASE_URL}/box-gateway/<worker_id>`
-2. **Worker-Bound Routing Across HTTP & WebSocket Endpoints:**
-   - `OpenGrokBotService` authenticates `?network_token=` (highest priority on navigation/WS), `x-anyrun-network-token`, or `Authorization: Bearer`, verifies `exp` and `userId`, and routes:
-     - `/box-gateway/<worker_id>/*` -> `<worker_ip>:1340` (`token.workerId === <worker_id>`, restricted to box screen/window status & SSE `/events`);
-     - `/box-vnc/<worker_id>/*` -> `<worker_ip>:6080` (`token.workerId === <worker_id>`);
-     - `/box-fork-vnc/<worker_id>/*` -> `<worker_ip>:6081` (`token.workerId === <worker_id>`);
-     - Root `WS /websockify` -> resolves target `<worker_ip>` directly from `network_token.workerId`, forwarding to `:6081/websockify?token=<windowIndex>` when `?token=` is present and `:6080/websockify` otherwise.
+2. **Auth Precedence and `Kit()` Host-Cache Immunity Across HTTP & WebSocket Endpoints:**
+   - In `main-app.cjs` (`Kit()`), relative noVNC ES module/CSS subresources (`GET /box-vnc/<worker_A>/app/ui.js`) carry no `?network_token=` query string; instead, `Kit()` injects a single host-scoped `x-anyrun-network-token` header (which may reference `worker_B` if the user switched between two workers on the same `PUBLIC_BASE_URL` host) alongside `Authorization: Bearer <user_jwt>`.
+   - To avoid false `403` errors on static subresources while maintaining strict tenant/worker isolation:
+     - **Path-Prefixed Routes (`/box-vnc/<worker_id>/*`, `/box-fork-vnc/<worker_id>/*`, `/box-gateway/<worker_id>/*`):** If `?network_token=` is present in the URL query, verify `query_token.workerId === <worker_id>` and `query_token.userId`. If `?network_token=` is absent, authenticate `userId` from `Authorization: Bearer <user_jwt>` or `x-anyrun-network-token` and verify that **`userId` is authorized to access `<worker_id>`** named in the URL path.
+     - **Gateway Header Rewriting (`/box-gateway/<worker_id>/*` -> `<worker_ip>:1340`):** Verified against `host-main.cjs` (`IZo()`, `kZo()`, `YBt()`), `OpenGrokBotService` strips any incoming `Origin` header (which `:1340` rejects with `403`) and overwrites `Authorization: Bearer ${SANDBOX_GATEWAY_TOKEN}` so `:1340` authenticates cleanly without leaking the user's control-plane JWT into the container.
+     - **Pathless Root `WS /websockify`:** Because `vnc_url` and `mg()` always embed that window's exact `?network_token=` in the WebSocket query string, `OpenGrokBotService` resolves `<worker_ip>` directly from `query_token.workerId`, forwarding to `:6081/websockify?token=<windowIndex>` when `?token=` is present and `:6080/websockify` otherwise.
 
 ---
 

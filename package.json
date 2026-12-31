@@ -1,0 +1,30 @@
+{
+  "name": "open-grokbot-service",
+  "version": "0.1.0-alpha.0",
+  "description": "Self-hosted reconstruction of GrokBotService for unmodified Grok Bot 1.17+ desktop clients and sand workers",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "extract:core": "node tools/extract-e4c9fc7.mjs",
+    "extract:protos": "node tools/extract-117-protos.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --experimental-transform-types --test test/*.test.ts",
+    "start": "node --experimental-transform-types src/ogbs/index.ts"
+  },
+  "dependencies": {
+    "@bufbuild/protobuf": "^1.10.0",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "esprima": "^4.0.1",
+    "piscina": "^4.9.3",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "@types/ws": "^8.5.14",
+    "typescript": "^5.8.3"
+  }
+}

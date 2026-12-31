@@ -77,28 +77,28 @@ For every ACP session (regardless of whether `ACP_STEERING_ENABLED` is `true` or
    - Before making any HTTP call, the script checks the requested tool against the exact per-CLI `ogbs` MCP allowlist (see **§5.1**).
    - Any non-`ogbs` host tool is **denied immediately in-process** (with `exit 2` / explicit `deny` JSON on any parse error), guaranteeing that transient loopback latency or server GC pauses can never fail-open onto Host A.
 2. **Phase 2 — Step-Epoch Lease (`PENDING -> LEASED -> COMMITTED`) Drain Request:**
-   - Only when `ACP_STEERING_ENABLED=true` (and Phase 1 passed on `PreToolUse`), the script posts `{ ogbsSessionId, cli, event, toolName, toolUseId, generationId }` (extracting `tool_use_id` / `toolCall.id` and Cursor's `generation_id` when present) to `POST http://127.0.0.1:<internal_port>/internal/acp-steer/drain` (falling back to `{}` if unreachable so allowed sandbox tools still proceed).
-   - To prevent parallel tool-batch races without relying on wall-clock timers—and without deadlocking when the model immediately emits a new valid tool call on the next step with zero intermediate text/thought chunks—`OpenGrokBotService` tracks a monotonic **`step_epoch`** per active turn alongside open ACP `tool_call` IDs:
-     - Incoming mid-turn user messages are immediately persisted + echoed on `WatchGrokBotTranscripts` (`clientNonce`) and queued with `{ steer_id, status: "PENDING", leased_epoch: null, leased_batch_tool_ids: Set, text_delivered: false }`.
-     - The first mutating `PreToolUse` transitions `PENDING -> LEASED` (`leased_epoch = current_step_epoch`, snapshotting currently announced unsettled ACP `toolCallId`s plus the triggering `toolUseId` into `leased_batch_tool_ids`) and sets `text_delivered = true` on Claude/Codex/Cursor (`text_delivered = false` on `agy`, where `PreInvocation` injects the user step).
-     - Every subsequent mutating `PreToolUse` arriving in the **same `leased_epoch`** **also returns `deny`** with a short notice (`"Skipped due to new user message above"`) without duplicating `<user_query>`.
-     - **Deterministic `step_epoch` Advancement Signals (Zero-Text Pure-Tool Safe):** Once `leased_epoch` is active, `current_step_epoch` increments (and transitions all `LEASED` items with `text_delivered === true` to `COMMITTED`) as soon as **any** of the following next-inference signals occurs:
+   - Only when `ACP_STEERING_ENABLED=true` (and Phase 1 passed on `PreToolUse`), the script posts `{ ogbsSessionId, cli, event, toolName }` to `POST http://127.0.0.1:<internal_port>/internal/acp-steer/drain` (falling back to `{}` if unreachable so allowed sandbox tools still proceed).
+   - To prevent parallel tool-batch races without relying on wall-clock timers—and without tracking `toolUseId` sets (which fail when a CLI such as `cursor-agent` `inCallOrder` dispatches `preToolUse` serially within a single LLM step)—`OpenGrokBotService` tracks a monotonic **`step_epoch`** advanced strictly by **true LLM inference-step boundary signals**:
+     - Incoming mid-turn user messages are immediately persisted + echoed on `WatchGrokBotTranscripts` (`clientNonce`) and queued with `{ steer_id, status: "PENDING", leased_epoch: null, text_delivered: false }`.
+     - The first mutating `PreToolUse` transitions `PENDING -> LEASED` (`leased_epoch = current_step_epoch`) and sets `text_delivered = true` on Claude/Codex/Cursor (`text_delivered = false` on `agy`, where `PreInvocation` injects the user step).
+     - Every subsequent mutating `PreToolUse` arriving in the **same `leased_epoch`** **also returns `deny`** with a short notice (`"Skipped due to new user message above. Output a brief text acknowledgement before calling tools."`) without duplicating `<user_query>`.
+     - **True Model-Inference Boundary Signals Advancing `step_epoch`:** Once `leased_epoch` is active, `current_step_epoch` increments (and transitions all `LEASED` items with `text_delivered === true` to `COMMITTED`) only when **any** of the following step-boundary signals fires:
        1. `PreInvocation` hook (`agy`);
        2. ACP `session/update` `usage_update` notification (emitted at each new LLM inference round-trip in `claude-agent-acp` and `codex-acp` even on zero-text pure-`tool_use` responses, and never emitted mid-batch);
-       3. `afterAgentResponse` hook or a new `generation_id` in `preToolUse` stdin (`cursor-agent`);
-       4. First `agent_message_chunk` or `agent_thought_chunk` after tool activity; or
-       5. A new ACP `tool_call` / `PreToolUse` whose `toolUseId` is outside `leased_batch_tool_ids` after all tool calls in `leased_batch_tool_ids` have settled (via `PreToolUse` `deny` or `tool_call_update` completion).
+       3. `afterAgentThought` or `afterAgentResponse` hook (`cursor-agent`; note that Cursor's `generation_id` is turn-scoped `@anysphere/agent/turnId` and is therefore not used for step detection); or
+       4. First `agent_message_chunk` or `agent_thought_chunk` on ACP `session/update` following tool activity (`PreToolUse` / `PostToolUse`).
+     - To guarantee Signal #3 / #4 also fires on `cursor-agent` even when model thinking is disabled, the steering wrapper returned on `PreToolUse` / `preToolUse` denial requires a brief text acknowledgement before calling further tools (in 1:1 chats this renders naturally; in multi-bot rooms `agent_message_chunk` still arrives over ACP to advance `step_epoch` while remaining excluded from the public room transcript per **§5.2**).
      - Concurrent read-only `PostToolUse` callbacks check `text_delivered` permanently per `steer_id` (regardless of how long the read took) so `<user_query>` is injected **at most once**.
      - **Cancellation & Turn-Abort Safety (`InterruptGrokBotAgentRun` / `session/cancel`):** If the active turn is cancelled or crashes while items are `PENDING` or `LEASED`, `SteerQueue` is cleared for the aborted turn without re-injecting into a dead session; because the user's message was already persisted and echoed onto `WatchGrokBotTranscripts` on receipt, it remains intact in durable conversation history for subsequent turns.
 
-Queued steer text is formatted with the standard `sand` steering prompt wrapper:
+Queued steer text is formatted with the standard `sand` steering prompt wrapper (appending the brief text-before-tools requirement whenever delivered via `PreToolUse` / `preToolUse` denial):
 
 ```text
 The user sent a message while you were working:
 <user_query>
 {text}
 </user_query>
-If the user is asking for a response, address the user first. After replying, complete any unfinished tasks from previous turns, unless the user's message cancels or replaces them.
+If the user is asking for a response, address the user first. Before calling any further tools, emit a brief text acknowledgement addressing the user's new message. After replying, complete any unfinished tasks from previous turns, unless the user's message cancels or replaces them.
 ```
 
 ---
@@ -190,6 +190,7 @@ Config file: `<session_cwd>/.cursor/hooks.json` (`{"version": 1, "hooks": { ... 
     "followup_message": "<formatted steer wrapper>"
   }
   ```
+- **`afterAgentThought` & `afterAgentResponse`** (registered to signal `step_epoch` advancement after a denied tool batch; return `{}`).
 
 ---
 

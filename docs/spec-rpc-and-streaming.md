@@ -51,9 +51,9 @@ All endpoints accept both `application/proto` / `application/json` (unary) and `
 - `GrokBotService/GetGrokBotUserRuntimeSettings`, `UpdateGrokBotUserRuntimeSettings`, `SetGrokBotMainAgent`, `EnsureGrokBotDefaultMainAgent`
 - `GrokBotService/GetGrokBotUserMcpSettings`, `SetGrokBotUserMcpSettings`
 - **Stage-1 Background Stream & Idle Stubs:**
-  - `GrokBotService/WatchSandBoxMigration` — Held open quietly until client `AbortSignal` disconnect (emitting no non-terminal migration frames so `stallWatchdog` stays disarmed and `uot` in `main-app.cjs` never enters its 3-second reconnect loop or marks backend connectivity `"down"`).
+  - `GrokBotService/WatchSandBoxMigration` — Immediately flushes `HTTP 200` headers (`flushHeaders()`) and holds the Connect stream open quietly until client `AbortSignal` disconnect (emitting no non-terminal migration frames so `stallWatchdog` stays disarmed and `uot` in `main-app.cjs` never enters its 3-second reconnect loop or marks backend connectivity `"down"`).
   - `local-exec-daemon` idle stubs: `GrokBotService/IssueGrokBotUserComputerCredential` (non-empty `credential`, future `expires_at_ms`), `WatchGrokBotUserComputerRequests` (`connected { pending_request_count: 0 }` + 15s `heartbeat`), `PollGrokBotUserComputerRequests` (`{ requests: [] }`), `WithdrawGrokBotUserComputerPresence`, and `ReportGrokBotUserComputerStop`.
-  - Pruned UI tab read-only stubs (returning valid empty proto3 `{}` messages so unmodified `1.17.0` settings/detail tabs render clean empty lists instead of `Unimplemented` banners): `ListGrokBotAgentTasks`, `ListGrokBotConnections`, `ListGrokBotThirdPartyConnections`, `GetGrokBotAgentPlugins`, `ListGrokBotMcpTools`.
+  - Pruned UI tab read-only stubs (returning valid empty proto3 `{}` messages—including a generic ConnectRPC fallback for any unlisted out-of-scope `GetGrokBot*` / `ListGrokBot*` read method—so unmodified `1.17.0` settings/detail tabs render clean empty lists instead of `Unimplemented` banners): `ListGrokBotAgentTasks`, `ListGrokBotConnections`, `ListGrokBotThirdPartyConnections`, `GetGrokBotAgentPlugins`, `ListGrokBotMcpTools`.
 
 ### 2.2 Roster and Multi-Bot Rooms
 - `GrokBotService/ListGrokBotAgents` — Returns agents (`GROK_BOT_AGENT_KIND_AGENT`) and rooms (`GROK_BOT_AGENT_KIND_ROOM` with `memberAgentIds` and `seatedBots`).

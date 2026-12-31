@@ -1,730 +1,588 @@
-# Implementation Design Blueprint
+# Implementation Design: Porting and Integrating `sand-host` (`e4c9fc7`)
 
-This document translates the binary-verified architecture and wire specifications into a concrete code-level blueprint: package boundaries, file and class inventory, dependency and sequence diagrams, SQLite schema, and core TypeScript interfaces and method signatures.
-
-No application source code is required to understand this blueprint, and implementation proceeds strictly according to the stage mapping in **§5**.
+`OpenGrokBotService` is **not** a greenfield re-implementation of Grok Bot's agent harness. Instead, it directly ports and integrates the official pre-cloud **`sand-host` (`e4c9fc7`)** codebase—preserving its real classes, `node:sqlite` databases, prompts, 115 tools, multi-bot room orchestrator, memory synthesizer, and transcript publisher—and wraps it with four thin integration seams to serve unmodified **`1.17.0+`** desktop clients and decoupled **`sand-box-latest` (`520daed+`)** worker containers.
 
 ---
 
-## 1. Runtime Stack and Architectural Invariants
+## 1. Binary Baseline Verification: `0.18` vs. `e4c9fc7` vs. `520daed`
 
-- **Runtime & Language:** Node.js `>= 22.0` with TypeScript `5.x` (`"type": "module"`, `"strict": true`).
-- **HTTP, ConnectRPC & WebSocket Stack:** Native `node:http` (with optional `node:https` TLS) + `ws` (`WebSocketServer({ noServer: true })` for `Upgrade: websocket` proxying on `/box-vnc/*`, `/box-fork-vnc/*`, and `/websockify`) + `@bufbuild/protobuf` v2 for binary/JSON protobuf serialization inside a lightweight 5-byte Connect envelope codec.
-- **Storage Engine:** `better-sqlite3` running in `WAL` mode (`synchronous = NORMAL`, `foreign_keys = ON`) with `FTS5` for transcript/file search, paired with a content-addressed filesystem `BlobStore` under `${DATA_DIR}/blobs`. Synchronous SQLite transactions guarantee gap-free, race-free allocation of `seq` and `updated_seq` counters across concurrent streams.
-- **Codebase Footprint:** **38 source files** (`37` TypeScript files under `src/` across `9` packages + `1` zero-dependency standalone hook script `bin/ogbs-steer-hook.mjs`), defining **29 classes** and **14 core interfaces**.
-- **Unidirectional Dependency Rule (Strict DAG):**
-  ```text
-  config / proto ──► storage ──► streaming ──► sandbox ──► tools ──► inference ──► orchestration ──► edge ──► index.ts
-  ```
-  Lower packages never import higher packages. Upward notifications (for example, `SendToUser` appending a `send-message` bubble or `Computer` broadcasting cursor coordinates) flow through narrow injected sink interfaces (`TurnOutputSink`, `InteractionWaiter`).
+Direct inspection of the official container bundles establishes why **`e4c9fc7`** is the exact porting baseline:
+
+| Build / Generation | Bundle Footprint | What Exists in the Binary | Role in `OpenGrokBotService` |
+| :--- | :--- | :--- | :--- |
+| **Early `0.18`** *(blog / community reconstructions)* | Early local `host-main` | Older monolithic `GrokBotRunner`; lacks the 56-plugin `HostExtensions` graph, `TurnExecutionRegistry`, `PromptAcceptanceLedger`, `TranscriptEntryPublisher`, and `node:sqlite` `SandAgentDb` | Historical reference only; **not** used as code baseline because its internal APIs predate `1.17` server-mode contracts |
+| **`e4c9fc7`** *(final un-neutered `sand-host`)* | `29.0 MB`, **754,759 lines unminified**, **2,082 `// <filepath>` module headers** | Complete, unminified `packages/grok-bot-harness` (508 modules), `packages/agent` (386 modules), `packages/chat-inference` (14 modules), `packages/agent-exec` (54 modules), and `src/host` (615 modules, 56 `HostExtensions`, `node:sqlite` `SandAgentDb`, `TranscriptEntryPublisher`, `LoopbackSandBox` + `BoxRemoteExecManager`) | **Primary Ported Core:** extracted along `// <filepath>` boundaries and run inside `OpenGrokBotService` on Host A |
+| **`520daed`** *(`sand-box-latest` worker image)* | `6.4 MB` minified `host-main.cjs` + `/exec-daemon/index.js` + `sand-browser-driver-source.cjs` | `SandAgentRunner`, `GroupChatOrchestrator`, `MemorySynthesisService`, `TranscriptEntryPublisher`, and `BasePromptExecutor` are **completely stripped out**; `:1337` `ExecService/Exec`, `:6080`/`:6081` noVNC, `:1340` `forever-box` window routes, and `SAND_BROWSER_VERIFIED_DRIVER` remain active | **Unmodified Remote Sandbox Worker:** runs on Host B; driven over `:1337` ConnectRPC and proxied on `:6080`/`:6081`/`:1340` |
+
+### Key Architectural Discovery in `e4c9fc7`
+Because `e4c9fc7` was built during the transition to `harness: "temporal"`, **the four exact decoupling seams needed by `OpenGrokBotService` already exist inside `e4c9fc7`:**
+1. **Model Seam (`extensions/inference` & `BasePromptExecutor`):** `createHostInference` returns `createSession(onRequestId, opts) -> { getExecutor: () => BasePromptExecutor, getModelId }`. Replacing `ProtoPromptExecutor` with `OpenAIChatPromptExecutor extends BasePromptExecutor` keeps 100% of `SandAgentRunner` working unchanged.
+2. **Runner Seam (`TurnExecutionRegistry` in `extensions/turn-execution`):** `TranscriptManager` and `RunnerRegistry` never instantiate `SandAgentRunner` directly; they call `TurnExecutionRegistry.createRunner(session, hooks)` and `createGroupMemberRunner(session, hooks, opts)`. Binding `AcpSandRunner` here plugs in ACP CLIs without modifying `SendPipeline`, `SandRunScheduler`, or `GroupChatGlue`.
+3. **Server Transcript Seam (`TranscriptEntryPublisher` in `extensions/transcript-publish`):** `e4c9fc7` already watches per-agent `node:sqlite` `SandAgentDb` (`store.db`) mutations, allocates `{ generation, seq, updatedSeq, entryId, entryKind, body }`, and calls `deps.commit({ agentId, generation, entries, deletes })`. Wiring `deps.commit` in-process feeds `WatchGrokBotTranscripts` directly.
+4. **Remote Sandbox Seam (`LoopbackSandBox` + `BoxRemoteExecManager` in `src/host/box/`):** `LoopbackSandBox` already takes `{ host, authToken, createRemoteAccessor }` in its constructor and executes tools over `http://${host}:1337` via `BoxRemoteExecManager` (`Authorization: Bearer ${authToken}`). Only two remaining local-FS helpers (`listBoundForkWindows` and attachment/store file staging) require redirection over `:1337`.
 
 ---
 
-## 2. Complete File and Class Inventory (38 Files)
+## 2. Repository Layout: Ported `e4c9fc7` Core + 21 Integration Files
 
-| # | File Path | Exported Classes / Interfaces / Functions | Primary Responsibility | Stage |
+Runtime uses **Node.js `>= 22.5`** with built-in **`node:sqlite` (`DatabaseSync`)**—matching `e4c9fc7`'s own `require("node:sqlite")` in `SandAgentDb`, `TranscriptEntryPublisher`, and `SearchIndexDb` (zero native C++ addon dependencies).
+
+### 2.1 Ported `e4c9fc7` Packages (`src/ported/`, extracted via `tools/extract-e4c9fc7.mjs`)
+
+| Ported Tree (Original `e4c9fc7` Paths Preserved) | Key Original Classes / Functions Retained | Porting Treatment |
+| :--- | :--- | :--- |
+| `src/ported/packages/chat-inference/*` | `BasePromptBuilder`, `BasePromptExecutor`, `BaseMiddleware`, `renderStepScopedSystemMessages`, `createStringResult`, `createImageResult` | Retained verbatim (`14` modules); `ProtoPromptExecutor` (`chat-inference-proto`) replaced by `OpenAIChatPromptExecutor` |
+| `src/ported/packages/agent-exec/*` | `RemoteResourceAccessor`, `CombinedResourceAccessor`, `shellExecutorResource`, `readExecutorResource`, `writeExecutorResource`, `lsExecutorResource`, `grepExecutorResource`, `computerUseExecutorResource` | Retained verbatim (`54` modules); speaks `:1337` `agent.v1.ExecService/Exec` |
+| `src/ported/packages/agent/*` | `TurnRuntime`, `SessionRuntime`, `AgentLifecycle`, `AgentLoopDetector`, `SelfSummaryHandler`, tool timeout & context middlewares | Retained verbatim (`386` modules) |
+| `src/ported/packages/grok-bot-harness/*` | `SandAgentRunner`, `SandSteerInbox`, `GroupChatOrchestrator`, `deliverableGroupPost`, `SandBrowserDriver`, `turn-toolset.ts` (115 tools, prompts, skills, automations) | Retained (`477` modules); `src/cloud-agents/*` (`31` cloud-VM modules) disabled |
+| `src/ported/host/*` & `src/ported/shared/*` | `SandHost`, `SandHostEventBus`, `createHostRunnerComposition`, `TranscriptManager`, `SendPipeline`, `PromptAcceptanceLedger`, `SandRunScheduler`, `RunnerRegistry`, `RunLifecycle`, `GroupChatGlue`, `SandAgentDb`, `SandAgentSessionStore`, `TranscriptEntryPublisher`, `LoopbackSandBox`, `BoxRemoteExecManager`, `uploadFileViaExecDaemon`, `MemoryService`, `MemorySynthesisService`, `SearchIndexService`, `SearchIndexDb`, `AutomationStore`, `AutomationRuntime`, `SandTriggerHub`, `UserFormService`, `WidgetResponses`, `DraftSends`, `AutoReviewService`, `SettingsService`, `SecretsService` | Retained core host & active extensions; cloud-only extensions disabled in `OpenHostExtensionRegistry` (see **§2.2**) |
+
+### 2.2 Disposition of All 56 `HostExtensions` (`extension-ids.generated.ts`)
+
+- **Retained Active (24):** `session`, `transcript`, `turn-execution`, `transcript-publish`, `inference`, `forever-box`, `memory`, `content-search`, `automations`, `attachments`, `box-store-sync`, `auto-review`, `settings`, `secrets`, `user-form-vault`, `user-skills-cache`, `mcp`, `action-audit`, `privacy-mode`, `feedback`, `trays`, `wallpaper`, `box-timezone`, `state-backstop`.
+- **Retained as Safe No-Op / Local Stubs (10):** `telemetry` (local structured console logger, zero outbound network), `experiments` (static local feature gates), `auth` (returns static local service principal inside `SandHost`), `agent-identity` (stamps `harness: "temporal"` locally without calling `api2.cursor.sh`), `managed-setup` (local builtin skills only), `local-exec` & `local-tool-permission` & `messages-grants` (parked idle in v1; ready for opt-in activation), `browser-ua`, `cookie-origin-approval`.
+- **Pruned / Disabled Cloud-Only (22):** `cloud-agents`, `host-upgrade`, `chrome-cookie-import`, `team-admin-policy`, `bot-template-share`, `box-lifecycle`, `codebase-telemetry`, `credential-fill`, `credential-provider`, `cycle-usage`, `email`, `notifications`, `notify-bus`, `orbit`, `remote-agent-messaging`, `resume-ownership`, `server-agent-proxy`, `source-map`, `teach-recording`, `webauthn-proxy`, `working-state-export`.
+
+### 2.3 Newly Written Integration & Adapter Files (21 Files Total)
+
+| # | File Path | Exported Classes / Functions | Seam & Responsibility | Stage |
 | :- | :--- | :--- | :--- | :-: |
-| **1** | `bin/ogbs-steer-hook.mjs` | `runHookCli()`, `checkLocalCliToolAllowlist()`, `drainLoopbackSteer()` | Standalone zero-dep CLI lifecycle hook: Phase-1 local fail-closed MCP tool allowlist (`exit 2` / `deny`) + Phase-2 loopback steer drain | 4 |
-| **2** | `src/index.ts` | `bootstrapService()`, `gracefulShutdown()` | Process entrypoint, dependency wiring, startup crash recovery, and `SIGTERM`/`SIGINT` teardown | 1 |
-| **3** | `src/config/env.ts` | `ServiceConfig`, `WorkerNodeConfig`, `loadServiceConfig()` | Parses and validates environment variables (auth mode, OpenAI/ACP provider, sandbox URLs/tokens, `bwrap` policy) | 1 |
-| **4** | `src/proto/connect-codec.ts` | `ConnectCodec`, `ConnectStreamWriter`, `ConnectError` | Unary & streaming ConnectRPC framing (`1B flags + 4B BE length`, gzip compression, `application/proto` & `json`) | 1 |
-| **5** | `src/proto/grokbot-schemas.ts` | `GrokBotProtoRegistry` | `@bufbuild/protobuf` schemas for `GrokBotService`, `DashboardService`, `AgentStoreService`, `AiService`, `AnalyticsService` | 1 |
-| **6** | `src/proto/exec-daemon-schemas.ts` | `ExecDaemonProtoRegistry` | `@bufbuild/protobuf` schemas for `agent.v1.ExecService` (`ExecServerMessage`, `ExecStreamElement`) & `ControlService` | 3 |
-| **7** | `src/proto/transcript-types.ts` | `SandTranscriptEntry` unions, `validateTranscriptEntryBody()` | TypeScript types and validators for UTF-8 JSON `entry.body` (`message`, `send-message`, `tool-call`, `user-attachment`, `event`) | 1 |
-| **8** | `src/storage/sqlite-db.ts` | `SqliteDatabase` | Opens SQLite in WAL mode, runs schema migrations, exposes `transaction<T>(fn)` | 1 |
-| **9** | `src/storage/auth-store.ts` | `AuthStore` | Persists signing keys, pending `/loginDeepControl` PKCE challenges, and refresh token families with 60s rotation grace window | 1 |
-| **10** | `src/storage/roster-store.ts` | `RosterStore` | CRUD for users, runtime/MCP settings, `temporal` agents, rooms, `room_members`, and `agent_client_states` | 1 |
-| **11** | `src/storage/transcript-store.ts` | `TranscriptStore` | Monotonic `(seq, updated_seq)` allocation, `seq DESC` pagination (`updated_seq_locked: true`), generation reset, rollback deletes, FTS5 | 1 & 5 |
-| **12** | `src/storage/blob-store.ts` | `BlobStore` | Content-addressed file storage, single/multipart upload assembly, and signed same-origin upload/download tokens | 3 |
-| **13** | `src/storage/memory-automation-store.ts` | `MemoryAutomationStore` | Persists synthesized agent/user memories, skill/file metadata, and cron/webhook automation specs | 5 |
-| **14** | `src/streaming/live-state-tracker.ts` | `LiveStateTracker` | Tracks `GrokBotAgentLiveState` per agent with monotonic `updatedAtMs`, `120_000ms` relative `staleAfterMs`, and 30s renewals | 1 |
-| **15** | `src/streaming/transcript-watch-hub.ts` | `TranscriptWatchHub`, `WatchSubscriber` | Multiplexes all 15 `GrokBotTranscriptWatchFrame` variants, cursor catch-up, `body_omitted` (`blob_hash = undefined`), and 15s heartbeats | 1 |
-| **16** | `src/sandbox/sandbox-registry.ts` | `SandboxRegistry` | Maps agents to `sand` workers, verifies worker RBAC ownership, and mints/verifies HMAC-signed `network_token`s | 3 |
-| **17** | `src/sandbox/exec-daemon-client.ts` | `ExecDaemonClient` | Bidirectional ConnectRPC client for `:1337` `agent.v1.ExecService/Exec` (`Shell`, FS ops, X11 `ComputerUse`) | 3 |
-| **18** | `src/sandbox/playwright-session-client.ts` | `PlaywrightSessionClient` | Materializes `SAND_BROWSER_DRIVER_SOURCE` inside `:1337` `/tmp/.sand-browser/` and drives `--stdin --session` JSON protocol | 3 |
-| **19** | `src/sandbox/file-staging-service.ts` | `FileStagingService` | Sanitizes filenames (`posix.basename`), stages user attachments to `/workspace/.attachments`, confines `/cursor/stores` reads | 3 |
-| **20** | `src/tools/tool-types.ts` | `AgentToolDefinition`, `ToolExecutionContext`, `TurnOutputSink`, `InteractionWaiter` | Shared tool execution contracts decoupled from both OpenAI `/chat/completions` and ACP MCP transport | 2 |
-| **21** | `src/tools/interaction-tools.ts` | `InteractionToolSet` | Implements `SendToUser`, `UpdateState`, and interactive cards (`AskUserForm`, `ShowWidget`, `ProposeDraft`, `RequestSecret`, `RequestApproval`) | 2 & 5 |
-| **22** | `src/tools/sandbox-tools.ts` | `SandboxToolSet` | Wraps `ExecDaemonClient` & `PlaywrightSessionClient` as agent tools and emits live Tag-7 `computer_actions` frames | 3 |
-| **23** | `src/inference/prompt-executor.ts` | `PromptExecutor`, `PromptStreamRequest`, `PromptStreamEvent` | Abstract token/tool streaming contract (`BasePromptExecutor` equivalent from pre-cloud `sand-host`) | 2 |
-| **24** | `src/inference/openai-chat-executor.ts` | `OpenAIChatExecutor` | `/v1/chat/completions` SSE adapter with history artifact stripping, post-batch `user` screenshot injection, and sliding-window pruning | 2 |
-| **25** | `src/inference/acp-process-supervisor.ts` | `AcpProcessSupervisor`, `ManagedAcpProcess` | Spawns 1 ACP CLI process per `(agentId, sessionKey)` with sanitized `env`, isolated `HOME`/`--gemini-dir`, read-only hooks, and `bwrap` | 4 |
-| **26** | `src/inference/acp-steer-coordinator.ts` | `AcpSteerCoordinator` | Manages `PENDING -> LEASED -> COMMITTED` steer leases, 4-signal `step_epoch` advancement, `text_delivered` idempotency, and turn abort | 4 |
-| **27** | `src/inference/internal-mcp-server.ts` | `InternalMcpServer` | Loopback HTTP/SSE MCP server (`/internal/mcp/:token`) exposing `InteractionToolSet` + `SandboxToolSet`, plus `/internal/acp-steer/drain` | 4 |
-| **28** | `src/inference/acp-turn-adapter.ts` | `AcpTurnAdapter` | Runs ACP `session/new` (`_meta.claudeCode.options`), `session/prompt`, `session/cancel`, and 1:1 vs. room `SendToUser` output rules | 4 |
-| **29** | `src/orchestration/interaction-wait-registry.ts` | `InteractionWaitRegistry` | Suspends/resumes awaits on interactive cards until resolved or dismissed by client ConnectRPC calls | 2 & 5 |
-| **30** | `src/orchestration/system-prompt-builder.ts` | `SystemPromptBuilder` | Constructs 1:1 and multi-bot room system prompts, memory context blocks, and tool-usage directives | 2 |
-| **31** | `src/orchestration/conversation-turn-runner.ts` | `ConversationTurnRunner` | Coordinates idempotent `SendGrokBotUserMessage`, `clientNonce` echo, native tool loop vs. ACP turn, steer routing, reset/rollback, crash recovery | 2 |
-| **32** | `src/orchestration/group-chat-orchestrator.ts` | `GroupChatOrchestrator` | Per-room mutex, `roundEpoch` human preemption (`isCurrentRound`), `@mention` priority, perspective history, and `SendToUser`-only filter | 5 |
-| **33** | `src/orchestration/background-services.ts` | `MemorySynthesisService`, `AutomationScheduler` | Two-stage background memory extraction/verification and cron/manual routine execution with Tag-8 `agent_state_changed` broadcasts | 5 |
-| **34** | `src/edge/auth-controller.ts` | `AuthController` | Mode A (`/loginDeepControl`, `/auth/poll`, `/oauth/token`, `/auth/logout`) + Mode B (`jwks.json`, `/oauth2/token`, relay), `/updates/*` `204`, JWT verifier | 1 |
-| **35** | `src/edge/connect-router.ts` | `ConnectRouter` | Routes `/aiserver.v1.*` ConnectRPC calls, enforces auth middleware, and returns empty proto3 `{}` for pruned read-only UI queries | 1 |
-| **36** | `src/edge/grokbot-rpc-handler.ts` | `GrokBotServiceHandler` | Implements all `GrokBotService` methods, `WatchGrokBotTranscripts`, `WatchSandBoxMigration` quiet stream, and 5 `local-exec-daemon` idle stubs | 1–5 |
-| **37** | `src/edge/auxiliary-rpc-handlers.ts` | `DashboardServiceHandler`, `AgentStoreServiceHandler`, `AiServiceHandler`, `AnalyticsServiceHandler` | Implements account/machine RPCs, confined `/cursor/stores` RPCs, optional STT/TTS forwarding, and `BootstrapStatsig` | 1, 3, 5 |
-| **38** | `src/edge/sandbox-edge-proxy.ts` | `SandboxEdgeProxy`, `HttpEdgeServer` | Main HTTP + WS server; proxies `/box-vnc/*` (`:6080`), `/box-fork-vnc/*` (`:6081`), `/box-gateway/*` (`:1340` 6-route allowlist), root `WS /websockify`, and `/blobs/*` | 1 & 3 |
+| **1** | `tools/extract-e4c9fc7.mjs` | `extractBundleModules()` | Splits `e4c9fc7/host-main.cjs` by `// <filepath>` markers into `src/ported/*` and rewrites bundle-internal `init_*` bindings | 1 |
+| **2** | `bin/ogbs-steer-hook.mjs` | `runHookCli()`, `checkLocalCliToolAllowlist()`, `drainLoopbackSteer()` | Standalone zero-dep CLI hook executable: Phase-1 local fail-closed per-CLI MCP allowlist (`exit 2` / `deny`) + Phase-2 steer drain | 4 |
+| **3** | `src/ogbs/index.ts` | `bootOpenGrokBotService()`, `shutdownService()` | Entrypoint: loads config, boots `SandHost` with `OpenHostExtensionRegistry`, binds `HttpEdgeServer` | 1 |
+| **4** | `src/ogbs/config.ts` | `OpenGrokBotConfig`, `loadOpenGrokBotConfig()` | Validates env config (Mode A/B auth, OpenAI vs. ACP provider, remote `sand` worker endpoints/tokens, `bwrap` policy) | 1 |
+| **5** | `src/ogbs/host/open-extension-registry.ts` | `createOpenHostExtensionRegistry()` | Wires the 24 active + 10 local-stub `HostExtensions` into `SandHost`, injecting Seams 1–3 | 1–2 |
+| **6** | `src/ogbs/proto/connect-framing.ts` | `ConnectCodec`, `ConnectStreamWriter`, `ConnectRpcError` | 5-byte Connect envelope codec (`flags` + `4B BE length`, gzip, `application/proto` & `json`) | 1 |
+| **7** | `src/ogbs/proto/aiserver-v1-descriptors.ts` | `AiserverV1Proto` | `1.17.0` `@bufbuild/protobuf` schemas extracted from `asar-1.17/dist/electron-main/proto.cjs` | 1 |
+| **8** | `src/ogbs/box/worker-pool-registry.ts` | `WorkerPoolRegistry` | Maps agents to remote `sand` workers, verifies `userId` worker RBAC, mints/verifies HMAC `network_token`s | 3 |
+| **9** | `src/ogbs/box/remote-worker-sand-box.ts` | `RemoteWorkerSandBox` | Subclasses `e4c9fc7` `LoopbackSandBox`: targets remote `<worker_ip>:1337`, lists fork windows over `:1337` `Ls`, bootstraps `sand-browser-driver-source.cjs` | 3 |
+| **10** | `src/ogbs/box/remote-file-and-store-bridge.ts` | `RemoteFileAndStoreBridge` | Zero-shared-disk attachment staging (`uploadFileViaExecDaemon` with `posix.basename`) and confined `/cursor/stores` reads over `:1337` | 3 |
+| **11** | `src/ogbs/inference/openai-chat-prompt-executor.ts` | `OpenAIChatPromptExecutor` | `extends BasePromptExecutor`: `/v1/chat/completions` SSE -> `{ fullStream, response, usage, extendedUsage }`, post-batch screenshot `user` parts + sliding window | 2 |
+| **12** | `src/ogbs/inference/open-host-inference.ts` | `createOpenHostInference()` | Drop-in replacement for `createCursorSandInference` (`extensions/inference`), powering `SandAgentRunner`, `SelfSummaryHandler`, and `MemorySynthesisService` | 2 |
+| **13** | `src/ogbs/acp/acp-process-supervisor.ts` | `AcpProcessSupervisor`, `ManagedAcpSession` | 1-process-per-`(agentId, sessionKey)` stdio supervisor (`claude-agent-acp`, `codex-acp`, `agy acp`, `cursor-agent acp`), isolated `HOME`/`--gemini-dir`, `bwrap` | 4 |
+| **14** | `src/ogbs/acp/acp-steer-coordinator.ts` | `AcpSteerCoordinator` | Bridges `SandSteerInbox` to `PENDING -> LEASED -> COMMITTED` hook leases with 4-signal timer-free `step_epoch` advancement | 4 |
+| **15** | `src/ogbs/acp/internal-mcp-tool-bridge.ts` | `InternalMcpToolBridge` | Loopback MCP server (`/internal/mcp/:token`) exposing `e4c9fc7`'s actual `turn-toolset.ts` tools (`SendMessage`, `UpdateState`, `UserForm`, `:1337` tools) + `/internal/acp-steer/drain` | 4 |
+| **16** | `src/ogbs/acp/acp-sand-runner.ts` | `AcpSandRunner`, `createAcpTurnExecutionProvider()` | Implements `SandAgentRunner`'s runner interface for `TurnExecutionRegistry`, emitting `hooks.transport.onUpdate(...)` into `TranscriptManager` | 4 |
+| **17** | `src/ogbs/transcript-watch/server-transcript-ledger-db.ts` | `ServerTranscriptLedgerDb` | `node:sqlite` server ledger receiving `TranscriptEntryPublisher` commits + live streaming deltas; serves `seq DESC` `ListGrokBotTranscriptEntries` (`updated_seq_locked: true`) | 1 |
+| **18** | `src/ogbs/transcript-watch/watch-transcripts-hub.ts` | `WatchGrokBotTranscriptsHub` | Multiplexes all 15 `WatchGrokBotTranscripts` frames, `body_omitted` (`blob_hash = undefined`), and `GrokBotAgentLiveState` (`120_000ms` relative TTL + 30s renewals) | 1 |
+| **19** | `src/ogbs/edge/pkce-auth-controller.ts` | `PkceAuthController` | `node:sqlite` `auth.db`; Mode A (`/loginDeepControl`, `/auth/poll`, `/oauth/token` 60s grace) + Mode B (`jwks.json`, `/oauth2/token` `"Bearer"`, relay), `/updates/*` `204` | 1 |
+| **20** | `src/ogbs/edge/grokbot-service-adapter.ts` | `GrokBotServiceAdapter`, `AuxiliaryServiceAdapters` | Maps all `1.17.0` ConnectRPC calls onto `TranscriptManager`, `MemoryService`, `SearchIndexService`, `SettingsService`, `WatchSandBoxMigration`, `local-exec-daemon` idle stubs, and empty `{}` pruned tabs | 1–5 |
+| **21** | `src/ogbs/edge/box-vnc-gateway-proxy.ts` | `BoxVncGatewayProxy`, `HttpEdgeServer` | Main HTTP + WS server: `/box-vnc/*` (`:6080`), `/box-fork-vnc/*` (`:6081`), `/box-gateway/*` (`:1340` 6-route allowlist + header rewrite), root `WS /websockify`, `/blobs/*` | 1 & 3 |
 
 ---
 
 ## 3. Architecture and Class Relationship Diagrams
 
-### 3.1 Package Dependency DAG
+### 3.1 Ported `e4c9fc7` Core vs. `OpenGrokBotService` Seams
 
 ```mermaid
 flowchart TD
-  Index["src/index.ts (Bootstrap & Shutdown)"]
-  Edge["src/edge/* (Auth, ConnectRPC, VNC/Gateway Proxy)"]
-  Orch["src/orchestration/* (TurnRunner, RoomOrchestrator, Memory, Cron)"]
-  Inf["src/inference/* (OpenAIChatExecutor, AcpTurnAdapter, InternalMcpServer)"]
-  Tools["src/tools/* (InteractionToolSet, SandboxToolSet)"]
-  Sandbox["src/sandbox/* (SandboxRegistry, ExecDaemonClient, Playwright, FileStaging)"]
-  Stream["src/streaming/* (TranscriptWatchHub, LiveStateTracker)"]
-  Store["src/storage/* (SqliteDatabase, Auth, Roster, Transcript, Blob, Memory)"]
-  Proto["src/proto/* & src/config/* (ConnectCodec, Schemas, EnvConfig)"]
-  HookBin["bin/ogbs-steer-hook.mjs (Standalone CLI Hook Script)"]
+  Client["Unmodified Grok Bot 1.17+ Desktop App (SAND_ISOLATED_DEPLOYMENT=1, SAND_DEV_AUTH_FLOW=0)"]
 
-  Index --> Edge
-  Index --> Orch
-  Edge --> Orch
-  Edge --> Sandbox
-  Edge --> Stream
-  Edge --> Store
-  Orch --> Inf
-  Orch --> Tools
-  Orch --> Sandbox
-  Orch --> Stream
-  Orch --> Store
-  Inf --> Tools
-  Inf --> Stream
-  Inf --> Store
-  Tools --> Sandbox
-  Tools --> Stream
-  Tools --> Store
-  Sandbox --> Store
-  Sandbox --> Proto
-  Stream --> Store
-  Stream --> Proto
-  Store --> Proto
-  HookBin -. "HTTP POST /internal/acp-steer/drain" .-> Inf
+  subgraph Seam4["Seam 4: Northbound 1.17 Edge (src/ogbs/edge/*)"]
+    HttpSrv["HttpEdgeServer & ConnectCodec"]
+    Auth["PkceAuthController (Mode A & Mode B)"]
+    RpcAdapter["GrokBotServiceAdapter & AuxiliaryServiceAdapters"]
+    VncProxy["BoxVncGatewayProxy (/box-vnc, /box-fork-vnc, /box-gateway, WS /websockify)"]
+  end
+
+  subgraph Seam3["Seam 3: In-Process Watch Sink (src/ogbs/transcript-watch/*)"]
+    LedgerDb["ServerTranscriptLedgerDb (node:sqlite)"]
+    WatchHub["WatchGrokBotTranscriptsHub (15 Frame Types & LiveState TTL)"]
+  end
+
+  subgraph PortedCore["Ported e4c9fc7 sand-host Core (src/ported/*)"]
+    SH["SandHost & SandHostEventBus"]
+    TM["TranscriptManager, SendPipeline & PromptAcceptanceLedger"]
+    Sched["SandRunScheduler, RunnerRegistry & RunLifecycle"]
+    Group["GroupChatGlue & GroupChatOrchestrator"]
+    TER["TurnExecutionRegistry"]
+    SAR["SandAgentRunner, SandSteerInbox & turn-toolset (115 tools)"]
+    AgentDb["SandAgentDb (per-agent store.db via node:sqlite)"]
+    Pub["TranscriptEntryPublisher (generation & writerSeq)"]
+    BgExt["MemorySynthesisService, SearchIndexDb & AutomationRuntime"]
+    LoopBox["LoopbackSandBox, BoxRemoteExecManager & SandBrowserDriver"]
+  end
+
+  subgraph Seam2["Seam 2: Model & ACP Adapters (src/ogbs/inference/* & acp/*)"]
+    OAI["OpenAIChatPromptExecutor (extends BasePromptExecutor)"]
+    ACPRun["AcpSandRunner & InternalMcpToolBridge"]
+    Steer["AcpSteerCoordinator & bin/ogbs-steer-hook.mjs"]
+  end
+
+  subgraph Seam1["Seam 1: Remote Sandbox Adapter (src/ogbs/box/*)"]
+    RemBox["RemoteWorkerSandBox & RemoteFileAndStoreBridge"]
+    Pool["WorkerPoolRegistry (RBAC & network_token)"]
+  end
+
+  Worker["Unmodified sand-box-latest Container (:1337 /exec-daemon, :1340 forever-box, :6080/:6081 VNC)"]
+
+  Client --> HttpSrv
+  HttpSrv --> Auth
+  HttpSrv --> RpcAdapter
+  HttpSrv --> VncProxy
+  VncProxy --> Pool
+  VncProxy --> Worker
+
+  RpcAdapter --> TM
+  RpcAdapter --> BgExt
+  RpcAdapter --> LedgerDb
+  RpcAdapter --> WatchHub
+
+  SH --> TM
+  TM --> Sched
+  TM --> Group
+  Group --> Sched
+  Sched --> TER
+  TER -->|"Path A (openai-chat)"| SAR
+  TER -->|"Path B (acp)"| ACPRun
+  SAR --> OAI
+  ACPRun --> Steer
+  ACPRun --> SAR
+  TM --> AgentDb
+  AgentDb --> Pub
+  Pub --> LedgerDb
+  LedgerDb --> WatchHub
+  TM --> WatchHub
+
+  SAR --> RemBox
+  RemBox --> LoopBox
+  LoopBox --> Worker
 ```
 
-### 3.2 Core Class Relationships
+### 3.2 Real `e4c9fc7` Classes and Adapter Inheritance / Composition
 
 ```mermaid
 classDiagram
-  class HttpEdgeServer {
-    +start(port: number) Promise~void~
-    +stop() Promise~void~
+  class SandHost {
+    +hostEvents SandHostEventBus
+    +start(hooks) Promise~void~
   }
-  class AuthController {
-    +handleHttp(req, res) Promise~boolean~
-    +verifyBearerToken(header) AuthPrincipal
+  class TranscriptManager {
+    +sendPrompt(prompt, opts) Promise~SendOutcome~
+    +steerTurn(agentId, prompt, opts) Promise~boolean~
+    +interruptRun(agentId, reason) boolean
+    +resetConversation(agentId) Promise~void~
+    +rollBackConversation(agentId, entryId) Promise~void~
+    +createAgent(profile, origin, opts) Promise~CreatedAgent~
+    +createGroup(args) Promise~CreatedGroup~
+    +setGroupMembers(groupId, memberIds) Promise~void~
+    +getAgentAutomations(agentId) Promise~Automation[]~
+    +respondToWidget(args) Promise~void~
+    +submitUserForm(args) Promise~void~
   }
-  class ConnectRouter {
-    +registerUnary(service, method, handler) void
-    +registerServerStream(service, method, handler) void
-    +handleConnectRequest(req, res) Promise~boolean~
+  class SendPipeline {
+    +promptAcceptanceStatus(args) AcceptanceStatus
+    +sendPrompt(prompt, opts) Promise~SendOutcome~
   }
-  class SandboxEdgeProxy {
-    +handleHttpProxy(req, res) Promise~boolean~
-    +handleWebSocketUpgrade(req, socket, head) Promise~void~
+  class PromptAcceptanceLedger {
+    +lookup(args) AcceptanceEntry
+    +admitSend(args) Admission
+    +markAccepted(args) void
   }
-  class GrokBotServiceHandler {
-    +listAgents(req, ctx) Promise~ListAgentsRes~
-    +sendUserMessage(req, ctx) Promise~SendMsgRes~
-    +watchTranscripts(req, writer, ctx) Promise~void~
-    +ensureSandBox(req, ctx) Promise~EnsureBoxRes~
+  class SandRunScheduler {
+    +enqueue(agentId, task, opts) Promise~T~
+    +getActiveLane(agentId) ActiveLane
   }
-  class GroupChatOrchestrator {
-    +dispatchRoomUserMessage(roomId, req) Promise~SendMsgRes~
-    -runRoomRound(roomId, roundEpoch) Promise~void~
+  class RunnerRegistry {
+    +getRunner(session) SandAgentRunnerLike
+    +interruptRun(agentId, reason, report) boolean
+    +wireRunnerLifecycle(runner, session, convId, room) void
   }
-  class ConversationTurnRunner {
-    +recoverInterruptedTurnsOnStartup() void
-    +dispatchDirectUserMessage(agentId, req) Promise~SendMsgRes~
-    +executeBotTurn(params) Promise~TurnOutcome~
-    +interruptRun(agentId, sessionId) Promise~void~
-    +startFreshConversation(agentId, sessionId) Promise~number~
-    +rollBackConversation(agentId, sessionId, seq) Promise~void~
+  class TurnExecutionRegistry {
+    +bindExecutor(executor) void
+    +createRunner(session, hooks) SandAgentRunnerLike
+    +createGroupMemberRunner(session, hooks, opts) SandAgentRunnerLike
   }
-  class PromptExecutor {
-    <<interface>>
-    +stream(req, signal) AsyncIterable~PromptStreamEvent~
+  class SandAgentRunner {
+    +run(prompt, opts) Promise~RunResult~
+    +steer(prompt, opts) boolean
+    +interrupt(reason, supersede) boolean
+    +reset() void
   }
-  class OpenAIChatExecutor {
-    +stream(req, signal) AsyncIterable~PromptStreamEvent~
+  class AcpSandRunner {
+    +run(prompt, opts) Promise~RunResult~
+    +steer(prompt, opts) boolean
+    +interrupt(reason, supersede) boolean
+    +reset() void
   }
-  class AcpTurnAdapter {
-    +runTurn(params, signal) Promise~TurnOutcome~
-    +cancelTurn(agentId, sessionKey) Promise~void~
+  class BasePromptExecutor {
+    +builder BasePromptBuilder
+    +appendMessages(msgs) this
+    +requestMessages(opts) Message[]
+    +stream(ctx, invocationId, tools, opts) StreamResult
   }
-  class AcpProcessSupervisor {
-    +acquireSession(spec) Promise~ManagedAcpProcess~
-    +releaseSession(sessionKey) Promise~void~
+  class OpenAIChatPromptExecutor {
+    +stream(ctx, invocationId, tools, opts) StreamResult
   }
-  class AcpSteerCoordinator {
-    +enqueueSteer(sessionKey, item) void
-    +handleHookDrain(req) HookDrainResult
-    +advanceStepEpoch(sessionKey, reason) void
-    +abortTurnQueue(sessionKey) void
+  class LoopbackSandBox {
+    +host string
+    +authToken string
+    +ensureReady(ctx, agentId) Promise~ReadyBox~
+    +ensureWindow(ctx, agentId, windowIndex, opts) Promise~BoxWindow~
   }
-  class InternalMcpServer {
-    +registerSessionTools(token, tools, ctx) void
-    +handleLoopbackHttp(req, res) Promise~void~
+  class RemoteWorkerSandBox {
+    +listBoundForkWindows() Promise~number[]~
+    +ensureBrowserDriverStaged(ctx) Promise~void~
   }
-  class TranscriptWatchHub {
-    +subscribe(req, writer, userId) Promise~void~
-    +publishEntryUpsert(scope, row) void
-    +publishDeletes(scope, deletes) void
-    +publishCleared(scope) void
-    +publishLiveState(userId, state) void
+  class SandAgentDb {
+    +runWrite(op, fn) T
+    +recoverInPlace(cause) void
   }
-  class LiveStateTracker {
-    +markTurnRunning(scope, turnId, nonce) AgentLiveState
-    +renewHeartbeats() void
-    +settleTurn(scope, settlement) AgentLiveState
+  class TranscriptEntryPublisher {
+    +applyMutation(mutation) void
+    +flush(scope) Promise~void~
+    +flushAgent(agentId) Promise~boolean~
   }
-  class TranscriptStore {
-    +appendEntry(scope, kind, body) StoredEntry
-    +updateEntryBody(scope, seq, body) StoredEntry
-    +listEntriesDesc(query) PaginatedEntries
-    +incrementGeneration(scope) number
-    +rollbackFromSeq(scope, targetSeq) EntryDeleteRecord[]
-  }
-  class SandboxRegistry {
-    +resolveWorker(agentId) WorkerEndpoint
-    +verifyUserOwnsWorker(userId, workerId) boolean
-    +mintNetworkToken(userId, workerId) string
-    +verifyNetworkToken(token) NetworkTokenClaims
-  }
-  class ExecDaemonClient {
-    +execShell(worker, cmd, opts, signal) Promise~ShellResult~
-    +readFile(worker, path) Promise~Uint8Array~
-    +writeFile(worker, path, bytes) Promise~void~
-    +computerUse(worker, action) Promise~ComputerResult~
-  }
-  class PlaywrightSessionClient {
-    +runBrowserCommand(worker, sessionKey, cmd) Promise~BrowserResult~
+  class GrokBotServiceAdapter {
+    +sendGrokBotUserMessage(req, principal) Promise~SendGrokBotUserMessageResponse~
+    +listGrokBotTranscriptEntries(req, principal) Promise~ListEntriesResponse~
+    +watchGrokBotTranscripts(req, writer, principal, signal) Promise~void~
   }
 
-  HttpEdgeServer *-- AuthController
-  HttpEdgeServer *-- ConnectRouter
-  HttpEdgeServer *-- SandboxEdgeProxy
-  ConnectRouter --> GrokBotServiceHandler
-  SandboxEdgeProxy --> SandboxRegistry
-  GrokBotServiceHandler --> ConversationTurnRunner
-  GrokBotServiceHandler --> GroupChatOrchestrator
-  GrokBotServiceHandler --> TranscriptWatchHub
-  GrokBotServiceHandler --> SandboxRegistry
-  GroupChatOrchestrator --> ConversationTurnRunner
-  ConversationTurnRunner --> PromptExecutor
-  ConversationTurnRunner --> AcpTurnAdapter
-  ConversationTurnRunner --> TranscriptStore
-  ConversationTurnRunner --> TranscriptWatchHub
-  ConversationTurnRunner --> LiveStateTracker
-  OpenAIChatExecutor ..|> PromptExecutor
-  AcpTurnAdapter *-- AcpProcessSupervisor
-  AcpTurnAdapter *-- AcpSteerCoordinator
-  AcpTurnAdapter *-- InternalMcpServer
-  TranscriptWatchHub --> TranscriptStore
-  TranscriptWatchHub --> LiveStateTracker
-  ExecDaemonClient --> SandboxRegistry
-  PlaywrightSessionClient --> ExecDaemonClient
+  OpenAIChatPromptExecutor --|> BasePromptExecutor
+  RemoteWorkerSandBox --|> LoopbackSandBox
+  SandHost *-- TranscriptManager
+  TranscriptManager *-- SendPipeline
+  SendPipeline *-- PromptAcceptanceLedger
+  TranscriptManager *-- SandRunScheduler
+  TranscriptManager *-- RunnerRegistry
+  RunnerRegistry --> TurnExecutionRegistry
+  TurnExecutionRegistry --> SandAgentRunner : Path A
+  TurnExecutionRegistry --> AcpSandRunner : Path B
+  SandAgentRunner --> BasePromptExecutor
+  SandAgentRunner --> LoopbackSandBox
+  TranscriptManager --> SandAgentDb
+  SandAgentDb --> TranscriptEntryPublisher
+  GrokBotServiceAdapter --> TranscriptManager
+  GrokBotServiceAdapter --> TranscriptEntryPublisher
 ```
 
-### 3.3 1:1 Turn Dispatch, Streaming, and Mid-Turn Steering Sequence
+### 3.3 Native `e4c9fc7` Pipeline Flow for `SendGrokBotUserMessage` & `WatchGrokBotTranscripts`
 
 ```mermaid
 sequenceDiagram
-  participant App as Desktop Client (1.17+)
-  participant Handler as GrokBotServiceHandler
-  participant Runner as ConversationTurnRunner
-  participant Store as TranscriptStore (SQLite)
-  participant Hub as TranscriptWatchHub
-  participant ACP as AcpTurnAdapter / OpenAIChatExecutor
-  participant Hook as ogbs-steer-hook & AcpSteerCoordinator
-  participant Box as Remote sand:1337
+  participant App as Grok Bot 1.17+ Client
+  participant Adapter as GrokBotServiceAdapter
+  participant Pipeline as SendPipeline & PromptAcceptanceLedger
+  participant TM as TranscriptManager & SandAgentDb (store.db)
+  participant Pub as TranscriptEntryPublisher
+  participant Hub as ServerTranscriptLedgerDb & WatchHub
+  participant Runner as SandAgentRunner (Path A) / AcpSandRunner (Path B)
 
-  App->>Handler: SendGrokBotUserMessage(agent_id, message_id, text)
-  Handler->>Runner: dispatchDirectUserMessage(agent_id, req)
-  Runner->>Store: appendEntry(kind="message", role="user", clientNonce=message_id)
-  Store-->>Runner: StoredEntry(seq=10, updated_seq=21)
-  Runner->>Hub: publishEntryUpsert(seq=10, updated_seq=21)
-  Hub-->>App: WatchFrame.rows (merges optimistic bubble via clientNonce)
-  Runner-->>App: { dispatched: true, mode: LIVE, delivery: ACCEPTED_TEMPORAL }
+  App->>Adapter: SendGrokBotUserMessage(agent_id, message_id, text)
+  Adapter->>Pipeline: admitSend(agent_id, clientNonce = message_id)
+  alt Duplicate message_id
+    Pipeline-->>Adapter: existing entry -> DELIVERY_DUPLICATE
+  else First receipt
+    Pipeline->>TM: append user message (clientNonce=message_id, timestampMs) into SandAgentDb
+    TM->>Pub: subscribeTranscriptMutations("entries-upserted")
+    Pub->>Hub: in-process deps.commit(seq, updatedSeq, body)
+    Hub-->>App: WatchFrame.rows (merges optimistic bubble via clientNonce)
+    Adapter-->>App: { dispatched: true, mode: LIVE, delivery: ACCEPTED_TEMPORAL }
+  end
 
-  Runner->>Hub: publishLiveState(is_running=true, stale_after_ms=120000)
-  Runner->>Store: appendEntry(kind="message", role="assistant", isStreaming=true)
-  ACP-->>Runner: text delta / agent_message_chunk
-  Runner->>Store: updateEntryBody(seq=11, isStreaming=true) -> updated_seq=23
-  Runner->>Hub: publishEntryUpsert(seq=11, updated_seq=23)
-  Hub-->>App: WatchFrame.rows (in-place token stream)
-
-  Note over App,Hook: User sends a mid-turn follow-up while model is calling tools
-  App->>Handler: SendGrokBotUserMessage(agent_id, message_id_2, steer_text)
-  Handler->>Runner: active run detected -> persist + echo user bubble + enqueue SteerQueue(PENDING)
-  ACP->>Hook: CLI invokes PreToolUse(mcp__ogbs__Shell)
-  Hook->>Hook: Phase 1 local allowlist PASS -> Phase 2 POST /internal/acp-steer/drain
-  Hook-->>ACP: PENDING->LEASED(epoch=k), deny stale Shell with <user_query>
-  ACP-->>Runner: Next step signal (PreInvocation / usage_update / afterAgentThought / text chunk)
-  Runner->>Hook: advanceStepEpoch(k -> k+1, LEASED -> COMMITTED)
-  ACP->>Box: MCP tool call -> ExecService/Exec (:1337)
-  Box-->>ACP: ExecStreamElement stdout/screenshot
-  Runner->>Store: updateEntryBody(seq=11, isStreaming=false)
-  Runner->>Hub: finally -> publishLiveState(is_running=false, last_turn_settlement)
-```
-
-### 3.4 Multi-Bot Room Arbitration and Same-Origin VNC / Gateway Proxy Flow
-
-```mermaid
-sequenceDiagram
-  participant App as Desktop Client (1.17+)
-  participant Proxy as SandboxEdgeProxy
-  participant Room as GroupChatOrchestrator
-  participant Runner as ConversationTurnRunner
-  participant BotA as Seated Bot A (ACP / OpenAI)
-  participant Box as Remote sand (:1337 / :1340 / :6080 / :6081)
-
-  App->>Room: SendGrokBotUserMessage(room_id, "@BotA check the browser")
-  Room->>Room: Increment roundEpoch, persist & echo human message, prioritize @BotA
-  Room->>Runner: executeBotTurn(BotA, sessionKey=room_id, speakingMode="SEND_TO_USER_ONLY")
-  BotA->>Box: Playwright / Computer action via :1337 ExecService/Exec
-  BotA->>Runner: SendToUser("Page loaded, login form is visible.")
-  Runner-->>App: WatchFrame.rows (entry_kind="send-message", senderAgentId=BotA)
-  Note over BotA,Runner: Raw trailing agent_message_chunk / NO_REPLY discarded from room transcript
-
-  App->>Proxy: EnsureSandBox(agent_id=BotA)
-  Proxy-->>App: { networkToken, vncUrl: ".../box-vnc/w1/vnc.html?path=box-vnc/w1/websockify&network_token=...", forkVncBaseUrl, gatewayUrl }
-  App->>Proxy: GET /box-gateway/w1/api/getForeverBoxStatus (Bearer user_jwt)
-  Proxy->>Box: Allowlisted route -> strip Origin, rewrite Host & Authorization: Bearer SANDBOX_GATEWAY_TOKEN (:1340)
-  App->>Proxy: GET /box-vnc/w1/app/ui.js (no query param; Kit() sends cached x-anyrun-network-token)
-  Proxy->>Box: Verify userId owns path worker "w1" -> proxy static asset (:6080)
-  App->>Proxy: WS Upgrade /websockify?token=2&network_token=<w1_token> (forked window)
-  Proxy->>Box: Resolve worker "w1" from query network_token -> proxy WebSocket (:6081)
+  alt Agent already running in SandRunScheduler
+    Pipeline->>Runner: runner.steer(prompt) -> SandSteerInbox / AcpSteerCoordinator
+  else Agent idle
+    Pipeline->>Runner: SandRunScheduler.enqueue -> runner.run(prompt)
+    Runner->>Hub: RunLifecycle -> WatchFrame.agent_state(is_running=true, stale_after_ms=120000)
+    loop Token & Tool Streaming
+      Runner->>TM: hooks.transport.onUpdate({ type: "send-message" | "tool-call", streaming: true })
+      TM->>Hub: immediate streaming upsert (fixed seq & entryId, updatedSeq++)
+      Hub-->>App: WatchFrame.rows (live token-by-token update)
+    end
+    Runner->>TM: final checkpoint persisted in SandAgentDb (streaming: false)
+    TM->>Pub: flush("interactive") -> ServerTranscriptLedgerDb
+    Runner->>Hub: finally -> WatchFrame.agent_state(is_running=false, last_turn_settlement)
+  end
 ```
 
 ---
 
-## 4. SQLite Schema and Core TypeScript Interfaces
+## 4. 1-to-1 Northbound ConnectRPC to `e4c9fc7` Method Mapping
 
-### 4.1 SQLite Schema Summary (`src/storage/sqlite-db.ts`)
+Every northbound `1.17.0` RPC delegates directly to an existing `e4c9fc7` service method instead of reimplementing business logic:
 
-```sql
--- Accounts & PKCE / Refresh Token Families (60s rotation grace window)
-CREATE TABLE users (
-  user_id        INTEGER PRIMARY KEY AUTOINCREMENT,
-  auth_id        TEXT NOT NULL UNIQUE,   -- e.g. "github|user_01LOCALOWNER..."
-  email          TEXT NOT NULL,
-  terms_seen     INTEGER NOT NULL DEFAULT 0,
-  main_agent_id  TEXT,
-  runtime_json   TEXT NOT NULL DEFAULT '{}',
-  mcp_json       TEXT NOT NULL DEFAULT '{}',
-  created_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE refresh_tokens (
-  token_hash            TEXT PRIMARY KEY,
-  family_id             TEXT NOT NULL,
-  user_id               INTEGER NOT NULL REFERENCES users(user_id),
-  expires_at_ms         INTEGER NOT NULL,
-  superseded_at_ms      INTEGER,         -- Non-null once rotated; valid for 60_000ms grace replay
-  replacement_pair_json TEXT,            -- Cached new { accessToken, refreshToken } during grace window
-  revoked               INTEGER NOT NULL DEFAULT 0
-);
-
--- Agents, Multi-Bot Rooms, and Per-User Client Sidebar State
-CREATE TABLE agents (
-  agent_id       TEXT PRIMARY KEY,
-  owner_user_id  INTEGER NOT NULL REFERENCES users(user_id),
-  kind           TEXT NOT NULL CHECK (kind IN ('AGENT', 'ROOM')),
-  harness        TEXT NOT NULL DEFAULT 'temporal',
-  name           TEXT NOT NULL,
-  persona        TEXT NOT NULL DEFAULT '',
-  model_profile  TEXT,
-  worker_id      TEXT,
-  topic          TEXT,
-  created_at_ms  INTEGER NOT NULL,
-  updated_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE room_members (
-  room_id        TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-  member_agent_id TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-  seat_order     INTEGER NOT NULL,
-  PRIMARY KEY (room_id, member_agent_id)
-);
-
-CREATE TABLE agent_client_states (
-  user_id             INTEGER NOT NULL,
-  agent_id            TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-  last_read_seq       INTEGER NOT NULL DEFAULT 0,
-  hidden_from_sidebar INTEGER NOT NULL DEFAULT 0,
-  notifications_muted INTEGER NOT NULL DEFAULT 0,
-  updated_at_ms       INTEGER NOT NULL,
-  PRIMARY KEY (user_id, agent_id)
-);
-
--- Transcript Generations, Monotonic Sequences, Entries, Rollback Deletes, and FTS5
-CREATE TABLE transcript_scopes (
-  agent_id         TEXT NOT NULL,
-  session_id       TEXT NOT NULL DEFAULT '',
-  generation       INTEGER NOT NULL DEFAULT 1,
-  last_seq         INTEGER NOT NULL DEFAULT 0,
-  last_updated_seq INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (agent_id, session_id)
-);
-
-CREATE TABLE transcript_entries (
-  agent_id       TEXT NOT NULL,
-  session_id     TEXT NOT NULL DEFAULT '',
-  generation     INTEGER NOT NULL,
-  seq            INTEGER NOT NULL,
-  updated_seq    INTEGER NOT NULL,
-  entry_id       TEXT NOT NULL,
-  entry_kind     TEXT NOT NULL,          -- 'message' | 'send-message' | 'tool-call' | 'user-attachment' | 'event'
-  client_nonce   TEXT,                   -- Indexed for SendGrokBotUserMessage idempotency
-  is_streaming   INTEGER NOT NULL DEFAULT 0,
-  body_json      TEXT NOT NULL,          -- Raw UTF-8 SandTranscriptEntry JSON
-  created_at_ms  INTEGER NOT NULL,
-  PRIMARY KEY (agent_id, session_id, generation, seq),
-  UNIQUE (agent_id, session_id, generation, entry_id)
-);
-CREATE UNIQUE INDEX idx_transcript_nonce
-  ON transcript_entries(agent_id, client_nonce) WHERE client_nonce IS NOT NULL;
-CREATE INDEX idx_transcript_updated
-  ON transcript_entries(agent_id, session_id, generation, updated_seq);
-
-CREATE TABLE transcript_deletes (
-  agent_id       TEXT NOT NULL,
-  session_id     TEXT NOT NULL DEFAULT '',
-  generation     INTEGER NOT NULL,
-  seq            INTEGER NOT NULL,
-  updated_seq    INTEGER NOT NULL,
-  entry_id       TEXT NOT NULL,
-  PRIMARY KEY (agent_id, session_id, generation, seq)
-);
-
-CREATE VIRTUAL TABLE transcript_fts USING fts5(
-  agent_id UNINDEXED,
-  session_id UNINDEXED,
-  entry_id UNINDEXED,
-  source_kind UNINDEXED,                 -- 'MESSAGES' | 'FILES'
-  searchable_text
-);
-
--- Blobs, Synthesized Memories, and Scheduled Automations
-CREATE TABLE blobs (
-  blob_id        TEXT PRIMARY KEY,
-  owner_user_id  INTEGER NOT NULL,
-  sha256_hex     TEXT NOT NULL,
-  filename       TEXT NOT NULL,
-  mime_type      TEXT NOT NULL,
-  byte_length    INTEGER NOT NULL,
-  disk_path      TEXT NOT NULL,
-  created_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE memories (
-  memory_id      TEXT PRIMARY KEY,
-  user_id        INTEGER NOT NULL,
-  agent_id       TEXT,                   -- NULL for user-wide memory facts
-  fact_text      TEXT NOT NULL,
-  confidence     REAL NOT NULL,
-  updated_at_ms  INTEGER NOT NULL
-);
-
-CREATE TABLE automations (
-  automation_id  TEXT PRIMARY KEY,
-  agent_id       TEXT NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
-  name           TEXT NOT NULL,
-  cron_expr      TEXT NOT NULL,
-  timezone       TEXT NOT NULL DEFAULT 'UTC',
-  prompt_text    TEXT NOT NULL,
-  enabled        INTEGER NOT NULL DEFAULT 1,
-  next_run_at_ms INTEGER,
-  last_run_at_ms INTEGER
-);
-```
+| `1.17.0` ConnectRPC Method | Delegated `e4c9fc7` Class & Method | Adapter Translation Notes |
+| :--- | :--- | :--- |
+| `GrokBotService/ListGrokBotAgents` | `TranscriptManager.listAgents()` + `RosterProjection` | Maps agents (`KIND_AGENT`) and groups (`KIND_ROOM` + `seatedBots`), stamping `harness: "temporal"` |
+| `CreateGrokBotTemporalAgent` / `CreateGrokBotAgent` | `TranscriptManager.createAgent(profile, "user", { agentId, harness: "temporal" })` | Emits `roster_changed` on `WatchGrokBotTranscriptsHub` |
+| `UpdateGrokBotAgent` / `DeleteGrokBotAgent` | `TranscriptManager.updateAgent(id, patch)` / `deleteAgent(id)` | Cleans per-agent `SandAgentDb` directory and `ServerTranscriptLedgerDb` rows |
+| `CreateGrokBotRoom` / `SetGrokBotRoomMembers` | `GroupChatGlue.createGroup(args)` / `TranscriptManager.setGroupMembers(id, ids)` | Uses `e4c9fc7`'s native room profile & `GroupStore` |
+| `SendGrokBotUserMessage` | `SendPipeline.sendPrompt(prompt, { clientNonce: req.messageId })` (or `GroupChatGlue.postToGroupWithStatus`) | Routes mid-turn messages automatically to `TranscriptManager.steerTurn` -> `SandAgentRunner.steer` / `AcpSandRunner.steer` |
+| `GetGrokBotSendStatus` | `SendPipeline.promptAcceptanceStatus({ agentId, clientNonce })` | Directly backed by `e4c9fc7` `PromptAcceptanceLedger` |
+| `InterruptGrokBotAgentRun` | `RunnerRegistry.interruptRun(agentId, "user_interrupt", "user")` | Cancels `AbortController` (Path A) or sends ACP `session/cancel` + `abortTurnQueue` (Path B) |
+| `StartFreshGrokBotConversation` | `TranscriptManager.resetConversation(agentId)` | Increments `generation` in `TranscriptEntryPublisher` ledger and emits `WatchFrame.cleared` |
+| `RollBackGrokBotConversation` | `TranscriptManager.rollBackConversation(agentId, targetEntryId)` | Emits `entry-deleted` mutations -> `TranscriptEntryPublisher` allocates monotonic `updatedSeq` `deletes` |
+| `ListGrokBotTranscriptEntries` | `ServerTranscriptLedgerDb.listEntriesDesc({ agentId, generation, beforeSeq, limit })` | `WHERE seq < beforeSeq ORDER BY seq DESC LIMIT limit`, `updated_seq_locked: true` |
+| `SearchGrokBotTranscripts` | `SearchIndexService` (`TranscriptManager.searchAgents` / `searchMedia`) | Powered directly by `e4c9fc7`'s `extensions/content-search/search-index-db.ts` |
+| `List/Set/Delete/Run*Automation*` | `TranscriptManager.getAgentAutomations` / `listAllAutomations` / `setAgentAutomationEnabled` / `deleteAgentAutomation` / `runAgentAutomationNow` | Powered directly by `e4c9fc7`'s `AutomationStore` & `AutomationRuntime` |
+| `Respond/DismissGrokBotWidget` | `TranscriptManager.respondToWidget` / `dismissWidget` (`WidgetResponses`) | Resumes suspended tool/widget state inside `TranscriptManager` |
+| `Submit/DismissGrokBotUserForm` | `TranscriptManager.submitUserForm` / `dismissUserForm` (`UserFormService`) | Resumes `user-form-tool.ts` wait promise in `SandAgentRunner` / `InternalMcpToolBridge` |
+| `SubmitGrokBotSecret` / `Send/DiscardDraft` / `React*` | `TranscriptManager.submitSecret` / `sendDraft` / `discardDraft` / `reactToMessage` | Direct 1:1 passthrough |
+| `ResolveGrokBotAutoReviewApproval` | `SandAgentRunner.resolveAutoReviewApproval(id, res)` (`AutoReviewService`) | Direct 1:1 passthrough |
+| `ListGrokBotUserBotMemories` | `MemoryService` (`extensions/memory/memory-service.ts`) | Reads `MEMORY.md` / synthesized facts produced by `MemorySynthesisService` |
+| `AgentStoreService/Read*` & `List*` | `RemoteFileAndStoreBridge` + `agent-store-sand-files.ts` | Confines paths under `/cursor/stores` and reads live via `:1337` `RemoteResourceAccessor` |
 
 ---
 
-### 4.2 Storage and Streaming Contracts (`src/storage/*`, `src/streaming/*`)
+## 5. Exact `node:sqlite` Schemas and Seam TypeScript Contracts
+
+### 5.1 Two-Layer `node:sqlite` Storage Layout
+
+1. **Per-Agent Native `SandAgentDb` (`${DATA_DIR}/agents/<agent_id>/store.db` — Unchanged from `e4c9fc7` `agent-db-schema.ts`):**
+   ```sql
+   CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+   CREATE TABLE IF NOT EXISTS blobs (id TEXT PRIMARY KEY, data BLOB NOT NULL) STRICT;
+   CREATE TABLE IF NOT EXISTS transcript_entries (
+     seq   INTEGER PRIMARY KEY,
+     id    TEXT NOT NULL UNIQUE,
+     entry TEXT NOT NULL -- Raw SandTranscriptEntry JSON ("message", "send-message", "tool-call", ...)
+   ) STRICT;
+   CREATE TABLE IF NOT EXISTS automation_completion_inbox (
+     seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, text TEXT NOT NULL,
+     attribution TEXT NOT NULL, acknowledged INTEGER NOT NULL DEFAULT 0
+   ) STRICT;
+   ```
+2. **Server Control-Plane & Watch Ledger (`${DATA_DIR}/control-plane.db` — Added by `OpenGrokBotService`):**
+   ```sql
+   CREATE TABLE IF NOT EXISTS auth_users (
+     user_id INTEGER PRIMARY KEY AUTOINCREMENT,
+     auth_id TEXT NOT NULL UNIQUE,
+     email TEXT NOT NULL,
+     terms_seen INTEGER NOT NULL DEFAULT 0,
+     created_at_ms INTEGER NOT NULL
+   ) STRICT;
+
+   CREATE TABLE IF NOT EXISTS auth_refresh_tokens (
+     token_hash TEXT PRIMARY KEY,
+     family_id TEXT NOT NULL,
+     user_id INTEGER NOT NULL,
+     expires_at_ms INTEGER NOT NULL,
+     superseded_at_ms INTEGER,       -- 60_000ms grace window for multi-process client refresh races
+     replacement_json TEXT,
+     revoked INTEGER NOT NULL DEFAULT 0
+   ) STRICT;
+
+   -- Populated in-process by e4c9fc7 TranscriptEntryPublisher.deps.commit() + live streaming updates
+   CREATE TABLE IF NOT EXISTS server_transcript_rows (
+     agent_id TEXT NOT NULL,
+     session_id TEXT NOT NULL DEFAULT '',
+     generation INTEGER NOT NULL,
+     seq INTEGER NOT NULL,
+     updated_seq INTEGER NOT NULL,
+     entry_id TEXT NOT NULL,
+     entry_kind TEXT NOT NULL,
+     body BLOB NOT NULL,
+     PRIMARY KEY (agent_id, session_id, generation, seq)
+   ) STRICT;
+   CREATE INDEX IF NOT EXISTS idx_server_rows_updated
+     ON server_transcript_rows(agent_id, session_id, generation, updated_seq);
+
+   CREATE TABLE IF NOT EXISTS server_transcript_deletes (
+     agent_id TEXT NOT NULL,
+     session_id TEXT NOT NULL DEFAULT '',
+     generation INTEGER NOT NULL,
+     seq INTEGER NOT NULL,
+     updated_seq INTEGER NOT NULL,
+     entry_id TEXT,
+     PRIMARY KEY (agent_id, session_id, generation, seq)
+   ) STRICT;
+   ```
+
+---
+
+### 5.2 Seam 2A — `OpenAIChatPromptExecutor` (`extends e4c9fc7 BasePromptExecutor`)
+
+Verified directly against `../packages/chat-inference/dist/base.js`, `mock-prompt-executor.js`, and `ProtoPromptExecutor` (`../packages/chat-inference-proto/dist/client.js`):
 
 ```typescript
-export interface TranscriptScopeKey {
-  agentId: string;
-  sessionId: string; // "" for primary thread
+import { BasePromptBuilder, BasePromptExecutor } from "../../ported/packages/chat-inference/dist/base.js";
+
+export type SandFullStreamPart =
+  | { type: "text-delta"; textDelta: string }
+  | { type: "reasoning"; textDelta: string; signature?: string }
+  | { type: "tool-call-streaming-start"; toolCallId: string; toolName: string }
+  | { type: "tool-call-delta"; toolCallId: string; toolName: string; argsTextDelta: string }
+  | { type: "tool-call"; toolCallId: string; toolName: string; args: Record<string, unknown> }
+  | { type: "error"; error: Error }
+  | {
+      type: "finish";
+      finishReason: "stop" | "tool-calls" | "length" | "content-filter" | "error";
+      usage: { promptTokens: number; completionTokens: number; totalTokens: number };
+      response: { id: string; timestamp: Date; modelId: string };
+    };
+
+export interface SandPromptStreamReturn {
+  fullStream: AsyncIterable<SandFullStreamPart>;
+  response: Promise<{
+    id: string;
+    modelId: string;
+    timestamp: Date;
+    messages: Array<{ role: "assistant"; content: unknown; id: string }>;
+    error?: Error;
+  }>;
+  usage: Promise<{ promptTokens: number; completionTokens: number; totalTokens: number }>;
+  extendedUsage: Promise<{
+    inputTokens: number;
+    outputTokens: number;
+    cacheReadTokens?: number;
+    cacheWriteTokens?: number;
+    reasoningTokens?: number;
+  }>;
+  providerMetadata: Promise<Record<string, unknown> | undefined>;
+  invocationId: Promise<string>;
 }
 
-export interface StoredTranscriptEntry {
+export class OpenAIChatPromptExecutor extends BasePromptExecutor {
+  constructor(builder: BasePromptBuilder, private readonly cfg: OpenAIChatConfig) {
+    super(builder);
+  }
+
+  /**
+   * 1. Calls `this.requestMessages({ nativeStepScopedSystemMessages: false })` from `BasePromptExecutor`
+   *    so step-scoped system reminders (`SendMessageReminderMiddleware`, etc.) render automatically.
+   * 2. Strips proprietary historical thinking signatures/redacted blobs.
+   * 3. Converts tool results so ALL `role: "tool"` messages in a parallel batch appear before any
+   *    synthetic `role: "user"` screenshot `image_url` part, pruning screenshots older than `maxVisualSteps`.
+   */
+  override stream(
+    ctx: SandContext,
+    invocationId: string,
+    tools: SandToolSchema[] | undefined,
+    options?: { maxTokens?: number; acceptedUnadvertisedToolNames?: string[] },
+  ): SandPromptStreamReturn;
+}
+```
+
+---
+
+### 5.3 Seam 2B — `AcpSandRunner` (`TurnExecutionRegistry` Provider)
+
+Verified directly against `src/host/extensions/turn-execution/turn-execution-service.ts` and `src/host/extensions/transcript/runner-registry.ts`:
+
+```typescript
+export interface TurnExecutionProvider {
+  isInferenceReady(): Promise<boolean>;
+  createRunner(session: SandAgentSession, hooks: RunnerLifecycleHooks): SandAgentRunnerLike;
+  createGroupMemberRunner(
+    session: SandAgentSession,
+    hooks: RunnerLifecycleHooks,
+    options?: { originRoomId?: string },
+  ): SandAgentRunnerLike;
+}
+
+export class AcpSandRunner implements SandAgentRunnerLike {
+  constructor(
+    private readonly session: SandAgentSession,
+    private readonly hooks: RunnerLifecycleHooks,
+    private readonly supervisor: AcpProcessSupervisor,
+    private readonly mcpBridge: InternalMcpToolBridge,
+    private readonly steerCoordinator: AcpSteerCoordinator,
+    private readonly opts: { groupMemberTurn: boolean; originRoomId?: string },
+  ) {}
+
+  /**
+   * - Acquires isolated per-`(session.id, conversationScope)` ACP process (`HOME`, `--gemini-dir`, `bwrap`).
+   * - Registers `e4c9fc7`'s actual `turn-toolset.ts` tools (`SendMessage`, `UpdateState`, `UserForm`,
+   *   `RemoteWorkerSandBox` `:1337` tools) onto `InternalMcpToolBridge` for this turn.
+   * - Translates `agent_message_chunk` into `hooks.transport.onUpdate` in 1:1 turns, while enforcing
+   *   `SendMessage`-only public output when `opts.groupMemberTurn === true` (matching `deliverableGroupPost`).
+   * - Advances `AcpSteerCoordinator.advanceStepEpoch()` on `PreInvocation` (`agy`), ACP `usage_update`
+   *   (`claude`/`codex`), `afterAgentThought`/`afterAgentResponse` (`cursor`), or post-tool text/thought chunk.
+   */
+  async run(prompt: SandRunPromptInput, runOpts?: SandRunOptions): Promise<SandRunOutcome>;
+
+  /** Called by `TranscriptManager.steerTurn` when a mid-turn user message arrives. */
+  steer(prompt: SandSteerPrompt, options?: Record<string, unknown>): boolean;
+
+  /** Called by `RunnerRegistry.interruptRun` -> sends ACP `session/cancel` and aborts `SteerQueue`. */
+  interrupt(reason: string, supersede?: boolean): boolean;
+
+  reset(): void;
+}
+```
+
+---
+
+### 5.4 Seam 1 — `RemoteWorkerSandBox` (`extends e4c9fc7 LoopbackSandBox`)
+
+Verified directly against `src/host/box/loopback-sand-box.ts` and `src/host/box/box-remote-accessor.ts`:
+
+```typescript
+import { LoopbackSandBox } from "../../ported/host/box/loopback-sand-box.js";
+
+export class RemoteWorkerSandBox extends LoopbackSandBox {
+  constructor(private readonly worker: WorkerEndpoint, options?: LoopbackSandBoxOptions) {
+    super({
+      ...options,
+      host: worker.execHost,       // Remote Host-B IP/hostname (port 1337)
+      authToken: worker.execToken, // Sent as `Authorization: Bearer <execToken>` by createBoxTransport()
+    });
+  }
+
+  /** Overrides local `fs.readdir(this.windowTokenDir)` in `LoopbackSandBox` to query via `:1337` `lsExecutorResource`. */
+  override async listBoundForkWindows(): Promise<number[]>;
+
+  /**
+   * Ensures `/opt/sand/sand-host/sand-browser-driver-source.cjs` inside the unmodified `520daed+`
+   * container is materialized into `/tmp/.sand-browser/driver-<hash>.mjs` before `SandBrowserDriver` connects.
+   */
+  async ensureRemoteBrowserDriverMaterialized(ctx: SandContext): Promise<string>;
+}
+```
+
+---
+
+### 5.5 Seam 3 — In-Process `TranscriptEntryPublisher` Commit Hook & `WatchGrokBotTranscriptsHub`
+
+Verified directly against `src/host/extensions/transcript-publish/extension.ts` (`TranscriptEntryPublisher`):
+
+```typescript
+export interface InProcessTranscriptCommitArgs {
   agentId: string;
-  sessionId: string;
+  sessionId?: string;
   generation: number;
-  seq: bigint;
-  updatedSeq: bigint;
-  entryId: string;
-  entryKind: "message" | "send-message" | "tool-call" | "user-attachment" | "event";
-  clientNonce?: string;
-  isStreaming: boolean;
-  bodyBytes: Uint8Array;
+  entries: Array<{
+    seq: number;
+    updatedSeq: number;
+    entryId: string;
+    entryKind: string;
+    body: Uint8Array; // Always stored inline in ServerTranscriptLedgerDb; never sets blobHash on Watch frames
+  }>;
+  deletes: Array<{ seq: number; updatedSeq: number; entryId?: string }>;
 }
 
-export interface EntryDeleteRecord {
-  seq: bigint;
-  updatedSeq: bigint;
-  entryId: string;
-}
+export class ServerTranscriptLedgerDb {
+  /** Wired directly into `new TranscriptEntryPublisher({ commit: (c) => ledgerDb.commitAndFanOut(c), ... })`. */
+  commitFromPublisher(commit: InProcessTranscriptCommitArgs): {
+    committedCount: number;
+    deletedCount: number;
+    rejections: Array<{ seq: number; currentUpdatedSeq: number }>;
+  };
 
-export class TranscriptStore {
-  getCurrentGeneration(scope: TranscriptScopeKey): { generation: number; lastUpdatedSeq: bigint };
-  findByClientNonce(agentId: string, clientNonce: string): StoredTranscriptEntry | undefined;
-  appendEntry(scope: TranscriptScopeKey, kind: StoredTranscriptEntry["entryKind"], body: Record<string, unknown>, opts?: { clientNonce?: string; isStreaming?: boolean }): StoredTranscriptEntry;
-  updateEntryBody(scope: TranscriptScopeKey, seq: bigint, body: Record<string, unknown>, opts?: { isStreaming?: boolean }): StoredTranscriptEntry;
-  /** Enforces `seq < beforeSeq ORDER BY seq DESC LIMIT limit` and sets `updatedSeqLocked = true`. */
-  listEntriesDesc(params: { scope: TranscriptScopeKey; generation?: number; beforeSeq?: bigint; limit: number }): {
+  /** Fast-path in-place streaming update from `hooks.transport.onUpdate` (`updated_seq++`, same `seq` & `entryId`). */
+  upsertLiveStreamingEntry(agentId: string, sessionId: string, generation: number, seq: number, entryId: string, entryKind: string, bodyBytes: Uint8Array): bigint;
+
+  /** Serves `GrokBotService/ListGrokBotTranscriptEntries` (`seq < beforeSeq ORDER BY seq DESC`, `updated_seq_locked: true`). */
+  listEntriesDesc(query: { agentId: string; sessionId?: string; generation?: number; beforeSeq?: bigint; limit: number }): {
     generation: number;
-    entries: StoredTranscriptEntry[];
+    entries: GrokBotTranscriptEntryProto[];
     updatedSeqLocked: true;
   };
-  listCatchUpAfterUpdatedSeq(scope: TranscriptScopeKey, generation: number, afterUpdatedSeq: bigint): {
-    entries: StoredTranscriptEntry[];
-    deletes: EntryDeleteRecord[];
-  };
-  incrementGeneration(scope: TranscriptScopeKey): { newGeneration: number };
-  /** Deletes rows `seq >= fromSeq` and allocates a strictly increasing `updated_seq` per deleted row. */
-  rollbackFromSeq(scope: TranscriptScopeKey, fromSeq: bigint): { generation: number; deletes: EntryDeleteRecord[] };
-  closeDanglingStreamingEntriesOnStartup(): number;
-}
-
-export class LiveStateTracker {
-  markTurnStarted(userId: number, scope: TranscriptScopeKey, turnId: string, clientNonce?: string): GrokBotAgentLiveState;
-  updateActivity(userId: number, scope: TranscriptScopeKey, activityLabel: string): GrokBotAgentLiveState;
-  /** Guarantees `updatedAtMs = Math.max(prev + 1, Date.now())` and emits `is_running: false`. */
-  settleTurn(userId: number, scope: TranscriptScopeKey, settlement: TurnSettlementInfo): GrokBotAgentLiveState;
-  getSnapshotForUser(userId: number): { live: GrokBotAgentLiveState[]; client: GrokBotAgentClientState[] };
-}
-
-export class TranscriptWatchHub {
-  subscribe(req: WatchGrokBotTranscriptsRequest, writer: ConnectStreamWriter, userId: number, signal: AbortSignal): Promise<void>;
-  /** Sets `body_omitted = true` and leaves `blob_hash = undefined` whenever `bodyBytes.byteLength > sub.inlineBodyMaxBytes`. */
-  publishRows(userId: number, scope: TranscriptScopeKey, generation: number, entries: StoredTranscriptEntry[], deletes?: EntryDeleteRecord[]): void;
-  publishCleared(userId: number, scope: TranscriptScopeKey, newGeneration: number): void;
-  publishLiveState(userId: number, liveStates: GrokBotAgentLiveState[], snapshot?: boolean): void;
-  publishComputerActions(userId: number, actions: ComputerPointerAction[]): void;
-  publishAgentStateChanged(userId: number, agentId: string, families: Array<"automations" | "skills" | "memoryFacts" | "libraryFiles" | "subagents">): void;
-  publishRosterChanged(userId: number, change: RosterChangePayload): void;
-  publishTurnFailed(userId: number, scope: TranscriptScopeKey, errorBanner: string): void;
 }
 ```
 
 ---
 
-### 4.3 Sandbox, Edge Proxy, and Unified Tool Contracts (`src/sandbox/*`, `src/tools/*`, `src/edge/sandbox-edge-proxy.ts`)
+## 6. Stage-by-Stage Porting & Integration Plan (Aligned with `ROADMAP.md`)
 
-```typescript
-export interface WorkerEndpoint {
-  workerId: string;
-  execUrl: string;        // e.g. "http://10.0.0.20:1337"
-  execToken: string;      // Bearer token for :1337
-  gatewayUrl: string;     // e.g. "http://10.0.0.20:1340"
-  gatewayToken: string;   // Bearer token injected on /box-gateway/*
-  vncUrl: string;         // e.g. "http://10.0.0.20:6080"
-  forkVncUrl: string;     // e.g. "http://10.0.0.20:6081"
-}
-
-export interface NetworkTokenClaims {
-  userId: number;
-  workerId: string;
-  expMs: number;
-}
-
-export class SandboxRegistry {
-  resolveWorkerForAgent(agentId: string): WorkerEndpoint;
-  verifyUserOwnsWorker(userId: number, workerId: string): boolean;
-  mintNetworkToken(userId: number, workerId: string, ttlMs?: number): string;
-  verifyNetworkToken(token: string): NetworkTokenClaims | null;
-  buildEnsureSandBoxUrls(userId: number, workerId: string): {
-    networkToken: string;
-    vncUrl: string;         // "${PUBLIC_BASE_URL}/box-vnc/${id}/vnc.html?path=box-vnc/${id}/websockify&network_token=${tok}"
-    forkVncBaseUrl: string; // "${PUBLIC_BASE_URL}/box-fork-vnc/${id}"
-    gatewayUrl: string;     // "${PUBLIC_BASE_URL}/box-gateway/${id}"
-  };
-}
-
-export class ExecDaemonClient {
-  execShell(worker: WorkerEndpoint, req: { command: string; cwd?: string; timeoutMs?: number; background?: boolean }, signal?: AbortSignal): Promise<ShellExecOutput>;
-  awaitShell(worker: WorkerEndpoint, jobId: string, timeoutMs?: number, signal?: AbortSignal): Promise<ShellExecOutput>;
-  readFile(worker: WorkerEndpoint, absPath: string, range?: { offset?: number; limit?: number }): Promise<{ content: Uint8Array; totalBytes: number }>;
-  writeFile(worker: WorkerEndpoint, absPath: string, content: Uint8Array): Promise<void>;
-  deleteFile(worker: WorkerEndpoint, absPath: string): Promise<void>;
-  listDir(worker: WorkerEndpoint, absPath: string): Promise<DirEntryInfo[]>;
-  grep(worker: WorkerEndpoint, req: GrepQuery): Promise<GrepMatch[]>;
-  computerUse(worker: WorkerEndpoint, action: X11ComputerAction): Promise<{ screenshotPng?: Uint8Array; cursor?: { x: number; y: number } }>;
-}
-
-export class FileStagingService {
-  /** Validates `entryId` (`^[A-Za-z0-9_-]{1,64}$`) and `path.posix.basename(filename)` before writing over `:1337`. */
-  stageUserAttachmentsToSandbox(worker: WorkerEndpoint, entryId: string, attachments: AttachmentRef[]): Promise<StagedSandboxFile[]>;
-  captureSandboxArtifactToBlobStore(userId: number, worker: WorkerEndpoint, sandboxPath: string): Promise<BlobMetadata>;
-  /** Confines realpath strictly under `/cursor/stores` (rejecting `..` and symlink escapes). */
-  readConfinedStoreFile(worker: WorkerEndpoint, storeRelPath: string): Promise<Uint8Array>;
-  listConfinedStoreDir(worker: WorkerEndpoint, storeRelPath: string): Promise<DirEntryInfo[]>;
-}
-
-export interface TurnOutputSink {
-  readonly speakingMode: "DIRECT_1ON1" | "ROOM_SEND_TO_USER_ONLY";
-  emitSendToUserMessage(payload: SendMessagePayload): Promise<{ entryId: string }>;
-  emitToolCallLifecycle(toolCallId: string, toolName: string, state: "running" | "completed" | "failed", summary?: Record<string, unknown>): void;
-  emitComputerPointer(action: ComputerPointerAction): void;
-}
-
-export interface AgentToolDefinition<TArgs = Record<string, unknown>> {
-  name: string;
-  description: string;
-  jsonSchema: Record<string, unknown>;
-  mutating: boolean;
-  execute(args: TArgs, ctx: ToolExecutionContext): Promise<ToolExecutionResult>;
-}
-```
-
----
-
-### 4.4 Dual Inference and Hook-Steering Contracts (`src/inference/*`, `bin/ogbs-steer-hook.mjs`)
-
-```typescript
-export type PromptStreamEvent =
-  | { type: "text_delta"; text: string }
-  | { type: "reasoning_delta"; text: string }
-  | { type: "tool_call"; toolCallId: string; name: string; argumentsJson: string }
-  | { type: "usage"; inputTokens: number; outputTokens: number }
-  | { type: "finish"; stopReason: "stop" | "tool_calls" | "length" | "cancelled" };
-
-export interface PromptExecutor {
-  stream(req: PromptStreamRequest, signal: AbortSignal): AsyncIterable<PromptStreamEvent>;
-}
-
-export class OpenAIChatExecutor implements PromptExecutor {
-  /**
-   * Strips proprietary historical signatures, emits all `role: "tool"` messages for a parallel
-   * `tool_calls` batch first, then appends synthetic `role: "user"` screenshot image parts
-   * (pruned to the most recent `maxVisualSteps` turns).
-   */
-  buildWireMessages(history: CanonicalTurnMessage[], systemPrompt: string): OpenAIChatMessage[];
-  stream(req: PromptStreamRequest, signal: AbortSignal): AsyncIterable<PromptStreamEvent>;
-}
-
-export type AcpCliKind = "claude" | "codex" | "agy" | "cursor";
-
-export interface SteerItem {
-  steerId: string;
-  userText: string;
-  status: "PENDING" | "LEASED" | "COMMITTED";
-  leasedEpoch: number | null;
-  textDelivered: boolean;
-}
-
-export class AcpSteerCoordinator {
-  enqueueSteer(ogbsSessionId: string, steerId: string, userText: string): void;
-  /**
-   * Advances `currentStepEpoch` and transitions `LEASED (textDelivered === true) -> COMMITTED`
-   * on: `PreInvocation` (agy), ACP `usage_update` (claude/codex), `afterAgentThought` /
-   * `afterAgentResponse` (cursor), or first post-tool `agent_message_chunk` / `agent_thought_chunk`.
-   */
-  advanceStepEpoch(ogbsSessionId: string, signalSource: "pre_invocation" | "usage_update" | "cursor_after_hook" | "post_tool_chunk"): void;
-  handleHookDrain(req: {
-    ogbsSessionId: string;
-    hmacToken: string;
-    cli: AcpCliKind;
-    event: string;
-    toolName?: string;
-    invocationNum?: number;
-  }): Record<string, unknown>;
-  abortTurnQueue(ogbsSessionId: string): void;
-}
-
-export class AcpProcessSupervisor {
-  /**
-   * Creates per-`(agentId, sessionKey)` isolated `HOME`, `<session_cwd>`, `--gemini-dir` +
-   * `--app-data-dir` / `CODEX_HOME`, writes read-only hook config invoking `ogbs-steer-hook`,
-   * strips all service env secrets, and wraps in `bwrap --unshare-all --share-net` when required.
-   */
-  ensureSessionProcess(params: {
-    agentId: string;
-    sessionKey: string;
-    cli: AcpCliKind;
-    mcpServerUrl: string;
-  }): Promise<ManagedAcpProcess>;
-  terminateSessionProcess(sessionKey: string): Promise<void>;
-}
-```
-
----
-
-### 4.5 Orchestration and Northbound Edge Contracts (`src/orchestration/*`, `src/edge/*`)
-
-```typescript
-export class ConversationTurnRunner {
-  /** Scans SQLite at boot: marks dangling `is_streaming = 1` rows false and synthesizes aborted tool results. */
-  recoverInterruptedTurnsOnStartup(): void;
-  /**
-   * Idempotent on `(agentId, req.messageId)`:
-   * - Returns `DELIVERY_DUPLICATE` if `client_nonce` already exists;
-   * - Persists & echoes user entry (`clientNonce: req.messageId`);
-   * - Starts a new turn if idle, or pushes into native/ACP `SteerQueue` if an active turn is running.
-   */
-  dispatchDirectUserMessage(userId: number, agentId: string, req: SendGrokBotUserMessageRequest): Promise<SendGrokBotUserMessageResponse>;
-  executeBotTurn(params: {
-    userId: number;
-    agentId: string;
-    transcriptScope: TranscriptScopeKey;
-    acpSessionKey: string;
-    speakingMode: "DIRECT_1ON1" | "ROOM_SEND_TO_USER_ONLY";
-    promptOverride?: CanonicalTurnMessage[];
-    roundPreemptedCheck?: () => boolean;
-  }): Promise<{ spokeViaSendToUser: boolean }>;
-  interruptRun(userId: number, scope: TranscriptScopeKey): Promise<void>;
-  startFreshConversation(userId: number, scope: TranscriptScopeKey): Promise<{ newGeneration: number }>;
-  rollBackConversation(userId: number, scope: TranscriptScopeKey, fromSeq: bigint): Promise<void>;
-}
-
-export class GroupChatOrchestrator {
-  /**
-   * Acquires per-room scheduling state, increments `roundEpoch` (preempting any in-flight prior
-   * bot queue via `isCurrentRound()`), echoes the human message, orders candidate bots (`@mention`
-   * first, then seated members), caps chained bot replies at `GROUP_MAX_MEMBER_TURNS`, and enforces
-   * `ROOM_SEND_TO_USER_ONLY` so raw `agent_message_chunk` / `NO_REPLY` never leaks into the room.
-   */
-  dispatchRoomUserMessage(userId: number, roomId: string, req: SendGrokBotUserMessageRequest): Promise<SendGrokBotUserMessageResponse>;
-  formatPerspectiveTranscript(roomId: string, targetBotId: string, entries: StoredTranscriptEntry[]): CanonicalTurnMessage[];
-}
-
-export class AuthController {
-  handleAuthRoute(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
-  verifyBearerJwt(authHeader: string | undefined, opts?: { allowExpiredForXaiRelay?: boolean }): AuthPrincipal;
-}
-
-export class SandboxEdgeProxy {
-  /**
-   * Handles:
-   * - `/box-vnc/<worker_id>/*` -> `<worker>:6080` (query `?network_token=` worker check OR authenticated `userId` RBAC ownership of `<worker_id>`);
-   * - `/box-fork-vnc/<worker_id>/*` -> `<worker>:6081` (same RBAC immunity against `Kit()` host-cached headers);
-   * - `/box-gateway/<worker_id>/*` -> `<worker>:1340` (strict 6-route allowlist: `/health`, `/events`, `/events/echo`, and `/api/(getForeverBoxStatus|ensureForeverBox|handBackForeverBox|setScreenSeat|getHostSettings|setHostSettings)`; strips `Origin`, `x-sand-gateway-credential`, `x-sand-gateway-token`; rewrites `Host` and `Authorization: Bearer ${SANDBOX_GATEWAY_TOKEN}`);
-   * - `/blobs/*` -> same-origin signed attachment/store upload & download handlers.
-   */
-  handleProxyHttp(req: IncomingMessage, res: ServerResponse): Promise<boolean>;
-  /** Routes `/box-vnc/<worker_id>/websockify` and pathless root `/websockify` (via `?network_token=` + `?token=<windowIndex>`). */
-  handleWebSocketUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void>;
-}
-```
-
----
-
-## 5. Stage-by-Stage File Build Plan (Mapped to `ROADMAP.md`)
-
-| Stage | Files Introduced / Completed | File Count | Milestone Verification Target |
-| :--- | :--- | :-: | :--- |
-| **Stage 1** — Protocol Skeleton, PKCE Sign-In & Roster | `src/index.ts`, `src/config/env.ts`, `src/proto/{connect-codec,grokbot-schemas,transcript-types}.ts`, `src/storage/{sqlite-db,auth-store,roster-store,transcript-store}.ts`, `src/streaming/{live-state-tracker,transcript-watch-hub}.ts`, `src/edge/{auth-controller,connect-router,grokbot-rpc-handler,auxiliary-rpc-handlers}.ts` | **15** | Unmodified `1.17.0` client signs in via `/loginDeepControl` (`SAND_DEV_AUTH_FLOW=0`), hydrates roster/rooms, opens `WatchGrokBotTranscripts` & `WatchSandBoxMigration`, parks `local-exec-daemon` quietly with zero background errors |
-| **Stage 2** — Native Turn Runner & OpenAI Adapter | `src/tools/{tool-types,interaction-tools}.ts`, `src/inference/{prompt-executor,openai-chat-executor}.ts`, `src/orchestration/{interaction-wait-registry,system-prompt-builder,conversation-turn-runner}.ts` | **7** | End-to-end 1:1 streaming chat over `/v1/chat/completions`, `clientNonce` deduplication, `turnSteer`, `Interrupt`, `StartFresh`, `RollBack`, and restart crash recovery |
-| **Stage 3** — Decoupled Remote `sand` (`:1337` & VNC) | `src/proto/exec-daemon-schemas.ts`, `src/storage/blob-store.ts`, `src/sandbox/{sandbox-registry,exec-daemon-client,playwright-session-client,file-staging-service}.ts`, `src/tools/sandbox-tools.ts`, `src/edge/sandbox-edge-proxy.ts` | **8** | Cross-host `:1337` `Shell`/FS/X11/Playwright tools, zero-shared-disk attachment & `/cursor/stores` sync, primary `:6080` + forked `:6081` VNC + `:1340` `forever-box` window preview |
-| **Stage 4** — ACP Adapter & Hook-Based Steering | `bin/ogbs-steer-hook.mjs`, `src/inference/{acp-process-supervisor,acp-steer-coordinator,internal-mcp-server,acp-turn-adapter}.ts` | **5** | Claude Code, Codex CLI, Antigravity `agy`, and Cursor Agent turns with fail-closed Host-A tool blocking, loopback MCP sandbox tools, and timer-free `step_epoch` mid-turn steering |
-| **Stage 5** — Multi-Bot Rooms, Memory, Cron & Cards | `src/storage/memory-automation-store.ts`, `src/orchestration/{group-chat-orchestrator,background-services}.ts` (+ FTS5, interactive card resolvers, STT/TTS, Dockerfile) | **3** *(+ extensions)* | Multi-bot `@mention` rooms (`SendToUser`-only), two-stage background memory synthesis, cron routines, interactive forms/widgets/approvals, FTS5 search, and Docker deployment |
-| **Total** | **All packages (`bin/` + `src/`)** | **38** | **Complete self-hosted `OpenGrokBotService`** |
+| Stage | Ported `e4c9fc7` Modules Activated | New `src/ogbs/*` Files Built | Count | Verification Target |
+| :--- | :--- | :--- | :-: | :--- |
+| **Stage 1** — Extraction, Auth, ConnectRPC Edge & Roster | `SandHost`, `SandAgentDb`, `SandAgentSessionStore`, `TranscriptManager` (roster/groups CRUD), `TranscriptEntryPublisher`, `SettingsService` | `tools/extract-e4c9fc7.mjs`, `src/ogbs/{index,config}.ts`, `host/open-extension-registry.ts`, `proto/{connect-framing,aiserver-v1-descriptors}.ts`, `transcript-watch/{server-transcript-ledger-db,watch-transcripts-hub}.ts`, `edge/{pkce-auth-controller,grokbot-service-adapter}.ts` | **10** | `e4c9fc7` extracted & booting cleanly on Node 22 `node:sqlite`; unmodified `1.17.0` client signs in (`SAND_DEV_AUTH_FLOW=0`), creates/lists `temporal` agents & rooms, holds `WatchGrokBotTranscripts`, `WatchSandBoxMigration`, and `local-exec-daemon` idle stubs open with zero errors |
+| **Stage 2** — `SandAgentRunner` + `OpenAIChatPromptExecutor` | `packages/chat-inference`, `packages/agent`, `SandAgentRunner`, `SandSteerInbox`, `SendPipeline`, `PromptAcceptanceLedger`, `SandRunScheduler`, `RunnerRegistry`, `RunLifecycle` | `src/ogbs/inference/{openai-chat-prompt-executor,open-host-inference}.ts` | **2** | Full 1:1 `e4c9fc7` native agent loop running over `/v1/chat/completions` SSE (`SendMessage`, `UpdateState`, `clientNonce` deduplication, `SandSteerInbox` mid-turn steering, `Interrupt`, `resetConversation`, `rollBackConversation`, startup `SandAgentDb` crash recovery) |
+| **Stage 3** — Decoupled Remote `sand` Worker (`:1337` & VNC/Gateway) | `packages/agent-exec`, `LoopbackSandBox`, `SharedDesktopSandBox`, `BoxRemoteExecManager`, `uploadFileViaExecDaemon`, `SandBrowserDriver`, `AttachmentsService`, `agent-store-sand-files.ts` | `src/ogbs/box/{worker-pool-registry,remote-worker-sand-box,remote-file-and-store-bridge}.ts`, `src/ogbs/edge/box-vnc-gateway-proxy.ts` | **4** | Cross-host `:1337` `Shell`/FS/X11/`SandBrowserDriver` against unmodified `520daed+` container, zero-shared-disk attachment & `/cursor/stores` sync, `:6080`/`:6081` VNC + root `WS /websockify` + `:1340` 6-route `forever-box` proxy |
+| **Stage 4** — ACP Runner & Hook-Based `step_epoch` Steering | `TurnExecutionRegistry` (`createRunner` / `createGroupMemberRunner`), `turn-toolset.ts` | `bin/ogbs-steer-hook.mjs`, `src/ogbs/acp/{acp-process-supervisor,acp-steer-coordinator,internal-mcp-tool-bridge,acp-sand-runner}.ts` | **5** | Claude Code, Codex CLI, Antigravity `agy`, and Cursor Agent running through `TurnExecutionRegistry` with fail-closed Host-A tool blocking, loopback MCP bridging `e4c9fc7` tools, and timer-free 4-signal `step_epoch` steering |
+| **Stage 5** — Multi-Bot Rooms, Memory, Search, Cron & Packaging | `GroupChatOrchestrator`, `GroupChatGlue`, `MemoryService`, `MemorySynthesisService`, `SearchIndexService`, `SearchIndexDb`, `AutomationStore`, `AutomationRuntime`, `SandTriggerHub`, `UserFormService`, `WidgetResponses`, `DraftSends`, `AutoReviewService` | Wire remaining `GrokBotServiceAdapter` side-panel/card/search/STT-TTS delegations + `Dockerfile` | *(0 new TS files; activates ported extensions)* | Multi-bot `@mention` rooms (`deliverableGroupPost` `SendMessage`-only), two-stage background memory synthesis, SQLite FTS search, cron routines, interactive forms/widgets/approvals, and Docker deployment |
+| **Total** | **Ported `e4c9fc7` Core (`src/ported/*`)** | **Custom Integration Layer (`tools/` + `bin/` + `src/ogbs/*`)** | **21 new files** | **Faithful self-hosted reconstruction of `GrokBotService` + `sand-host`** |

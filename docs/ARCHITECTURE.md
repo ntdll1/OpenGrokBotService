@@ -77,7 +77,7 @@ In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `Ba
 - Used for CLI-based subscription agents (Claude Code, Codex CLI, Gemini CLI, OpenCode) speaking JSON-RPC over stdio.
 - Because an ACP agent runs its own internal reasoning and tool loop rather than acting as a stateless token completion endpoint, it cannot simply be wrapped as a raw single-step `PromptExecutor`.
 - Instead, `OpenGrokBotService` delegates the turn via ACP (`session/new` / `session/prompt`), attaches an internal loopback **MCP server** exposing Grok Bot's tools (`SendToUser`, `UpdateState`, interactive cards, and remote `sand:1337` tools), and translates ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`) directly into `WatchGrokBotTranscripts` frames.
-- Because standard ACP 1.0 lacks a core mid-turn steer RPC (offering only `session/cancel`), `OpenGrokBotService` uses `_session/steering` when advertised by the ACP agent and falls back to message queueing or cancel-and-resume on strict ACP servers.
+- Although core ACP 1.0 only defines `session/cancel`, non-destructive mid-turn steering (`turnSteer`) is achieved without patching CLI binaries through a three-tier mechanism: (1) calling `_session/steering` on adapters that implement it (`codex-acp`, `claude-agent-acp`), (2) mounting isolated CLI lifecycle hooks (`PreInvocation` + `Stop` on `agy`, `PreToolUse`/`PostToolUse` + `Stop` on Claude/Codex/Gemini CLIs) to drain pending user messages before the next model call, and (3) piggybacking `<user_steer>` blocks onto internal MCP tool responses.
 
 ---
 

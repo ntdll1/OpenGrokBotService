@@ -96,7 +96,7 @@ Click **Sign in** in the client and complete authentication on `${PUBLIC_BASE_UR
 
 - **First-party cloud services are out of scope:** Proprietary server-side cards (shopping, virtual payment cards, travel, slides), multi-account human collaboration/enterprise directory features, managed OAuth connector relays, and Cursor `CloudAgent` remote coding clusters will not be implemented.
 - **Multimodal tool results on `/chat/completions`:** Standard OpenAI `/chat/completions` `tool` role messages do not accept raw image blocks (such as `Computer` or browser screenshots); screenshots returned by tools must be injected as a follow-up user image content part.
-- **Dual-loop differences in ACP mode:** Because ACP agents manage their own internal turn loop, mid-turn steering (`turnSteer`) and context compaction behave according to the underlying ACP CLI agent rather than the native `sand` runner.
+- **Mid-turn steering in ACP mode:** On `/chat/completions` (including subscription-to-API gateways such as `sub2api` or `CLIProxyAPI`), `OpenGrokBotService` runs the turn loop itself and supports mid-turn steering (`turnSteer`) natively. In ACP mode, standard ACP 1.0 only defines `session/cancel` + `session/prompt`; non-destructive mid-turn steering requires ACP implementations that support steering extensions (such as `_session/steering`) and otherwise falls back to queueing or cancel-and-reprompt.
 - **Client version drift:** Official desktop releases evolve their ConnectRPC schema rapidly; compatibility targets `1.17.x` first and requires schema checks before upgrading the desktop binary.
 
 ---

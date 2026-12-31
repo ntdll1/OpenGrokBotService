@@ -68,15 +68,16 @@ Because `:1337` (`ExecService`) was already a network RPC boundary even in early
 In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `BasePromptExecutor.stream(messages, tools)` interface that yields an `AsyncIterable` of text deltas, reasoning deltas, and tool calls. Supporting both API keys and CLI subscriptions requires hooking in at two distinct levels:
 
 ### Path A: OpenAI `/chat/completions` (Hooked at `PromptExecutor`)
-- Used for standard API accounts and local inference servers (OpenAI, xAI, DeepSeek, OpenRouter, vLLM, Ollama).
+- Used for standard API accounts, local inference servers (OpenAI, xAI, DeepSeek, OpenRouter, vLLM, Ollama), and subscription-to-API OAuth proxies (such as `sub2api` or `CLIProxyAPI`).
 - `OpenAIChatExecutor` implements `BasePromptExecutor.stream()` directly over HTTP SSE (`POST /v1/chat/completions` with `stream: true`).
-- `OpenGrokBotService` retains full control over the native `sand` agent loop, system prompts, `turnSteer` injection, and tool dispatch.
+- `OpenGrokBotService` retains full control over the native `sand` agent loop, system prompts, `turnSteer` mid-turn injection, and tool dispatch.
 - Historical artifacts specific to proprietary protocols (such as signed/redacted reasoning blocks) are stripped on replay, and tool-returned screenshots are appended as user image parts (following the approach proven by `grok-bot-switch`).
 
 ### Path B: ACP — Agent Client Protocol (Hooked at Turn Execution + Internal MCP)
 - Used for CLI-based subscription agents (Claude Code, Codex CLI, Gemini CLI, OpenCode) speaking JSON-RPC over stdio.
 - Because an ACP agent runs its own internal reasoning and tool loop rather than acting as a stateless token completion endpoint, it cannot simply be wrapped as a raw single-step `PromptExecutor`.
 - Instead, `OpenGrokBotService` delegates the turn via ACP (`session/new` / `session/prompt`), attaches an internal loopback **MCP server** exposing Grok Bot's tools (`SendToUser`, `UpdateState`, interactive cards, and remote `sand:1337` tools), and translates ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`) directly into `WatchGrokBotTranscripts` frames.
+- Because standard ACP 1.0 lacks a core mid-turn steer RPC (offering only `session/cancel`), `OpenGrokBotService` uses `_session/steering` when advertised by the ACP agent and falls back to message queueing or cancel-and-resume on strict ACP servers.
 
 ---
 

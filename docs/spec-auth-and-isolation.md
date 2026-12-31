@@ -11,17 +11,20 @@ When launching an unmodified desktop client against `OpenGrokBotService`, set:
 
 ```bash
 SAND_ISOLATED_DEPLOYMENT=1
+SAND_DEV_AUTH_FLOW=0
 SAND_BACKEND_URL=http://127.0.0.1:8443          # or https://bot.internal.example
 SAND_CURSOR_WEBSITE_URL=http://127.0.0.1:8443   # or https://bot.internal.example
 SAND_DISABLE_TELEMETRY=1
 SAND_DISABLE_ANALYTICS=1
 ```
 
+> **Why `SAND_DEV_AUTH_FLOW=0` is Mandatory:** In `main-core.cjs` (`Xn()` / `im()` / `hF()`), whenever `SAND_BACKEND_URL` points to `localhost`, `127.0.0.1`, or `::1`, `backend.devAuthFlow` defaults to `true`. When `devAuthFlow` is `true`, `shouldRefreshAccessToken` ignores JWT `exp` and returns `true` on **every single ConnectRPC call**, triggering a `POST /oauth/token` storm and repeated OS Keychain writes across `electron-main`, `node-agent-coordinator`, and `local-exec-daemon`. Setting `SAND_DEV_AUTH_FLOW=0` disables this debug override so normal JWT expiry caching applies.
+
 ### 1.2 Verified Client Fetch Guard Behavior
 In both `electron-main` (`main-core.cjs`) and `node-agent-coordinator`:
 1. Both `http:` and `https:` URLs (including `localhost` and private IPv4/IPv6 literals) are accepted by `SAND_BACKEND_URL` and `SAND_CURSOR_WEBSITE_URL`.
 2. Because `SAND_BACKEND_URL` differs from `https://api2.cursor.sh`, `CURSOR_ORIGIN_BACKEND_URL` automatically defaults to `SAND_BACKEND_URL`.
-3. `isolatedDeploymentFetchGuard` wraps global `fetch` and rejects any request targeting the 12 built-in commercial domains (`cursor.sh`, `cursor.com`, `cursorapi.com`, `cursor-cdn.com`, `x.ai`, `grok.com`, `statsig.com`, `statsigapi.net`, `featureassets.org`, `prodregistryv2.org`, `sentry.io`, `braze.com`) unless its origin matches the configured isolated deployment URLs.
+3. `isolatedDeploymentFetchGuard` (Node `fetch`) and Electron `webRequest.onBeforeRequest` enforce a **12-vendor-domain blocklist** (`cursor.sh`, `cursor.com`, `cursorapi.com`, `cursor-cdn.com`, `x.ai`, `grok.com`, `statsig.com`, `statsigapi.net`, `featureassets.org`, `prodregistryv2.org`, `sentry.io`, `braze.com`), rejecting all HTTP/HTTPS/WS/WSS traffic to those domains unless the origin matches the configured isolated deployment URLs. Note that this is a vendor blocklist rather than a global offline allowlist: third-party public URLs pasted in chat can still be fetched by `attachments-and-link-preview.cjs` unless blocked by a host firewall/proxy, and `OpenGrokBotService` always issues same-origin `PUBLIC_BASE_URL` URLs for attachment uploads/reads.
 4. Website path rewriting (`LU` in `main-core.cjs`) automatically rewrites deep-control paths such as `/loginDeepControl`, `/agents`, `/automations`, and `/bot` onto `SAND_CURSOR_WEBSITE_URL`.
 
 ---
@@ -88,7 +91,7 @@ In `account-cold.cjs`, `createXaiIdentityLoginManager` validates the `/auth/poll
    ```
    `OpenGrokBotService` signs this JWT with its own persisted HS256/ES256 server key and verifies the signature on every incoming ConnectRPC `Authorization: Bearer <accessToken>` header.
 3. **Token Refresh (`POST /oauth/token`)**:
-   Client refreshes when `exp * 1000 - Date.now() < 300_000`. `OpenGrokBotService` validates `refresh_token` and returns:
+   With `SAND_DEV_AUTH_FLOW=0`, the client refreshes when `exp * 1000 - Date.now() < 300_000`. To handle concurrent refresh calls from `electron-main` and utility child processes without race logouts, `OpenGrokBotService` retains a **60-second rotation grace window** on the immediately superseded `refresh_token` (returning the newly minted token pair idempotently within that window) and responds with:
    ```json
    {
      "access_token": "<new_jwt>",
@@ -98,17 +101,21 @@ In `account-cold.cjs`, `createXaiIdentityLoginManager` validates the `/auth/poll
      "shouldLogout": false
    }
    ```
-4. **Logout (`POST /auth/logout`)**:
-   Revokes the active refresh token and returns `HTTP 200 OK`.
+4. **Account Identity Alignment (`GetMe` & `GetTeams`)**:
+   `DashboardService/GetMe` returns `user_id >= 1`, `auth_id` equal to the JWT `sub`, and `email` equal to the JWT `email`; `DashboardService/GetTeams` returns `{ "teams": [] }`.
+5. **Logout (`POST /auth/logout`)**:
+   Revokes the active refresh token family and returns `HTTP 200 OK`.
 
 ### Mode B — Optional OIDC / JWKS Mode (HTTPS FQDNs Only)
 
-When `PUBLIC_BASE_URL` is an `https://` FQDN (non-IP hostname with ≥3 labels, non-commercial TLD) and `OIDC_JWKS_MODE=true`:
+When `PUBLIC_BASE_URL` is an `https://` FQDN (non-IP hostname with ≥3 labels not matching any of the 12 built-in vendor domains) and `OIDC_JWKS_MODE=true`:
 
-1. `GET /auth/use-mc-auth-sot` returns `{"enabled": true, "xaiClientId": "opengrokbot", "xaiIssuer": "<PUBLIC_BASE_URL>", "xaiTokenRelay": true}`.
+1. `GET /auth/use-mc-auth-sot` returns `{"enabled": true, "xaiClientId": "opengrokbot", "xaiIssuer": "<PUBLIC_BASE_URL>", "xaiTokenRelay": false}` (or `"xaiTokenRelay": true`).
 2. `GET /.well-known/jwks.json` serves the server's ES256 (`P-256`) public key (`use: "sig"`, `alg: "ES256"`, `kid`).
 3. `GET /auth/poll` returns `{ xaiAccessToken, xaiRefreshToken, xaiAccessTokenExpiresAt, xaiIssuer }` where the JWT carries `iss: PUBLIC_BASE_URL`, `aud: "opengrokbot"`, `sub: "<userId>"`, and `exp`.
-4. Refresh requests arrive at `POST /auth/xai-browser-session/oauth2/token` and return `{ access_token, refresh_token }`.
+4. **Refresh Endpoint Behavior (`xai-identity-auth.cjs` `Kn()` / `Ir()`):**
+   - When `xaiTokenRelay: false` (recommended for Mode B), refresh requests use standard `application/x-www-form-urlencoded` at `POST /oauth2/token` (`grant_type=refresh_token&refresh_token=...&client_id=opengrokbot`).
+   - When `xaiTokenRelay: true`, refresh requests hit `POST /auth/xai-browser-session/oauth2/token` with JSON body `{"form": "grant_type=refresh_token&refresh_token=...&client_id=opengrokbot"}` **and** attach the old (potentially expired) `Authorization: Bearer <old_jwt>` header; the server MUST exempt that route from `exp` rejection on the Bearer header and authenticate using `refresh_token` (with the same 60-second rotation grace window).
 
 ---
 

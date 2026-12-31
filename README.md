@@ -10,7 +10,7 @@ It sits between an **unmodified** official Grok Bot desktop client and one or mo
 
 In recent versions of Grok Bot, the system is split into three parts:
 
-1. **Desktop Client (`Grok Bot 1.17+`):** Provides the user interface. When launched with `SAND_ISOLATED_DEPLOYMENT=1`, it blocks all requests to official Cursor, xAI, and telemetry domains and talks exclusively to a configured backend URL over ConnectRPC and OIDC.
+1. **Desktop Client (`Grok Bot 1.17+`):** Provides the user interface. When launched with `SAND_ISOLATED_DEPLOYMENT=1` and `SAND_DEV_AUTH_FLOW=0`, its built-in guard blocks all 12 official Cursor, xAI, and telemetry domains and routes all control-plane RPCs, PKCE browser sign-in, and same-origin VNC/attachment traffic to `OpenGrokBotService`. (Note: third-party public URLs pasted in chat can still be fetched by the client's link-preview renderer unless restricted by a host firewall or proxy.)
 2. **Control Plane (`OpenGrokBotService`):** Reconstructs the server-side `GrokBotService` API by lifting the agent orchestration logic originally shipped inside pre-cloud `sand-host` builds (single-agent tool loops, multi-bot rooms, background memory synthesis, and scheduled automations) into a standalone service.
 3. **Execution Sandbox (`sand` container):** Runs the official `universal:sand-box-*` container image without modification. It remains stateless and passive, executing shell commands, file operations, X11 desktop actions, and Playwright browser sessions over `:1337` (`exec-daemon`) and serving the virtual desktop over `:6080` (noVNC).
 
@@ -35,13 +35,12 @@ Instead of Cursor's proprietary `InferenceService`, `OpenGrokBotService` support
 docker run -d \
   --name grokbot-sand \
   --shm-size=2g \
-  -p 1337:1337 -p 1340:1340 -p 6080:6080 \
+  -p 127.0.0.1:1337:1337 -p 127.0.0.1:6080:6080 \
   -e SAND_DISABLE_TELEMETRY=1 \
   -e SAND_BOX_AUTO_UPDATE=0 \
-  -e SAND_GATEWAY_BIND_HOST=0.0.0.0 \
   public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest
 ```
-*(Restrict ports `1337`, `1340`, and `6080` to your private network so only `OpenGrokBotService` can reach the worker.)*
+*(Official images default `/exec-daemon` to `--auth-token local`. Never expose `:1337` or `:6080` on a public interface: bind to `127.0.0.1`, a WireGuard/private VLAN IP, or override `--auth-token` with a high-entropy secret matched by `SANDBOX_EXEC_TOKEN`.)*
 
 ### 2. Start `OpenGrokBotService`
 
@@ -59,6 +58,7 @@ docker run -d \
   -e OPENAI_API_KEY=sk-xxxx \
   -e OPENAI_MODEL=gpt-4.1 \
   -e SANDBOX_EXEC_URL=http://10.0.0.20:1337 \
+  -e SANDBOX_EXEC_TOKEN=local \
   -e SANDBOX_VNC_URL=http://10.0.0.20:6080 \
   open-grokbot-service:latest
 ```
@@ -67,7 +67,7 @@ Or with an ACP CLI backend (mounting the host CLI binary or credentials into the
 
 ```bash
   -e INFERENCE_PROVIDER=acp \
-  -e ACP_COMMAND="claude-code-acp"
+  -e ACP_COMMAND="claude-agent-acp"
 ```
 
 ### 3. Launch the Official Desktop Client
@@ -76,6 +76,7 @@ Run the unmodified Grok Bot `1.17+` binary with isolated deployment enabled:
 
 ```bash
 SAND_ISOLATED_DEPLOYMENT=1 \
+SAND_DEV_AUTH_FLOW=0 \
 SAND_BACKEND_URL="http://127.0.0.1:8443" \
 SAND_CURSOR_WEBSITE_URL="http://127.0.0.1:8443" \
 SAND_DISABLE_TELEMETRY=1 \
@@ -84,7 +85,7 @@ SAND_DISABLE_ANALYTICS=1 \
 ```
 *(On macOS, export the same variables before running `/Applications/Grok Bot.app/Contents/MacOS/Grok Bot`; on Windows, set them before launching `Grok Bot.exe`. If using self-signed HTTPS on a private network, add your root CA to the operating system trust store.)*
 
-Click **Sign in** in the client and complete authentication on `${PUBLIC_BASE_URL}/login`.
+Click **Sign in** in the client; it opens `${SAND_CURSOR_WEBSITE_URL}/loginDeepControl` in your browser and completes PKCE authentication automatically.
 
 ---
 

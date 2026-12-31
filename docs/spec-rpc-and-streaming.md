@@ -45,11 +45,12 @@ In `OpenGrokBotService`, every managed agent and multi-bot room is advertised wi
 
 All endpoints accept both `application/proto` / `application/json` (unary) and `application/connect+proto` / `application/connect+json` (5-byte Connect envelope framing: `1-byte flags + 4-byte BE length`, optional gzip when `flags & 0x01`).
 
-### 2.1 Account, Access, and Settings
-- `DashboardService/GetMe`, `GetUserPrivacyMode`, `GetSandAccessStatus` (`SAND_ACCESS_STATE_GRANTED`), `GetSandUsageStatus`, `RegisterSandMachine`, `ListSandMachines`
+### 2.1 Account, Access, Settings, and Idle `local-exec-daemon` Stubs
+- `DashboardService/GetMe` (`user_id >= 1`, `auth_id` and `email` matching JWT claims), `GetTeams` (`{ teams: [] }`), `GetUserPrivacyMode`, `GetSandAccessStatus` (`SAND_ACCESS_STATE_GRANTED`), `GetSandUsageStatus`, `RegisterSandMachine`, `ListSandMachines`
 - `GrokBotService/GetGrokBotTermsSeen`, `MarkGrokBotTermsSeen`
 - `GrokBotService/GetGrokBotUserRuntimeSettings`, `UpdateGrokBotUserRuntimeSettings`, `SetGrokBotMainAgent`, `EnsureGrokBotDefaultMainAgent`
 - `GrokBotService/GetGrokBotUserMcpSettings`, `SetGrokBotUserMcpSettings`
+- **Stage-1 Idle `local-exec-daemon` Stubs:** `GrokBotService/IssueGrokBotUserComputerCredential` (non-empty `credential`, future `expires_at_ms`), `WatchGrokBotUserComputerRequests` (`connected { pending_request_count: 0 }` + 15s `heartbeat`), `PollGrokBotUserComputerRequests` (`{ requests: [] }`), `WithdrawGrokBotUserComputerPresence`, and `ReportGrokBotUserComputerStop`
 
 ### 2.2 Roster and Multi-Bot Rooms
 - `GrokBotService/ListGrokBotAgents` — Returns agents (`GROK_BOT_AGENT_KIND_AGENT`) and rooms (`GROK_BOT_AGENT_KIND_ROOM` with `memberAgentIds` and `seatedBots`).
@@ -58,15 +59,20 @@ All endpoints accept both `application/proto` / `application/json` (unary) and `
 - `GrokBotService/SetGrokBotAgentClientState` — Persists read/unread cursor, `hiddenFromSidebar`, and notification toggles.
 
 ### 2.3 Turn Dispatch, Lifecycle, and Interactive Cards
-- `GrokBotService/SendGrokBotUserMessage` — Idempotent on `(agent_id, message_id)`. Starts a new turn if idle, or enqueues into `SteerQueue` if a turn is already active (`delivery: GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL`).
-- `GrokBotService/GetGrokBotSendStatus` — Returns acceptance state and `echoEntryId`.
+- `GrokBotService/SendGrokBotUserMessage` — Idempotent on `(agent_id, message_id)`:
+  - Echoes the user entry onto `WatchGrokBotTranscripts` with **`clientNonce: request.message_id`** in its JSON `body` so the desktop UI merges its local optimistic bubble instead of rendering a duplicate user message.
+  - Starts a new turn if idle, or enqueues into `SteerQueue` if a turn is already active.
+  - Returns `{ dispatched: true, mode: GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE, delivery: GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL }` on first receipt, or `delivery: GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE` on idempotent retry.
+- `GrokBotService/GetGrokBotSendStatus` — Returns `{ status: GROK_BOT_SEND_STATUS_ACCEPTED, accepted_at_ms, echo_entry_id }`.
 - `GrokBotService/InterruptGrokBotAgentRun` — Aborts the in-flight turn (`AbortController` / ACP `session/cancel`).
 - `GrokBotService/StartFreshGrokBotConversation` — Increments `(agent_id, session_id)` `generation` (`generation + 1`) and emits a `cleared` frame.
-- `GrokBotService/RollBackGrokBotConversation` — Truncates entries from the target sequence, emits `deletes` in a `rows` frame, and resets conversation state to that point.
+- `GrokBotService/RollBackGrokBotConversation` — Truncates entries from the target sequence and emits `deletes` (`repeated GrokBotTranscriptEntryDelete { 1: seq, 2: updated_seq, 3: entry_id }`) in a `rows` frame, allocating a **strictly increasing `updated_seq`** to each delete record so client replay orders `entries` and `deletes` deterministically.
 - `GrokBotService/ReactToGrokBotMessage`, `VoteGrokBotFeedback`, `RespondGrokBotWidget`, `DismissGrokBotWidget`, `SubmitGrokBotUserForm`, `DismissGrokBotUserForm`, `SubmitGrokBotSecret`, `SendGrokBotDraft`, `DiscardGrokBotDraft`, `ResolveGrokBotAutoReviewApproval`, `ResolveGrokBotLocalToolPermission`, `ResolveGrokBotConnectorGrant`.
 
 ### 2.4 Search, Automations, Attachments, Store, and Audio
-- `GrokBotService/ListGrokBotTranscriptEntries` — Paginated historical reads (`agent_id`, `generation`, `before_seq`, `limit`, `session_id`).
+- `GrokBotService/ListGrokBotTranscriptEntries` — Paginated historical reads (`agent_id`, `generation`, `before_seq`, `limit`, `session_id`):
+  - **Ordering Contract (`seq DESC`):** Queries `seq < before_seq` (when `before_seq` is set) ordered **`ORDER BY seq DESC LIMIT limit` (newest-first)**. Client `Cx` slices the first `pageSize` entries, computes `nextBeforeSeq` from the smallest `seq`, and calls `.toReversed()` before rendering.
+  - **Catch-Up Lock Flag:** Always sets **`updated_seq_locked: true`** and the current `generation` in `ListGrokBotTranscriptEntriesResponse` so reconnect catch-up (`g()`) succeeds.
 - `GrokBotService/SearchGrokBotTranscripts` — SQLite FTS5 search over `MESSAGES` and `FILES`.
 - `GrokBotService/ListGrokBotAgentAutomations`, `ListGrokBotAccountAutomations`, `SetGrokBotAgentAutomationEnabled`, `DeleteGrokBotAgentAutomation`, `RunGrokBotAgentAutomationNow`.
 - `GrokBotService/BeginGrokBotAttachmentUpload` (`SINGLE_PUT`), `PresignGrokBotAttachmentUploadParts`, `CompleteGrokBotAttachmentUpload`, `AbortGrokBotAttachmentUpload`, `ResolveGrokBotAttachmentReads`.
@@ -107,22 +113,56 @@ Verified from `node-agent-coordinator/main.cjs` (`offset 219587`), `GrokBotTrans
 | `14` | `reply_preview` | `GrokBotTranscriptWatchReplyPreview` | Sidebar typing/preview snippet |
 | `15` | `remote_browser_egress` | `GrokBotTranscriptWatchRemoteBrowserEgress` | Unused in local deployment |
 
-### 3.3 `GrokBotTranscriptEntry` and Streaming Token Updates
-Verified from `decodeBody` (`ee` in `node-agent-coordinator/main.cjs`, `offset 328450`):
+### 3.3 `GrokBotTranscriptEntry`, `SandTranscriptEntry` JSON, and Streaming Updates
+Verified from `decodeBody` (`ee` in `node-agent-coordinator/main.cjs`, `offset 328450`) and renderer entry validators (`MU` / `s4e`):
 
 ```text
 GrokBotTranscriptEntry:
   1: seq (uint64)           — Immutable creation order index within (agent_id, session_id, generation)
-  2: entry_kind (string)    — "message" | "tool-call" | "user-attachment" | "event"
+  2: entry_kind (string)    — "message" | "send-message" | "tool-call" | "user-attachment" | "event"
   3: body (optional bytes)  — UTF-8 JSON bytes of a standard SandTranscriptEntry object
-  4: blob_hash (opt string) — Optional content hash for oversized entries
+  4: blob_hash (opt string) — MUST remain unset (undefined) in OpenGrokBotService (see rule below)
   5: updated_seq (uint64)   — Strictly monotonic per-(agent_id, session_id, generation) mutation counter
   6: entry_id (opt string)  — Stable UUID matching JSON body.id
   7: body_omitted (bool)    — True when body.byteLength > inline_body_max_bytes (client re-fetches via List)
   8: task_numbers (uint32[])— Optional task references
 ```
 
-- **Appending vs. Streaming Update:**
-  - When a bubble is first created (e.g., assistant begins streaming), assign a new `seq` (e.g., `seq = 12`) and `updated_seq = 45`, with JSON `body` `{"id": "msg_1", "kind": "message", "role": "assistant", "type": "text", "content": "Hel", "isStreaming": true, "timestamp": ...}`.
-  - As subsequent tokens arrive, **keep `seq = 12` and `id = "msg_1"` unchanged**, increment `updated_seq` (`46, 47, ...`), and emit a `rows` frame with the updated `body`. The coordinator detects `existingId === decodedBody.id` and emits an in-place `"updated"` event to the renderer.
-  - On completion, emit one final update with `"isStreaming": false`.
+- **Oversized Body Rule (`body_omitted` vs. `blob_hash`):**
+  - In `node-agent-coordinator/main.cjs` (`Ne()`), resolution branches as `row.body != null ? inline : row.blobHash != null ? readBlobs() : row.bodyOmitted && list()`.
+  - Therefore, whenever `body.byteLength > inline_body_max_bytes` on `WatchGrokBotTranscripts`, `OpenGrokBotService` omits `body`, sets `body_omitted = true`, and **MUST leave `blob_hash` unset (`undefined`)**. The client immediately re-fetches the full inline `body` via `ListGrokBotTranscriptEntries({ before_seq: seq + 1, limit: 1 })` without calling `PresignSandBoxStoreReads`.
+- **Verified `SandTranscriptEntry` JSON Payloads (`timestampMs` required on all entries):**
+  - **User Echo (`entry_kind: "message"`):**
+    ```json
+    {
+      "id": "entry_01...",
+      "kind": "message",
+      "role": "user",
+      "content": "Hello",
+      "clientNonce": "<SendGrokBotUserMessageRequest.message_id>",
+      "timestampMs": 1767139200000
+    }
+    ```
+    *(Note: `kind: "message"` uses `timestampMs` and has no top-level `"type"` field.)*
+  - **Assistant Streaming Message (`entry_kind: "message"`):**
+    Create with fixed `seq` and `id` (`"isStreaming": true`, `"timestampMs": ...`), emit in-place token updates by incrementing `updated_seq` while keeping `seq` and `id` constant, and finalize with `"isStreaming": false`.
+  - **`SendToUser` & Interactive Cards (`entry_kind: "send-message"`):**
+    Used for `SendToUser` replies (including group-room posts and attachments), `user-form`, `widget`, drafts, and permission cards:
+    ```json
+    {
+      "id": "entry_02...",
+      "kind": "send-message",
+      "timestampMs": 1767139201000,
+      "requestId": "turn_01...",
+      "streaming": false,
+      "message": { "type": "text", "content": "Done." }
+    }
+    ```
+
+### 3.4 `GrokBotAgentLiveState` (`agent_state`, Tag 6) Lifecycle
+Verified from `node-agent-coordinator/main.cjs` (`A(E, C)` and `qF = 90000`, `offset 150701–156900`):
+
+1. **Initial Snapshot:** Immediately after `connected`, emit an `agent_state` frame with `snapshot: true` containing current `live` and `client` state for all user agents/rooms.
+2. **Strictly Monotonic `updated_at_ms`:** The client drops any `GrokBotAgentLiveState` where `incoming.updated_at_ms < previous.updated_at_ms`. Every emission MUST compute `updated_at_ms = Math.max(lastUpdatedAtMs + 1, Date.now())`.
+3. **Relative `stale_after_ms` Duration & Heartbeat Renewal:** `stale_after_ms` is a **relative TTL in milliseconds** (set to `120000`, renewed every `30000` ms while `is_running: true`) — **never** an absolute epoch timestamp (passing an epoch ms timestamp overflows Node's 32-bit signed `setTimeout` delay and immediately expires the running indicator in `1ms`).
+4. **Guaranteed Turn Settlement:** Every turn execution wraps its lifecycle in a `finally` block that emits `is_running: false` with `last_turn_settlement { turn_id, outcome, settled_at_ms, client_nonce }` so the UI never hangs in a perpetual spinner.

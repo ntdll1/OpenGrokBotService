@@ -55,8 +55,8 @@ Because `:1337` (`ExecService`) was already a network RPC boundary even in early
    - Serves the PKCE browser sign-in flow (`/loginDeepControl`, `/auth/poll`, `/oauth/token`, plus optional OIDC/JWKS on HTTPS FQDNs) required by `1.17+` under `SAND_ISOLATED_DEPLOYMENT=1`, returns `204` on `/updates/*`, and implements the `GrokBotService` ConnectRPC methods and the `WatchGrokBotTranscripts` multiplexed event stream.
    - Proxies `/box-vnc/*` (and optional `/box-gateway/*` helpers) under the same origin so the desktop client only connects to a single `BASE_URL`.
 2. **Orchestration Core (Derived from `sand-host`):**
-   - **Turn Runner:** Manages 1:1 conversations, tool execution, conversation reset/rollback (`generation` increments), and mid-turn user message injection (`turnSteer`).
-   - **Room Orchestrator:** Schedules multi-bot turns in shared rooms using `@mention` priority, perspective-formatted transcripts, and chain limits.
+   - **Turn Runner:** Manages 1:1 conversations, tool execution, conversation reset/rollback (`generation` increments), mid-turn user message injection (`turnSteer`), and startup crash recovery (closing dangling `isStreaming` / `streaming` bubbles and synthesizing interrupted tool responses after an unclean restart).
+   - **Room Orchestrator:** Schedules multi-bot turns in shared rooms using a per-room scheduling mutex, `@mention` priority, perspective-formatted transcripts, `isCurrent()` preemption whenever a new human message arrives mid-round, chain limits, and strict per-`(agent_id, conversation_id)` session isolation.
    - **Memory & Automations:** Runs debounced two-stage LLM memory extraction/verification and persistent cron/webhook routines independent of sandbox uptime.
 3. **Southbound Sandbox Client:**
    - Connects to one or more static or dynamically provisioned `sand` workers on `:1337` for shell, file, X11, and Playwright browser execution.
@@ -71,7 +71,7 @@ In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `Ba
 - Used for standard API accounts, local inference servers (OpenAI, xAI, DeepSeek, OpenRouter, vLLM, Ollama), and subscription-to-API OAuth proxies (such as `sub2api` or `CLIProxyAPI`).
 - `OpenAIChatExecutor` implements `BasePromptExecutor.stream()` directly over HTTP SSE (`POST /v1/chat/completions` with `stream: true`).
 - `OpenGrokBotService` retains full control over the native `sand` agent loop, system prompts, `turnSteer` mid-turn injection, and tool dispatch.
-- Historical artifacts specific to proprietary protocols (such as signed/redacted reasoning blocks) are stripped on replay, and tool-returned screenshots are appended as user image parts (following the approach proven by `grok-bot-switch`).
+- Historical artifacts specific to proprietary protocols (such as signed/redacted reasoning blocks) are stripped on replay. Tool-returned screenshots are appended as a synthetic `role: "user"` image content part **only after** every `role: "tool"` response in the current parallel `tool_calls` batch has been emitted (preventing `HTTP 400` tool-ordering errors), with older historical screenshots pruned via a sliding window (retaining the latest `N` visual steps).
 
 ### Path B: ACP — Agent Client Protocol (Hooked at Turn Execution + Internal MCP)
 - Used for CLI-based subscription agents (**Claude Code**, **Codex CLI**, **Antigravity `agy`**, and **Cursor Agent / Grok Build CLI**) speaking JSON-RPC over stdio.

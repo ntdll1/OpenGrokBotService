@@ -53,7 +53,7 @@ Because `e4c9fc7/host-main.cjs` is an esbuild single-closure bundle where `2,527
 - **Retained Unmodified Active (15):** `session`, `transcript`, `turn-execution`, `memory`, `content-search`, `automations`, `attachments`, `auto-review`, `settings`, `secrets`, `user-form-vault`, `mcp`, `privacy-mode`, `trays`, `state-backstop`. *(Run with `environment.inBox = false`, `environment.cursorDataDir = "${DATA_DIR}/cursor-scratch"`, and an offline-blocking `environment.backend` transport so zero requests ever dial `api2.cursor.sh`.)*
 - **Replaced In-Process Active (3):**
   - `inference` -> `createOpenHostInference()` (full 8-method port + `OpenAIChatPromptExecutor`, `isReady: async () => true`, configurable local/disabled `createWebSearch` & `createWebFetch`);
-  - `forever-box` -> `createOpenForeverBoxExtension()` (exposes multi-worker `RoutingWorkerSandBox` as `.box`, with Host-A `spill-dump-prune` disabled);
+  - `forever-box` -> `createOpenForeverBoxExtension()` (wraps `new RoutingWorkerSandBox(workerPool)` inside `e4c9fc7`'s native `new HostBox(inner)` and `ForeverBoxService` with `inBox = false`, natively exposing all 12 `forever-box` APIs including `.box`, `diskPressureReminder.{enroll, forgetAgent}`, `subscribeToDiskPressure`, `isAutoUpdateEnabled`, `diskPressureLevel`, `getStatus`, `ensure`, `recreate`, `releaseAgent`, `captureScreenshot`, `setBusy`, and `subscribe`, while keeping Host-A `spill-dump-prune` inactive);
   - `transcript-publish` -> `createOpenTranscriptPublishExtension()` (instantiates `TranscriptEntryPublisher` wired directly to `ServerTranscriptLedgerDb`, bypassing the original wrapper's `if (!boxStoreSync.isEnabled) return "disarmed"` guard at `L747034`).
 - **Registered Local / No-Op Stubs (37 — Zero Network, Zero Host-A `/workspace` Access):**
   - *10 Local Runtime Stubs:* `telemetry` (structured local logger), `experiments` (static feature gates), `auth` (returns non-null local token so `TurnExecutionRegistry.isRunReady()` is `true`), `agent-identity` (stamps `harness: "temporal"` locally), `managed-setup` (local skills only), `local-exec`, `local-tool-permission`, `messages-grants`, `browser-ua`, `cookie-origin-approval`.
@@ -213,8 +213,12 @@ classDiagram
     +run(prompt, opts) Promise~SandRunOutcome~
     +steer(prompt, opts) boolean
     +interrupt(reason, opts) boolean
-    +interruptAll(reason, opts) void
-    +wouldRecoverViaPrepend(err) boolean
+    +interruptAll(reason, opts) boolean
+    +reset() void
+    +getTranscriptPath() string
+    +hasRunningBackgroundShellWork() boolean
+    +wouldRecoverViaPrepend(recent, curId, msgId) Promise~boolean~
+    +runAutomationAsSubagent(args) Promise~SandRunOutcome~
     +getObservedToolCallCount() number
     +drainNavigationAudit() Promise~void~
     +drainBackgroundSubagents() Promise~void~
@@ -243,6 +247,8 @@ classDiagram
     +downloadFile(ctx, agentId, boxPath, opts) Promise~Buffer~
   }
   class RemoteWorkerSandBox {
+    +primaryEndpoint() BoxTransportEndpoint
+    +ensureWindow(ctx, agentId, windowIndex, opts) Promise~BoxWindow~
     +downloadFile(ctx, agentId, boxPath, opts) Promise~Buffer~
     +assertFileReadAllowed(resolvedPath) Promise~void~
     +listBoundForkWindows() Promise~number[]~
@@ -250,6 +256,10 @@ classDiagram
   }
   class RoutingWorkerSandBox {
     +forAgent(agentId) SharedDesktopSandBox
+    +ensureReady(ctx, agentId) Promise~ReadyBox~
+    +ensureWindow(ctx, agentId, windowIndex, opts) Promise~BoxWindow~
+    +uploadFile(ctx, agentId, boxPath, data) Promise~void~
+    +downloadFile(ctx, agentId, boxPath, opts) Promise~Buffer~
   }
 
   AcpSandRunner --|> BaseSandRunnerAdapter
@@ -322,8 +332,8 @@ Every northbound `1.17.0` RPC (extracted from `proto-cold.cjs`, `proto.cjs`, and
 | `SendGrokBotUserMessage` | `TranscriptManager.sendPrompt(prompt, { clientNonce: req.messageId })` (or `GroupChatGlue.postToGroupWithStatus`) | `TranscriptManager.sendPrompt` (`L745782`) natively detects an active lane and forwards mid-turn messages to `runner.steer(...)` |
 | `GetGrokBotSendStatus` | `SendPipeline.promptAcceptanceStatus({ agentId, clientNonce })` | Backed directly by `e4c9fc7` `PromptAcceptanceLedger` |
 | `InterruptGrokBotAgentRun` | `TranscriptManager.interruptAgentRun(agentId, "user_interrupt")` (`L745806`) | Calls `RunnerRegistry.interruptRun` -> aborts Path-A `AbortController` or sends Path-B ACP `session/cancel` |
-| `StartFreshGrokBotConversation` | `TranscriptManager.interruptAgentRun` + `session.db.clearConversation()` (`L676516`) | Clears `transcript_entries`, `blobs` (conversation state), and transient `kv` in `SandAgentDb`, increments `generation` in `ServerTranscriptLedgerDb`, and emits `WatchFrame.cleared` |
-| `RollBackGrokBotConversation` *(request has `{ agent_id, session_id? }` only)* | `TranscriptManager.interruptAgentRun` + `session.db.deleteTranscriptEntry(id)` (`L676432`) | Locates the latest `kind === "message" && role === "user"` row in `session.db`, deletes it and all rows with `seq >= lastUserSeq` (firing `entry-deleted` -> monotonic `updated_seq` `deletes`), and rewinds persisted conversation state to the pre-turn checkpoint |
+| `StartFreshGrokBotConversation` | `TranscriptManager.interruptAgentRun` + `session.db.clearConversation()` (`L676516`) + `workerPool.clearBlobs()` | Resets/evicts cached `RunnerRegistry.runners` entry (`runner?.reset()`), clears `store.db` (`transcript_entries` + `KV_METADATA.latestRootBlobId`) and `blobs.db` (`AgentWorkerPool.clearBlobs`), terminates any active `AcpProcessSupervisor` process for `(agentId, sessionId)`, increments `generation`, and emits `WatchFrame.cleared` |
+| `RollBackGrokBotConversation` *(request has `{ agent_id, session_id? }` only)* | `TranscriptManager.interruptAgentRun` + `session.db.deleteTranscriptEntry(id)` (`L676432`) + `blobs.db` root rewind | Evicts cached `runner` from `RunnerRegistry.runners`, deletes the latest `role === "user"` row and all `seq >= lastUserSeq` rows in `store.db` (emitting monotonic `updated_seq` `deletes`), rewinds `ConversationStateStructure.turns` root blob in `store.db`/`blobs.db` (`clearStaleCheckpointRoots`), and terminates any active ACP process so the next turn rehydrates from rewound history |
 | `ListGrokBotTranscriptEntries` | `ServerTranscriptLedgerDb.listEntriesDesc({ agentId, sessionId, generation, beforeSeq, limit })` | `WHERE seq < beforeSeq ORDER BY seq DESC LIMIT limit`, `updated_seq_locked: true` |
 | `SearchGrokBotTranscripts` | `SearchIndexService` (`TranscriptManager.searchAgents` / `searchMedia`) | Powered by `e4c9fc7` `extensions/content-search/search-index-db.ts` + `search-index-worker.cjs` |
 | `*GrokBotAgentAutomation*` **and** `*GrokBotAgentRoutine*` | `TranscriptManager.getAgentAutomations` / `listAllAutomations` / `setAgentAutomationEnabled` / `deleteAgentAutomation` / `runAgentAutomationNow` | Bridges both legacy `*Automation*` and `1.17.0` `ListGrokBotAgentRoutines`, `SetGrokBotAgentRoutineEnabled`, `DeleteGrokBotAgentRoutine`, `SetGrokBotAgentRoutineForTeam` onto `AutomationStore` (populating both `routine_id` and `automation_id`) |
@@ -409,7 +419,7 @@ Every northbound `1.17.0` RPC (extracted from `proto-cold.cjs`, `proto.cjs`, and
 
 ### 5.2 Seam 2A — `createOpenHostInference()` & `OpenAIChatPromptExecutor`
 
-Verified against `cursor-session.ts` (`L649140–649196`), `createCursorInferencePromptSession` (`L646307`), `turn-run-shell.ts` (`L742385`), and `packages/chat-inference/dist/base.js`:
+Verified against `ProtoPromptSession.getExecutor(state)` (`L571362–571366`), `imageResizingWithContentHashMiddleware` (`L455909`), `ContinuationInjectorMiddleware` (`L455320`), `TrailingEmptyAssistantRemovalMiddleware` (`L456094`), and `turn-run-shell.ts` (`L742385`):
 
 ```typescript
 import {
@@ -426,7 +436,12 @@ export interface OpenHostInferenceExtensionApi {
   createWebFetch(opts: unknown): SandToolDefinition | undefined;
   port: {
     createSession(onRequestId: (id: string) => void, opts?: { modelOverride?: string }): {
-      getExecutor(): OpenAIChatPromptExecutor;
+      /**
+       * MUST accept `state` (`ProtoPromptBuilder(state)`) so `conversation-state.ts` (L712198),
+       * `summarization-handler.js` (L463270), and `cursor-text-model.ts` preserve multi-turn history,
+       * and wraps the executor (NOT the builder) in `e4c9fc7`'s `BaseMiddleware` chain.
+       */
+      getExecutor(state?: PromptMessage[]): BasePromptExecutor;
       getModelId(): string;
     };
     resolvePrivacyMode(): Promise<boolean>; // Required on every turn entry (turn-run-shell.ts:742385)
@@ -440,13 +455,7 @@ export interface OpenHostInferenceExtensionApi {
 }
 
 export class OpenAIChatPromptExecutor extends BasePromptExecutor {
-  constructor(cfg: OpenAIChatConfig) {
-    // Uses ProtoPromptBuilder (supports replaceMessage(prev, next) required by SelfSummaryHandler)
-    // with e4c9fc7's native image-resizing and continuation middlewares attached.
-    const builder = new ProtoPromptBuilder()
-      .use(imageResizingWithContentHashMiddleware())
-      .use(new ContinuationInjectorMiddleware())
-      .use(new TrailingEmptyAssistantRemovalMiddleware());
+  constructor(builder: ProtoPromptBuilder, private readonly cfg: OpenAIChatConfig) {
     super(builder);
   }
 
@@ -457,13 +466,22 @@ export class OpenAIChatPromptExecutor extends BasePromptExecutor {
     options?: { maxTokens?: number; acceptedUnadvertisedToolNames?: string[] },
   ): SandPromptStreamReturn;
 }
+
+export function buildWrappedOpenAIExecutor(state: PromptMessage[] | undefined, cfg: OpenAIChatConfig): BasePromptExecutor {
+  const raw = new OpenAIChatPromptExecutor(new ProtoPromptBuilder(state), cfg);
+  return new TrailingEmptyAssistantRemovalMiddleware(
+    new ContinuationInjectorMiddleware(
+      imageResizingWithContentHashMiddleware(raw),
+    ),
+  );
+}
 ```
 
 ---
 
-### 5.3 Seam 2B — `RoutingTurnExecutionProvider` & 45-Method `AcpSandRunner`
+### 5.3 Seam 2B — `RoutingTurnExecutionProvider` & Full-Surface `AcpSandRunner`
 
-Verified against `turn-execution-service.ts` (`L747332`), `runner-registry.ts` (`wireRunnerLifecycle` `L707114–707207`), and `transcript/turn-runtime.ts` (`L696736–700406`):
+Verified against `turn-execution-service.ts` (`L747332`), `runner-registry.ts` (`attachRunner` & `wireRunnerLifecycle` `L707067–707207`), `turn-runtime.ts` (`L696736`), `automation-run-path.ts` (`L700406–700420`), `background-wakes.ts` (`L703790`), `pending-wake-rearm.ts` (`L705889`), and `upgrade-recreate-resume.ts` (`L708892`):
 
 ```typescript
 /**
@@ -478,14 +496,18 @@ export class RoutingTurnExecutionProvider implements TurnExecutionProvider {
 }
 
 /**
- * Implements all 16 wireRunnerLifecycle handler setters + all 29 runtime methods invoked by
- * TranscriptManager and turn-runtime.ts (45 methods total) so AcpSandRunner is a 100% drop-in SandAgentRunnerLike.
+ * Complete drop-in `SandAgentRunnerLike` base adapter covering all lifecycle setters, store bindings,
+ * background wake probes, automation subagent entrypoints, and teardown hooks called without optional chaining.
  */
 export abstract class BaseSandRunnerAdapter implements SandAgentRunnerLike {
   protected handlers: Partial<WiredRunnerHandlers> = {};
+  protected observedToolCallCount = 0;
+  protected observedToolCallNames: string[] = [];
 
   // 16 lifecycle setters called synchronously by RunnerRegistry.wireRunnerLifecycle (L707120-707204)
   requestPauseForUpgrade(): boolean { return false; }
+  cancelPauseForUpgrade(): void {}
+  isPausingForUpgrade(): boolean { return false; }
   setBackgroundSubagentHandler(fn: unknown): void { this.handlers.backgroundSubagent = fn; }
   setBackgroundSubagentDispatchHandler(fn: unknown): void { this.handlers.backgroundSubagentDispatch = fn; }
   setSubagentStallHandler(fn: unknown): void { this.handlers.subagentStall = fn; }
@@ -502,18 +524,60 @@ export abstract class BaseSandRunnerAdapter implements SandAgentRunnerLike {
   setTurnRetryHandler(fn: unknown): void { this.handlers.turnRetry = fn; }
   setToolCallDiagnosticHandler(fn: unknown): void { this.handlers.toolCallDiagnostic = fn; }
 
-  // Runtime inspection & teardown methods called by turn-runtime.ts / transcript-manager.ts
-  wouldRecoverViaPrepend(_error: unknown): boolean { return false; }
+  // 12 store/persister setters on SandAgentRunner (attachRunner compatibility)
+  setAgentStore(_store: unknown, _profileProvider?: unknown): void {}
+  setMemoryStore(_store: unknown): void {}
+  setUserMemory(_mem: unknown): void {}
+  setMemorySnapshotStore(_store: unknown): void {}
+  setProfilePromptSnapshotStore(_store: unknown): void {}
+  setEpisodeProgress(_store: unknown): void {}
+  setAutomationStore(_store: unknown): void {}
+  setSkillStore(_store: unknown): void {}
+  setChannelStore(_store: unknown): void {}
+  setAttachmentIngestor(_fn: unknown): void {}
+  setImagePersister(_fn: unknown): void {}
+  setMediaBytesPersister(_fn: unknown): void {}
+  setAgentIdProvider(_fn: () => string): void {}
+
+  // Runtime, wake-rearm, roster-projection, and automation-run-path methods
+  reset(): void {}
+  getTranscriptPath(): string | undefined { return undefined; }
+  async wouldRecoverViaPrepend(_recentMsgs: unknown, _currentMsgId: unknown, _msgId: unknown): Promise<boolean> { return false; }
   getObservedToolCallCount(): number { return this.observedToolCallCount; }
-  async drainNavigationAudit(): Promise<unknown[]> { return []; }
+  getObservedToolCallNames(): string[] { return this.observedToolCallNames; }
+  getActivitySnapshot(): Record<string, unknown> { return {}; }
+  hasRunningBackgroundShellWork(): boolean { return false; }
+  hasRunningSubagents(): boolean { return false; }
+  hasRunningBackgroundWork(): boolean { return false; }
+  async drainNavigationAudit(_timeoutMs?: number): Promise<unknown[]> { return []; }
   async drainBackgroundSubagents(): Promise<void> {}
+  async drainBackgroundWork(): Promise<void> {}
+  abortBackgroundWork(_reason: string): void {}
   cancelBackgroundShellRewatches(): void {}
+  getPendingShellRewatchIds(): string[] { return []; }
+  getPendingCloudAgentWatchBcIds(): string[] { return []; }
+  watchCloudAgent(_bcId: string, _opts?: unknown): void {}
+  watchBackgroundShell(_shellId: string, _opts?: unknown): void {}
   hasSubagent(_id: string): boolean { return false; }
-  getSubagentOutline(): unknown[] { return []; }
-  interruptAll(reason: string, options?: { supersede?: boolean }): boolean { return this.interrupt(reason, options); }
+  listSubagents(): unknown[] { return []; }
+  listRunningSubagents(): unknown[] { return []; }
+  listAsyncTasks(): unknown[] { return []; }
+  async getSubagentOutline(_subagentAgentId: string): Promise<unknown[]> { return []; }
+  beginAutoReviewUserMessageEpoch(): void {}
+  expireAutoReviewApprovals(): void {}
   resolveAutoReviewApproval(_id: string, _decision: unknown): void {}
-  async runAutomationAsSubagent(input: SandRunPromptInput, opts?: SandRunOptions): Promise<SandRunOutcome> {
-    return await this.run(input, opts);
+  enqueueAutomationCompletion(_completion: unknown): void {}
+  interruptAll(reason: string, options?: { supersede?: boolean }): boolean { return this.interrupt(reason, options); }
+  /** Matches `automation-run-path.ts:700406` single-object `{ subagentAgentId, runUuid, prompt, automationId, ... }` signature. */
+  async runAutomationAsSubagent(args: {
+    subagentAgentId: string;
+    runUuid: string;
+    prompt: string;
+    automationId: string;
+    automationName: string;
+    [key: string]: unknown;
+  }): Promise<SandRunOutcome> {
+    return await this.run(args.prompt, { requestSource: "automation", hidden: true });
   }
 
   abstract run(prompt: SandRunPromptInput, runOpts?: SandRunOptions): Promise<SandRunOutcome>;
@@ -522,13 +586,6 @@ export abstract class BaseSandRunnerAdapter implements SandAgentRunnerLike {
 }
 
 export class AcpSandRunner extends BaseSandRunnerAdapter {
-  /**
-   * - Spawns/reuses dedicated ACP process for `(session.id, conversationScope)` with isolated `HOME`/`--gemini-dir`.
-   * - Registers `e4c9fc7`'s real `turn-toolset.ts` tools (`SendMessage`, `UpdateState`, `RequestUserForm`,
-   *   `:1337` sandbox tools) on `InternalMcpToolBridge` and exports their exact names into the session's
-   *   `ogbs-steer-hook.mjs` allowlist (`process.exit(0)` + per-CLI explicit JSON `deny` on any violation).
-   * - Enforces `SendMessage`-only public output when `groupMemberTurn === true` (matching `deliverableGroupPost`).
-   */
   override async run(prompt: SandRunPromptInput, runOpts?: SandRunOptions): Promise<SandRunOutcome>;
   override steer(prompt: SandSteerPrompt, options?: Record<string, unknown>): boolean;
   override interrupt(reason: string, options?: { supersede?: boolean; report?: string }): boolean;
@@ -537,12 +594,12 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
 
 ---
 
-### 5.4 Seam 1 — `RoutingWorkerSandBox` & `RemoteWorkerSandBox` (`:1337` + `:1339`)
+### 5.4 Seam 1 — `RoutingWorkerSandBox` (Wrapped by Native `HostBox`) & `RemoteWorkerSandBox` (`:1337` + `:1339`)
 
-Verified against `loopback-sand-box.ts` (`L643623–643926`), `forever-box/extension.ts` (`L645064`), and `520daed` `/usr/local/bin/sand-window-router.mjs` + `/usr/local/bin/box-exec-peer-auth.sh`:
+Verified against `loopback-sand-box.ts` (`L643623–643926`), `host-box.ts` (`L644780–644985`), `forever-box/extension.ts` (`L645064`), and `520daed` `/usr/local/bin/sand-window-router.mjs` + `/usr/local/bin/box-exec-peer-auth.sh`:
 
 ```typescript
-import { LoopbackSandBox, SharedDesktopSandBox } from "../../ported/e4c9fc7-core.cjs";
+import { HostBox, LoopbackSandBox, SharedDesktopSandBox } from "../../ported/e4c9fc7-core.cjs";
 
 export interface WorkerEndpoint {
   workerId: string;
@@ -553,39 +610,68 @@ export interface WorkerEndpoint {
   vncPort: number;          // :6080
   forkVncPort: number;      // :6081
   execToken: string;        // Authorization: Bearer <execToken> (default "local")
-  execPeerToken?: string;   // Optional x-exec-daemon-peer-token (enforced by box-exec-peer-auth.sh on :1337 & :1339)
+  execPeerToken?: string;   // x-exec-daemon-peer-token (enforced on BOTH :1337 & :1339 when SAND_EXEC_PEER_TOKEN is set)
   gatewayToken: string;     // Authorization: Bearer <gatewayToken> on :1340
 }
 
 export class RemoteWorkerSandBox extends LoopbackSandBox {
+  private peerAuthHeaders(): Record<string, string> {
+    return this.worker.execPeerToken ? { "x-exec-daemon-peer-token": this.worker.execPeerToken } : {};
+  }
+
   /**
-   * Overrides Host-A `fs.promises.stat/readFile` in LoopbackSandBox.downloadFile (L643904)
-   * to stream from the remote worker via `:1337` `readExecutorResource` with `options?.maxBytes` enforced.
-   * Powers SandBrowserDriver screenshots, readBoxFile, loadSelectedImageInputs, and SendMessage attachments.
+   * Overrides LoopbackSandBox.primaryEndpoint (L643711) so EVERY :1337 call (`ensureReady`, `uploadFile`,
+   * `loadMcpServers`, `mcpResourceAccessor`, and `daemonWatchdog` pings) uses `worker.execPort` and attaches
+   * `x-exec-daemon-peer-token` when `SAND_EXEC_PEER_TOKEN` is active.
    */
+  override primaryEndpoint(): BoxTransportEndpoint {
+    return {
+      host: this.worker.host,
+      port: this.worker.execPort,
+      authToken: this.worker.execToken,
+      headers: this.peerAuthHeaders(),
+    };
+  }
+
+  /**
+   * Overrides LoopbackSandBox.ensureWindow (L643782) so forked displays (`windowIndex >= 2`) dial
+   * `worker.windowRouterPort` (:1339) with `x-sand-display`, `x-sand-window-owner`, AND `x-exec-daemon-peer-token`.
+   */
+  override async ensureWindow(ctx: SandContext, agentId: string, windowIndex: number, opts?: EnsureWindowOptions): Promise<SandBoxWindow>;
+
+  /** Streams remote files over `:1337` `readExecutorResource` instead of Host-A `fs.promises.readFile`. */
   override async downloadFile(ctx: SandContext, agentId: string, boxPath: string, opts?: { maxBytes?: number }): Promise<Buffer>;
   override async assertFileReadAllowed(resolvedPath: string): Promise<void>;
 
   /** Lists `/tmp/sand-window-tokens.d/*` over `:1337` `lsExecutorResource` and caches display owner tokens. */
   override async listBoundForkWindows(): Promise<number[]>;
 
-  /**
-   * Overrides LoopbackSandBox.applyEnvironmentToLiveForkWindows (L643738) so it NEVER dials
-   * container-private `:14000 + windowIndex` ports. Instead, reads each display's bound owner token
-   * from `windowConnections` or `/tmp/sand-window-tokens.d/<windowIndex>` and forwards through
-   * `<worker.host>:1339` (`sand-window-router`) with BOTH `x-sand-display: String(windowIndex)` AND
-   * `x-sand-window-owner: ownerToken` (plus `x-exec-daemon-peer-token` when configured).
-   */
+  /** Pushes env updates to live fork displays via `:1339` (`x-sand-display` + `x-sand-window-owner` + `peerAuthHeaders()`). */
   override async applyEnvironmentToLiveForkWindows(ctx: SandContext, update: BoxEnvironmentUpdate): Promise<void>;
 }
 
 /**
- * Exposed as `forever-box.box` so multi-worker deployments route every `agentId` dynamically
- * to its assigned worker's `SharedDesktopSandBox<RemoteWorkerSandBox>` instead of sharing one host.
+ * Implements the complete inner `SandBox` contract consumed by `new HostBox(new RoutingWorkerSandBox(pool))`
+ * (`L644780-644985`), routing every `agentId`-scoped call (`ensureReady`, `runState`, `ensureWindow`,
+ * `releaseWindow`, `uploadFile`, `downloadFile`, `agentMcpHost`, `isPreparing`, `getAgentWindowIndex`)
+ * to that agent's assigned `SharedDesktopSandBox<RemoteWorkerSandBox>`, while wrapping in `e4c9fc7`'s native
+ * `HostBox` + `ForeverBoxService` so all 12 `forever-box` extension properties/methods work unmodified.
  */
-export class RoutingWorkerSandBox {
+export class RoutingWorkerSandBox implements InnerSandBoxContract {
   private readonly boxes = new Map<string, SharedDesktopSandBox>();
   forAgent(agentId: string): SharedDesktopSandBox;
+  ensureReady(ctx: SandContext, agentId: string): Promise<ReadyBoxConnection>;
+  runState(ctx: SandContext, agentId: string): Promise<"running" | "hibernated" | "starting" | "absent">;
+  ensureWindow(ctx: SandContext, agentId: string, windowIndex: number, opts?: EnsureWindowOptions): Promise<SandBoxWindow>;
+  releaseWindow(ctx: SandContext, agentId: string): Promise<void>;
+  uploadFile(ctx: SandContext, agentId: string, boxPath: string, data: Uint8Array): Promise<void>;
+  downloadFile(ctx: SandContext, agentId: string, boxPath: string, opts?: { maxBytes?: number }): Promise<Buffer>;
+  agentMcpHost(ctx: SandContext, agentId: string): Promise<unknown>;
+  applyEnvironment(ctx: SandContext, update: BoxEnvironmentUpdate): Promise<void>;
+  loadMcpServers(ctx: SandContext, configJson: string): Promise<unknown>;
+  mcpResourceAccessor(ctx: SandContext): Promise<unknown>;
+  listBoxes(): WorkerEndpoint[];
+  maxWindows(): number;
 }
 ```
 

@@ -1,0 +1,26 @@
+# Node & TypeScript build outputs
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# Local runtime state & databases
+data/
+*.db
+*.db-shm
+*.db-wal
+logs/
+*.log
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

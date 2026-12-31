@@ -28,7 +28,7 @@ In current versions, the brain was lifted out of `sand-host:1340` into a cloud `
 ```text
 [Grok Bot 1.17+ Desktop App]  (unmodified, SAND_ISOLATED_DEPLOYMENT=1)
             │
-            │  1. OIDC Login (/.well-known/*, /login, /oauth2/token)
+            │  1. PKCE Sign-In (/loginDeepControl, /auth/poll, /oauth/token; optional JWKS)
             │  2. ConnectRPC (GrokBotService, DashboardService, AgentStoreService, AiService)
             │  3. Same-origin reverse proxy (/box-vnc/* -> sand:6080)
             ▼
@@ -52,7 +52,7 @@ Because `:1337` (`ExecService`) was already a network RPC boundary even in early
 ## 3. Core Subsystems
 
 1. **Northbound Client Edge:**
-   - Serves OIDC discovery + JWKS required by `1.17+` when `SAND_ISOLATED_DEPLOYMENT=1` is set, returns `204` on `/updates/*`, and implements the `GrokBotService` ConnectRPC methods and the `WatchGrokBotTranscripts` multiplexed event stream.
+   - Serves the PKCE browser sign-in flow (`/loginDeepControl`, `/auth/poll`, `/oauth/token`, plus optional OIDC/JWKS on HTTPS FQDNs) required by `1.17+` under `SAND_ISOLATED_DEPLOYMENT=1`, returns `204` on `/updates/*`, and implements the `GrokBotService` ConnectRPC methods and the `WatchGrokBotTranscripts` multiplexed event stream.
    - Proxies `/box-vnc/*` (and optional `/box-gateway/*` helpers) under the same origin so the desktop client only connects to a single `BASE_URL`.
 2. **Orchestration Core (Derived from `sand-host`):**
    - **Turn Runner:** Manages 1:1 conversations, tool execution, conversation reset/rollback (`generation` increments), and mid-turn user message injection (`turnSteer`).
@@ -83,9 +83,9 @@ In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `Ba
 
 ## 5. Sub-Documents
 
-Detailed wire schemas and subsystem contracts (derived from inspecting client `app.asar` and `sand` bundles):
+Detailed wire schemas and subsystem contracts (verified directly against `1.17.0` client `app.asar` and `sand` bundles):
 
-- [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md) — Target ACP CLIs, internal MCP tool bridging, and unified public-hook mid-turn steering (`turnSteer`).
-- `docs/spec-auth-and-isolation.md` *(planned)* — `SAND_ISOLATED_DEPLOYMENT=1` URL rules, OIDC/JWKS endpoints, and token lifecycle.
-- `docs/spec-rpc-and-streaming.md` *(planned)* — Required `GrokBotService` RPC subset and `WatchGrokBotTranscripts` frame transitions.
-- `docs/spec-sandbox-bridge.md` *(planned)* — `:1337` `ExecService` calls, cross-host attachment staging, Playwright driver execution, and VNC proxying.
+- [`docs/spec-auth-and-isolation.md`](spec-auth-and-isolation.md) — `SAND_ISOLATED_DEPLOYMENT=1` URL rules, `/loginDeepControl` + `/auth/poll` PKCE login handshake, and token refresh modes.
+- [`docs/spec-rpc-and-streaming.md`](spec-rpc-and-streaming.md) — Native `harness: "temporal"` activation, required `GrokBotService` RPCs, and `WatchGrokBotTranscripts` 15-frame wire contract.
+- [`docs/spec-sandbox-and-local-exec.md`](spec-sandbox-and-local-exec.md) — `:1337` `ExecService` calls, cross-host attachment staging, Playwright driver execution, VNC proxying, and the desktop `local-exec-daemon` reverse-invocation protocol.
+- [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md) — Target ACP CLIs, host-tool isolation, internal MCP tool bridging, and unified public-hook mid-turn steering (`turnSteer`).

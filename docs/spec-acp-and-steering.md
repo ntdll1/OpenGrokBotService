@@ -172,3 +172,25 @@ Config file: `<session_cwd>/.cursor/hooks.json` (`{"version": 1, "hooks": { ... 
     "followup_message": "<formatted steer wrapper>"
   }
   ```
+
+---
+
+## 5. Built-In Host Tool Isolation and Reply Output Mapping
+
+### 5.1 Blocking Built-In Host-A Tools
+When `OpenGrokBotService` runs on Host A and the `sand` worker runs on Host B, ACP CLI subprocesses run on Host A. Left unrestricted, a CLI's built-in tools (`Bash`, `Read`, `Edit`, `Write`, `run_command`, etc.) would execute on Host A rather than inside the remote `sand:1337` container.
+
+`OpenGrokBotService` enforces isolation in two layers:
+1. **CLI Launch Flags & Empty Working Directory:** Each ACP process runs inside an empty, read-only scratch directory (`/tmp/ogbs-acp-empty`) and passes native tool-restriction flags where supported (for example, `--tools ""` and `--strict-mcp-config` on Claude Code).
+2. **Mandatory `PreToolUse` Namespace Guard:** Even when `ACP_STEERING_ENABLED=false`, the session's `PreToolUse` / `preToolUse` hook denies any tool call whose name is outside `OpenGrokBotService`'s internal MCP namespace (`mcp__ogbs__*` / `mcp_ogbs_*`), returning:
+   > `"Local host tools are disabled. Use the mcp__ogbs__* tools to operate inside the sandbox."`
+
+### 5.2 Mapping Assistant Output vs. `SendToUser`
+Native `sand` prompts require the model to call `SendToUser` to emit a visible chat bubble, whereas ACP CLIs naturally answer via direct assistant text (`agent_message_chunk`). `OpenGrokBotService` bridges this difference cleanly:
+
+- **1:1 Direct Conversations:**
+  - Streamed `agent_message_chunk` notifications are projected directly into a live streaming assistant bubble on `WatchGrokBotTranscripts` (`isStreaming: true` -> `false`).
+  - Explicit `mcp__ogbs__SendToUser` calls are still supported for sending attachments or interactive cards; if `SendToUser` already delivered the response text in a turn, identical trailing plain-text confirmation is deduplicated.
+- **Multi-Bot Rooms (`GroupChatOrchestrator`):**
+  - Because seated bots in a room must be able to stay silent, room turns instruct the ACP session to speak exclusively through `mcp__ogbs__SendToUser` and to reply with `NO_REPLY` when staying silent. Raw `agent_message_chunk` text in room turns is treated as internal reasoning unless `SendToUser` was not called and the output is neither empty nor `NO_REPLY`.
+

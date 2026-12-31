@@ -21,7 +21,7 @@ In recent versions of Grok Bot, the system is split into three parts:
 Instead of Cursor's proprietary `InferenceService`, `OpenGrokBotService` supports two backend modes:
 
 - **OpenAI `/chat/completions` (SSE):** Connects to any OpenAI-compatible API endpoint (OpenAI, xAI, Anthropic proxies, DeepSeek, vLLM, Ollama). `OpenGrokBotService` runs the native `sand` agent loop and maps streaming text, reasoning, and tool calls onto `PromptExecutor`.
-- **ACP (Agent Client Protocol):** Spawns or connects to an ACP-compatible CLI agent (such as Claude Code, Codex CLI, Gemini CLI, or OpenCode) to support subscription-based CLI accounts. The ACP agent runs its own reasoning loop while accessing Grok Bot messaging, memory, and remote `sand:1337` sandbox tools through an internal MCP bridge.
+- **ACP (Agent Client Protocol):** Spawns or connects to an ACP-compatible CLI agent (**Claude Code**, **Codex CLI**, **Antigravity `agy`**, or **Cursor Agent / Grok Build CLI**) to support subscription-based CLI accounts. The ACP agent runs its own reasoning loop while accessing Grok Bot messaging, memory, and remote `sand:1337` sandbox tools through an internal MCP bridge.
 
 ---
 
@@ -96,7 +96,7 @@ Click **Sign in** in the client and complete authentication on `${PUBLIC_BASE_UR
 
 - **First-party cloud services are out of scope:** Proprietary server-side cards (shopping, virtual payment cards, travel, slides), multi-account human collaboration/enterprise directory features, managed OAuth connector relays, and Cursor `CloudAgent` remote coding clusters will not be implemented.
 - **Multimodal tool results on `/chat/completions`:** Standard OpenAI `/chat/completions` `tool` role messages do not accept raw image blocks (such as `Computer` or browser screenshots); screenshots returned by tools must be injected as a follow-up user image content part.
-- **Mid-turn steering (`turnSteer`) across backends:** On `/chat/completions` (including subscription-to-API gateways such as `sub2api` or `CLIProxyAPI`), `OpenGrokBotService` owns the turn loop and injects mid-turn messages natively between steps. In ACP mode, where core ACP 1.0 lacks a standard steer method, `OpenGrokBotService` combines `_session/steering` (when supported by adapters like `codex-acp` / `claude-agent-acp`), public CLI lifecycle hooks (`PreInvocation` / `PostToolUse` / `Stop`), and internal MCP tool-result piggybacking to achieve non-destructive mid-turn steering without patching CLI binaries.
+- **Optional mid-turn steering (`turnSteer`) in ACP mode:** On `/chat/completions` (including subscription-to-API gateways such as `sub2api` or `CLIProxyAPI`), `OpenGrokBotService` runs the turn loop itself and supports mid-turn steering natively. In ACP mode, optional mid-turn steering is implemented uniformly via each CLI's public lifecycle hooks (`hooks.json` / settings hooks) without binary patching; see [`docs/spec-acp-and-steering.md`](docs/spec-acp-and-steering.md).
 - **Client version drift:** Official desktop releases evolve their ConnectRPC schema rapidly; compatibility targets `1.17.x` first and requires schema checks before upgrading the desktop binary.
 
 ---

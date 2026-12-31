@@ -74,18 +74,18 @@ In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `Ba
 - Historical artifacts specific to proprietary protocols (such as signed/redacted reasoning blocks) are stripped on replay, and tool-returned screenshots are appended as user image parts (following the approach proven by `grok-bot-switch`).
 
 ### Path B: ACP — Agent Client Protocol (Hooked at Turn Execution + Internal MCP)
-- Used for CLI-based subscription agents (Claude Code, Codex CLI, Gemini CLI, OpenCode) speaking JSON-RPC over stdio.
+- Used for CLI-based subscription agents (**Claude Code**, **Codex CLI**, **Antigravity `agy`**, and **Cursor Agent / Grok Build CLI**) speaking JSON-RPC over stdio.
 - Because an ACP agent runs its own internal reasoning and tool loop rather than acting as a stateless token completion endpoint, it cannot simply be wrapped as a raw single-step `PromptExecutor`.
 - Instead, `OpenGrokBotService` delegates the turn via ACP (`session/new` / `session/prompt`), attaches an internal loopback **MCP server** exposing Grok Bot's tools (`SendToUser`, `UpdateState`, interactive cards, and remote `sand:1337` tools), and translates ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`) directly into `WatchGrokBotTranscripts` frames.
-- Although core ACP 1.0 only defines `session/cancel`, non-destructive mid-turn steering (`turnSteer`) is achieved without patching CLI binaries through a three-tier mechanism: (1) calling `_session/steering` on adapters that implement it (`codex-acp`, `claude-agent-acp`), (2) mounting isolated CLI lifecycle hooks (`PreInvocation` + `Stop` on `agy`, `PreToolUse`/`PostToolUse` + `Stop` on Claude/Codex/Gemini CLIs) to drain pending user messages before the next model call, and (3) piggybacking `<user_steer>` blocks onto internal MCP tool responses.
+- Optional non-destructive mid-turn steering (`turnSteer`) is provided uniformly through each CLI's public lifecycle hooks (`PreToolUse`, `PostToolUse` / `PreInvocation`, and `Stop`) without patching CLI binaries or injecting instructions into tool outputs. See [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md).
 
 ---
 
-## 5. Planned Sub-Documents
+## 5. Sub-Documents
 
-Detailed wire schemas and edge cases (derived directly from inspecting client `app.asar` and `sand` bundles) will be documented separately as implementation progresses:
+Detailed wire schemas and subsystem contracts (derived from inspecting client `app.asar` and `sand` bundles):
 
-- `docs/spec-auth-and-isolation.md` — `SAND_ISOLATED_DEPLOYMENT=1` URL rules, OIDC/JWKS endpoints, and token lifecycle.
-- `docs/spec-rpc-and-streaming.md` — Required `GrokBotService` RPC subset and `WatchGrokBotTranscripts` frame transitions.
-- `docs/spec-sandbox-bridge.md` — `:1337` `ExecService` calls, cross-host attachment staging, Playwright driver execution, and VNC proxying.
-- `docs/spec-inference-adapters.md` — OpenAI `/chat/completions` message/image normalization and ACP + internal MCP session bridging.
+- [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md) — Target ACP CLIs, internal MCP tool bridging, and unified public-hook mid-turn steering (`turnSteer`).
+- `docs/spec-auth-and-isolation.md` *(planned)* — `SAND_ISOLATED_DEPLOYMENT=1` URL rules, OIDC/JWKS endpoints, and token lifecycle.
+- `docs/spec-rpc-and-streaming.md` *(planned)* — Required `GrokBotService` RPC subset and `WatchGrokBotTranscripts` frame transitions.
+- `docs/spec-sandbox-bridge.md` *(planned)* — `:1337` `ExecService` calls, cross-host attachment staging, Playwright driver execution, and VNC proxying.

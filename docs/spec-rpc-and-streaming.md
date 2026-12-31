@@ -68,8 +68,8 @@ All endpoints accept both `application/proto` / `application/json` (unary) and `
   - Returns `{ dispatched: true, mode: GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE, delivery: GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL }` on first receipt, or `delivery: GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE` on idempotent retry.
 - `GrokBotService/GetGrokBotSendStatus` — Returns `{ status: GROK_BOT_SEND_STATUS_ACCEPTED, accepted_at_ms, echo_entry_id }`.
 - `GrokBotService/InterruptGrokBotAgentRun` — Aborts the in-flight turn (`AbortController` / ACP `session/cancel`).
-- `GrokBotService/StartFreshGrokBotConversation` — Increments `(agent_id, session_id)` `generation` (`generation + 1`) and emits a `cleared` frame.
-- `GrokBotService/RollBackGrokBotConversation` — Truncates entries from the target sequence and emits `deletes` (`repeated GrokBotTranscriptEntryDelete { 1: seq, 2: updated_seq, 3: entry_id }`) in a `rows` frame, allocating a **strictly increasing `updated_seq`** to each delete record so client replay orders `entries` and `deletes` deterministically.
+- `GrokBotService/StartFreshGrokBotConversation` — Interrupts any active run, clears `SandAgentDb`, increments `(agent_id, canonical_session_id)` `generation` (`generation + 1`), and emits a `cleared` frame. *(All `session_id` inputs across RPCs normalize `undefined`, `""`, and `"default"` to canonical `""` in storage while echoing the subscriber cursor's requested `session_id` alias on `Watch` frames.)*
+- `GrokBotService/RollBackGrokBotConversation` — Verified against `proto-cold.cjs` (`RollBackGrokBotConversationRequest { agent_id, session_id? }`, with no target sequence/entry parameter): interrupts any active run, locates the latest user message entry (`kind === "message" && role === "user"`), deletes that entry and all trailing entries (`seq >= lastUserSeq`), rewinds the persisted model conversation checkpoint, and emits `deletes` (`repeated GrokBotTranscriptEntryDelete { 1: seq, 2: updated_seq, 3: entry_id }`) in a `rows` frame with a **strictly increasing `updated_seq`** per delete record.
 - `GrokBotService/ReactToGrokBotMessage`, `VoteGrokBotFeedback`, `RespondGrokBotWidget`, `DismissGrokBotWidget`, `SubmitGrokBotUserForm`, `DismissGrokBotUserForm`, `SubmitGrokBotSecret`, `SendGrokBotDraft`, `DiscardGrokBotDraft`, `ResolveGrokBotAutoReviewApproval`, `ResolveGrokBotLocalToolPermission`, `ResolveGrokBotConnectorGrant`.
 
 ### 2.4 Search, Automations, Attachments, Store, and Audio
@@ -77,7 +77,7 @@ All endpoints accept both `application/proto` / `application/json` (unary) and `
   - **Ordering Contract (`seq DESC`):** Queries `seq < before_seq` (when `before_seq` is set) ordered **`ORDER BY seq DESC LIMIT limit` (newest-first)**. Client `Cx` slices the first `pageSize` entries, computes `nextBeforeSeq` from the smallest `seq`, and calls `.toReversed()` before rendering.
   - **Catch-Up Lock Flag:** Always sets **`updated_seq_locked: true`** and the current `generation` in `ListGrokBotTranscriptEntriesResponse` so reconnect catch-up (`g()`) succeeds.
 - `GrokBotService/SearchGrokBotTranscripts` — SQLite FTS5 search over `MESSAGES` and `FILES`.
-- `GrokBotService/ListGrokBotAgentAutomations`, `ListGrokBotAccountAutomations`, `SetGrokBotAgentAutomationEnabled`, `DeleteGrokBotAgentAutomation`, `RunGrokBotAgentAutomationNow`.
+- `GrokBotService/ListGrokBotAgentAutomations`, `ListGrokBotAccountAutomations`, `SetGrokBotAgentAutomationEnabled`, `DeleteGrokBotAgentAutomation`, `RunGrokBotAgentAutomationNow`, **and `1.17.0` Routine aliases** `ListGrokBotAgentRoutines`, `SetGrokBotAgentRoutineEnabled`, `DeleteGrokBotAgentRoutine`, `SetGrokBotAgentRoutineForTeam` (both bridged to `AutomationStore`, populating `routine_id` and `automation_id`).
 - **Side-Panel Queries Invalidated by `agent_state_changed` (Tag 8):** `GrokBotService/ListGrokBotUserBotMemories`, `ListGrokBotAgentFiles`, `ListGrokBotUserStoreFiles`, `ListGrokBotAgentSkills`, `ListGrokBotUserSkills`, `ListGrokBotSubagents`.
 - `GrokBotService/BeginGrokBotAttachmentUpload` (`SINGLE_PUT`), `PresignGrokBotAttachmentUploadParts`, `CompleteGrokBotAttachmentUpload`, `AbortGrokBotAttachmentUpload`, `ResolveGrokBotAttachmentReads`.
 - `AgentStoreService/ReadAgentStoreFile`, `ListAgentStoreDirectory`, `PresignAgentStoreReads`, `PresignAgentStoreWrites`.
@@ -150,8 +150,8 @@ GrokBotTranscriptEntry:
     *(Note: `kind: "message"` uses `timestampMs` and has no top-level `"type"` field.)*
   - **Assistant Streaming Message (`entry_kind: "message"`):**
     Create with fixed `seq` and `id` (`"isStreaming": true`, `"timestampMs": ...`), emit in-place token updates by incrementing `updated_seq` while keeping `seq` and `id` constant, and finalize with `"isStreaming": false`.
-  - **`SendToUser` & Interactive Cards (`entry_kind: "send-message"`):**
-    Used for `SendToUser` replies (including group-room posts and attachments), `user-form`, `widget`, drafts, and permission cards:
+  - **`SendMessage` & Interactive Cards (`entry_kind: "send-message"`):**
+    Used for `SendMessage` replies (legacy `0.18` name: `SendToUser`; includes group-room posts and attachments), `RequestUserForm` (`user-form`), `widget`, drafts, and permission cards:
     ```json
     {
       "id": "entry_02...",

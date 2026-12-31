@@ -22,9 +22,9 @@ This document specifies how `OpenGrokBotService` drives subscription-based CLI c
 For every turn routed to an ACP backend:
 
 1. **One-Process-Per-Session Lifecycle:** `OpenGrokBotService` provisions a dedicated session directory (`<session_cwd>` plus CLI config dirs) and spawns a dedicated ACP stdio process per `(agent_id, conversation_id)` conversation (never sharing one `hooks.json` or running concurrent `session/prompt` calls against a single ACP `sessionId`). It sends `initialize` (`protocolVersion: 1`) and opens or resumes the session via `session/new` / `session/load`. For `claude-agent-acp` (which ignores CLI `--tools` flags), `session/new` passes `_meta.claudeCode.options: { tools: [], strictMcpConfig: true, settingSources: ["project"] }`.
-2. **Internal MCP Tool Bridge:** `session/new` registers `OpenGrokBotService`'s internal loopback HTTP/SSE MCP server, exposing:
-   - Grok Bot interaction and state tools (`SendToUser`, `UpdateState`, interactive cards);
-   - Remote `sand:1337` sandbox tools (`Shell`, `AwaitShell`, `Read`, `Write`, `StrReplace`, `Glob`, `Grep`, `Computer`, `Playwright`).
+2. **Internal MCP Tool Bridge:** `session/new` registers `OpenGrokBotService`'s internal loopback HTTP/SSE MCP server, exposing `e4c9fc7`'s actual `turn-toolset.ts` tools:
+   - Grok Bot interaction and state tools (`SendMessage` [named `SendToUser` in early `0.18`], `UpdateState`, `RequestUserForm`, and interactive cards);
+   - Remote `sand:1337` / `:1339` sandbox tools (`Shell`, `AwaitShell`, `Read`, `Write`, `StrReplace`, `Glob`, `Grep`, `Computer`, and `SandBrowserDriver` browser tools).
 3. **Stream Translation:** Incoming ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`, `tool_call_update`) are translated into `WatchGrokBotTranscripts` frames in real time. Hard user interrupts (`InterruptGrokBotAgentRun`) map directly to ACP `session/cancel`.
 
 ---
@@ -75,7 +75,7 @@ For every ACP session (regardless of whether `ACP_STEERING_ENABLED` is `true` or
 
 1. **Phase 1 — Local Zero-Network Allowlist Check (`PreToolUse` / `preToolUse`):**
    - Before making any HTTP call, the script checks the requested tool against the exact per-CLI `ogbs` MCP allowlist (see **§5.1**).
-   - Any non-`ogbs` host tool is **denied immediately in-process** (with `exit 2` / explicit `deny` JSON on any parse error), guaranteeing that transient loopback latency or server GC pauses can never fail-open onto Host A.
+   - Any non-`ogbs` host tool (as well as any malformed `stdin` JSON or top-level `uncaughtException`) is **denied immediately in-process** by writing the CLI-specific explicit `deny` JSON payload to `stdout` and calling **`process.exit(0)`** (`{"decision":"deny","reason":"..."}` on `agy`; `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"..."}}` on Claude/Codex; `{"permission":"deny","agent_message":"..."}` on Cursor). **Never exit with non-zero (`exit 2`)**: verified against `agy-customizations/docs/hooks.md`, `agy` treats any non-zero exit code in user/workspace `hooks.json` as a hook crash and **fails open**.
 2. **Phase 2 — Step-Epoch Lease (`PENDING -> LEASED -> COMMITTED`) Drain Request:**
    - Only when `ACP_STEERING_ENABLED=true` (and Phase 1 passed on `PreToolUse`), the script posts `{ ogbsSessionId, cli, event, toolName }` to `POST http://127.0.0.1:<internal_port>/internal/acp-steer/drain` (falling back to `{}` if unreachable so allowed sandbox tools still proceed).
    - To prevent parallel tool-batch races without relying on wall-clock timers—and without tracking `toolUseId` sets (which fail when a CLI such as `cursor-agent` `inCallOrder` dispatches `preToolUse` serially within a single LLM step)—`OpenGrokBotService` tracks a monotonic **`step_epoch`** advanced strictly by **true LLM inference-step boundary signals**:
@@ -210,18 +210,18 @@ When `OpenGrokBotService` runs on Host A and the `sand` worker runs on Host B, A
    Because the four CLIs expose MCP tool calls under different wire names, `ogbs-steer-hook` enforces an exact per-CLI local allowlist before any network operation:
    - **Claude Code & Codex CLI:** `tool_name` must match `^mcp__ogbs__[A-Za-z0-9_]+$`.
    - **Antigravity `agy`:** `toolCall.name` must match `^mcp_ogbs_[A-Za-z0-9_]+$` **or** `(toolCall.name === "call_mcp_tool" && toolCall.args?.ServerName === "ogbs")` (covering `agy`'s lazy-loaded MCP dispatcher, verified against `agy-contained/deny.mjs`).
-   - **Cursor Agent:** With isolated `HOME` (only the `ogbs` MCP server registered) and `"failClosed": true` set on `preToolUse`, the hook permits only `^MCP:(SendToUser|UpdateState|Shell|AwaitShell|Read|Write|StrReplace|Glob|Grep|Computer|Playwright|...)$` (matching `/exec-daemon/index.js` `transformToolMatcher`'s `MCP:<toolName>` format).
+   - **Cursor Agent:** With isolated `HOME` (only the `ogbs` MCP server registered) and `"failClosed": true` set on `preToolUse`, `AcpProcessSupervisor` exports the exact registered `InternalMcpToolBridge` tool names (`e4c9fc7` `turn-toolset.ts`) into the session's `^MCP:(SendMessage|UpdateState|RequestUserForm|Shell|AwaitShell|Read|Write|StrReplace|Glob|Grep|Computer|...)$` allowlist (matching `/exec-daemon/index.js` `transformToolMatcher`'s `MCP:<toolName>` format).
 
-   Any other tool call returns an immediate local `deny`:
+   Any other tool call returns an immediate local `deny` (`process.exit(0)`):
    > `"Local host tools are disabled. Use the ogbs MCP sandbox tools instead."`
 
-### 5.2 Mapping Assistant Output vs. `SendToUser`
-Native `sand` prompts require the model to call `SendToUser` to emit a visible chat bubble, whereas ACP CLIs naturally answer via direct assistant text (`agent_message_chunk`). `OpenGrokBotService` bridges this difference cleanly:
+### 5.2 Mapping Assistant Output vs. `SendMessage`
+Native `e4c9fc7` prompts require the model to call `SendMessage` (called `SendToUser` in early `0.18`) to emit a visible chat bubble, whereas ACP CLIs naturally answer via direct assistant text (`agent_message_chunk`). `OpenGrokBotService` bridges this difference cleanly:
 
 - **1:1 Direct Conversations:**
   - Streamed `agent_message_chunk` notifications are projected directly into a live streaming assistant bubble on `WatchGrokBotTranscripts` (`isStreaming: true` -> `false`).
-  - Explicit `SendToUser` MCP tool calls are still supported for sending attachments or interactive cards; if `SendToUser` already delivered the response text in a turn, identical trailing plain-text confirmation is deduplicated.
+  - Explicit `SendMessage` MCP tool calls are still supported for sending attachments or interactive cards; if `SendMessage` already delivered the response text in a turn, identical trailing plain-text confirmation is deduplicated.
 - **Multi-Bot Rooms (`GroupChatOrchestrator`):**
-  - Matching `e4c9fc7` `deliverableGroupPost`, **`SendToUser` is strictly the sole public speaking channel in multi-bot rooms**.
+  - Matching `e4c9fc7` `deliverableGroupPost`, **`SendMessage` is strictly the sole public speaking channel in multi-bot rooms**.
   - Raw `agent_message_chunk` text in room turns (whether `NO_REPLY`, `"NO_REPLY."`, or internal silence rationale) is recorded only in internal turn diagnostics and **never** posted to the shared room transcript, eliminating accidental chain-reply loops.
 

@@ -41,8 +41,8 @@ In current versions, the brain was lifted out of `sand-host:1340` into a cloud `
             │  Network ConnectRPC (agent.v1.ExecService / ControlService)
             ▼
    [Official `sand` Worker]   (unmodified container, deployable independently on Host B)
-     ├─ :1337 /exec-daemon    (Shell, FS, X11 Computer Use, staged Playwright driver)
-     └─ :6080 noVNC           (virtual desktop stream)
+     ├─ :1337 /exec-daemon & :1339 sand-window-router (Shell, FS, X11, multi-window Playwright)
+     └─ :6080/:6081 noVNC & :1340 forever-box status  (virtual desktop stream & window seat)
 ```
 
 Because `:1337` (`ExecService`) was already a network RPC boundary even in early `sand-host` (`remoteBoxResourceAccessor`), separating `OpenGrokBotService` and `sand` onto different machines requires no changes to the `sand` container. Attachments uploaded to `OpenGrokBotService` and files produced inside `sand` are transferred on demand over `:1337`, avoiding any shared disk requirement.
@@ -69,14 +69,14 @@ In `0.18` and `e4c9fc7`, `sand`'s runner talks to models through an internal `Ba
 
 ### Path A: OpenAI `/chat/completions` (Hooked at `PromptExecutor`)
 - Used for standard API accounts, local inference servers (OpenAI, xAI, DeepSeek, OpenRouter, vLLM, Ollama), and subscription-to-API OAuth proxies (such as `sub2api` or `CLIProxyAPI`).
-- `OpenAIChatExecutor` implements `BasePromptExecutor.stream()` directly over HTTP SSE (`POST /v1/chat/completions` with `stream: true`).
+- `OpenAIChatPromptExecutor` implements `BasePromptExecutor.stream()` (backed by `ProtoPromptBuilder`) directly over HTTP SSE (`POST /v1/chat/completions` with `stream: true`).
 - `OpenGrokBotService` retains full control over the native `sand` agent loop, system prompts, `turnSteer` mid-turn injection, and tool dispatch.
 - Historical artifacts specific to proprietary protocols (such as signed/redacted reasoning blocks) are stripped on replay. Tool-returned screenshots are appended as a synthetic `role: "user"` image content part **only after** every `role: "tool"` response in the current parallel `tool_calls` batch has been emitted (preventing `HTTP 400` tool-ordering errors), with older historical screenshots pruned via a sliding window (retaining the latest `N` visual steps).
 
 ### Path B: ACP — Agent Client Protocol (Hooked at Turn Execution + Internal MCP)
 - Used for CLI-based subscription agents (**Claude Code**, **Codex CLI**, **Antigravity `agy`**, and **Cursor Agent / Grok Build CLI**) speaking JSON-RPC over stdio.
 - Because an ACP agent runs its own internal reasoning and tool loop rather than acting as a stateless token completion endpoint, it cannot simply be wrapped as a raw single-step `PromptExecutor`.
-- Instead, `OpenGrokBotService` delegates the turn via ACP (`session/new` / `session/prompt`), attaches an internal loopback **MCP server** exposing Grok Bot's tools (`SendToUser`, `UpdateState`, interactive cards, and remote `sand:1337` tools), and translates ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`) directly into `WatchGrokBotTranscripts` frames.
+- Instead, `OpenGrokBotService` delegates the turn via ACP (`session/new` / `session/prompt`), attaches an internal loopback **MCP server** exposing `e4c9fc7`'s tools (`SendMessage` [called `SendToUser` in early `0.18`], `UpdateState`, `RequestUserForm`, interactive cards, and remote `sand:1337` tools), and translates ACP `session/update` notifications (`agent_message_chunk`, `agent_thought_chunk`, `tool_call`) directly into `WatchGrokBotTranscripts` frames.
 - Optional non-destructive mid-turn steering (`turnSteer`) is provided uniformly through each CLI's public lifecycle hooks (`PreToolUse`, `PostToolUse` / `PreInvocation`, and `Stop`) without patching CLI binaries or injecting instructions into tool outputs. See [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md).
 
 ---
@@ -89,4 +89,4 @@ Detailed wire schemas and subsystem contracts (verified directly against `1.17.0
 - [`docs/spec-rpc-and-streaming.md`](spec-rpc-and-streaming.md) — Native `harness: "temporal"` activation, required `GrokBotService` RPCs, and `WatchGrokBotTranscripts` 15-frame wire contract.
 - [`docs/spec-sandbox-and-local-exec.md`](spec-sandbox-and-local-exec.md) — `:1337` `ExecService` calls, cross-host attachment staging, Playwright driver execution, VNC proxying, and the desktop `local-exec-daemon` reverse-invocation protocol.
 - [`docs/spec-acp-and-steering.md`](spec-acp-and-steering.md) — Target ACP CLIs, host-tool isolation, internal MCP tool bridging, and unified public-hook mid-turn steering (`turnSteer`).
-- [`docs/IMPLEMENTATION_DESIGN.md`](IMPLEMENTATION_DESIGN.md) — Code-level porting & integration blueprint: `e4c9fc7` (`sand-host`) module extraction map, 56-extension disposition, 21 custom adapter files, class/sequence diagrams, `node:sqlite` schemas, and TypeScript seam interfaces.
+- [`docs/IMPLEMENTATION_DESIGN.md`](IMPLEMENTATION_DESIGN.md) — Code-level porting & integration blueprint: `e4c9fc7` (`sand-host`) single-closure bundle patching (`e4c9fc7-core.cjs` + 7 worker scripts), 55-extension disposition, 21 custom adapter files, class/sequence diagrams, `node:sqlite` schemas, and TypeScript seam interfaces.

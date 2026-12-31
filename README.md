@@ -36,16 +36,18 @@ docker run -d \
   --name grokbot-sand \
   --shm-size=2g \
   -p 127.0.0.1:1337:1337 \
+  -p 127.0.0.1:1339:1339 \
   -p 127.0.0.1:1340:1340 \
   -p 127.0.0.1:6080:6080 \
   -p 127.0.0.1:6081:6081 \
   -e SAND_DISABLE_TELEMETRY=1 \
   -e SAND_BOX_AUTO_UPDATE=0 \
+  -e SAND_EXEC_PEER_TOKEN=change-me-peer-token \
   -e SAND_GATEWAY_BIND_HOST=0.0.0.0 \
   -e SAND_GATEWAY_TOKEN=change-me-gateway-token \
   public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest
 ```
-*(Official images default `/exec-daemon` (`:1337`) to `--auth-token local`, while `:1340` (`sand-host` desktop window status) requires an explicit `SAND_GATEWAY_TOKEN` whenever `SAND_GATEWAY_BIND_HOST=0.0.0.0` is set. Never expose `1337`, `1340`, `6080`, or `6081` on a public interface: bind to `127.0.0.1`, a WireGuard/private VLAN IP, and override `--auth-token` / `SAND_GATEWAY_TOKEN` across hosts.)*
+*(Official images default `/exec-daemon` (`:1337`) and `sand-window-router` (`:1339`, used for secondary X11/browser windows) to `--auth-token local` plus optional `SAND_EXEC_PEER_TOKEN` (`x-exec-daemon-peer-token`), while `:1340` (`sand-host` desktop window status) requires an explicit `SAND_GATEWAY_TOKEN` whenever `SAND_GATEWAY_BIND_HOST=0.0.0.0` is set. Never expose `1337..1340` or `6080..6081` on a public interface: bind to `127.0.0.1` or a WireGuard/private VLAN IP.)*
 
 ### 2. Start `OpenGrokBotService`
 
@@ -63,7 +65,9 @@ docker run -d \
   -e OPENAI_API_KEY=sk-xxxx \
   -e OPENAI_MODEL=gpt-4.1 \
   -e SANDBOX_EXEC_URL=http://10.0.0.20:1337 \
+  -e SANDBOX_WINDOW_ROUTER_URL=http://10.0.0.20:1339 \
   -e SANDBOX_EXEC_TOKEN=local \
+  -e SANDBOX_EXEC_PEER_TOKEN=change-me-peer-token \
   -e SANDBOX_GATEWAY_URL=http://10.0.0.20:1340 \
   -e SANDBOX_GATEWAY_TOKEN=change-me-gateway-token \
   -e SANDBOX_VNC_URL=http://10.0.0.20:6080 \

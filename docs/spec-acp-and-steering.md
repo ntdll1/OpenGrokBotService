@@ -76,13 +76,14 @@ For every ACP session (regardless of whether `ACP_STEERING_ENABLED` is `true` or
 1. **Phase 1 — Local Zero-Network Allowlist Check (`PreToolUse` / `preToolUse`):**
    - Before making any HTTP call, the script checks the requested tool against the exact per-CLI `ogbs` MCP allowlist (see **§5.1**).
    - Any non-`ogbs` host tool is **denied immediately in-process** (with `exit 2` / explicit `deny` JSON on any parse error), guaranteeing that transient loopback latency or server GC pauses can never fail-open onto Host A.
-2. **Phase 2 — Step-Lease (`PENDING -> LEASED -> COMMITTED`) Drain Request:**
+2. **Phase 2 — Step-Epoch Lease (`PENDING -> LEASED -> COMMITTED`) Drain Request:**
    - Only when `ACP_STEERING_ENABLED=true` (and Phase 1 passed on `PreToolUse`), the script posts `{ ogbsSessionId, cli, event, toolName }` to `POST http://127.0.0.1:<internal_port>/internal/acp-steer/drain` (falling back to `{}` if unreachable so allowed sandbox tools still proceed).
-   - To prevent parallel tool-batch races (e.g., `[Shell_1, Shell_2]` where denying `Shell_1` would leave the queue empty for `Shell_2`, or `[Read_1, Shell_2]` where both `PreToolUse` and `PostToolUse` would inject the same steer message twice), `OpenGrokBotService` uses a **Step-Lease state machine**:
-     - Incoming mid-turn user messages are immediately persisted + echoed on `WatchGrokBotTranscripts` (`clientNonce`) and queued as `PENDING`.
-     - The first mutating `PreToolUse` transitions `PENDING -> LEASED(batch_window_ms = 1500)` and marks `text_delivered = true` on Claude/Codex/Cursor (`text_delivered = false` on `agy`, where `PreInvocation` injects the user step).
-     - Any subsequent mutating `PreToolUse` arriving within the active `LEASED` batch window **also returns `deny`** with a short notice (`"Skipped due to new user message above"`) without duplicating `<user_query>`.
-     - Concurrent read-only `PostToolUse` callbacks in the same batch check `text_delivered` so the steer prompt is delivered **at most once**, advancing `LEASED -> COMMITTED` on the next model step.
+   - To prevent parallel tool-batch races without relying on fragile wall-clock timers (which fail if a parallel read tool takes several seconds over the network), `OpenGrokBotService` tracks a monotonic **`step_epoch`** per active turn (incremented whenever the CLI enters a new LLM inference step — observed via `PreInvocation` on `agy`, or the first `agent_message_chunk` / `agent_thought_chunk` on ACP `session/update` following a tool call on Claude/Codex/Cursor):
+     - Incoming mid-turn user messages are immediately persisted + echoed on `WatchGrokBotTranscripts` (`clientNonce`) and queued with `{ steer_id, status: "PENDING", leased_epoch: null, text_delivered: false }`.
+     - The first mutating `PreToolUse` transitions `PENDING -> LEASED` (`leased_epoch = current_step_epoch`) and sets `text_delivered = true` on Claude/Codex/Cursor (`text_delivered = false` on `agy`, where `PreInvocation` injects the user step).
+     - Every subsequent mutating `PreToolUse` arriving in the **same `leased_epoch`** **also returns `deny`** with a short notice (`"Skipped due to new user message above"`) without duplicating `<user_query>`.
+     - Concurrent read-only `PostToolUse` callbacks check `text_delivered` permanently per `steer_id` (regardless of how long the read took) so `<user_query>` is injected **at most once**. When `current_step_epoch` advances, all `LEASED` items with `text_delivered === true` transition to `COMMITTED`.
+     - **Cancellation & Turn-Abort Safety (`InterruptGrokBotAgentRun` / `session/cancel`):** If the active turn is cancelled or crashes while items are `PENDING` or `LEASED`, `SteerQueue` is cleared for the aborted turn without re-injecting into a dead session; because the user's message was already persisted and echoed onto `WatchGrokBotTranscripts` on receipt, it remains intact in durable conversation history for subsequent turns.
 
 Queued steer text is formatted with the standard `sand` steering prompt wrapper:
 
@@ -188,18 +189,21 @@ Config file: `<session_cwd>/.cursor/hooks.json` (`{"version": 1, "hooks": { ... 
 
 ## 5. Built-In Host Tool Isolation and Reply Output Mapping
 
-### 5.1 Defense-in-Depth Against Built-In Host-A Tools
-When `OpenGrokBotService` runs on Host A and the `sand` worker runs on Host B, ACP CLI subprocesses run on Host A. `OpenGrokBotService` prevents CLI subprocesses from touching Host A's filesystem or secrets in three layers:
+### 5.1 Host-A Isolation Threat Model and Defense-in-Depth
+When `OpenGrokBotService` runs on Host A and the `sand` worker runs on Host B, ACP CLI subprocesses execute on Host A. Because CLI lifecycle hooks (`PreToolUse`) only intercept model-invoked tool calls—and **cannot** intercept CLI-internal pre-hook behaviors such as `@/path` prompt file expansion or binary bugs—`OpenGrokBotService` defines an explicit two-tier threat boundary rather than treating `PreToolUse` alone as an OS security sandbox:
 
-1. **Sanitized Environment & Read-Only Session Directory:**
-   - Each ACP process is spawned with a strict **allowlist `env`** (`PATH`, `HOME`, `TMPDIR`, CLI auth path) with all `OpenGrokBotService` secrets (`ADMIN_LOGIN_PASSWORD`, JWT keys, `OPENAI_API_KEY`, `SANDBOX_EXEC_TOKEN`) stripped.
-   - Its `<session_cwd>` and generated hook configuration files are owned/mounted read-only to the CLI subprocess (and in Linux production deployments can be wrapped in `bwrap --unshare-all --share-net` or an unprivileged UID with no read access to `/data`).
-   - Native tool-disable options are set wherever supported (e.g., `_meta.claudeCode.options: { tools: [], strictMcpConfig: true, settingSources: ["project"] }` on `claude-agent-acp`, and locked single-MCP config on `cursor-agent`, `codex-acp`, and `agy`).
-2. **Local Fail-Closed `PreToolUse` Allowlist per CLI:**
+1. **Mandatory Process, Config, and Environment Isolation (All Deployments):**
+   - Each ACP process spawns with a strict **allowlist `env`** (`PATH`, `TMPDIR`, and session-isolated `HOME` / `CODEX_HOME` / `--gemini-dir` / `--app-data-dir`) with all `OpenGrokBotService` secrets (`ADMIN_LOGIN_PASSWORD`, JWT keys, `OPENAI_API_KEY`, `SANDBOX_EXEC_TOKEN`) stripped.
+   - Isolating `HOME` per session (symlinking/copying only the CLI's OAuth auth token read-only) is **mandatory** so CLIs (especially `cursor-agent`, whose `MCP:<toolName>` hook format omits the MCP server name) cannot load stray host `~/.cursor/mcp.json`, `~/.cursor/hooks.json`, or `~/.claude/` user configs that would shadow tool names or bypass hooks.
+   - `<session_cwd>` and all generated hook files are read-only to the CLI subprocess, and native tool-disable options are set wherever supported (`_meta.claudeCode.options: { tools: [], strictMcpConfig: true, settingSources: ["project"] }` on `claude-agent-acp`, and locked single-MCP config on `cursor-agent`, `codex-acp`, and `agy`).
+2. **OS Mount/UID Sandbox Boundary (Required for Untrusted Inputs / Production Host A):**
+   - Same-UID execution without OS sandboxing is permissible **only** for single-owner local development with trusted prompts.
+   - Whenever `OpenGrokBotService` processes untrusted external content (webhooks, third-party web pages, shared rooms) or co-locates `/data` secrets on Host A, ACP subprocesses **MUST** run inside an OS mount/user boundary (`bwrap --unshare-all --share-net` on Linux or a dedicated unprivileged container/UID with zero filesystem visibility into `/data` and the service owner's real `$HOME`).
+3. **Local Fail-Closed `PreToolUse` Allowlist per CLI:**
    Because the four CLIs expose MCP tool calls under different wire names, `ogbs-steer-hook` enforces an exact per-CLI local allowlist before any network operation:
    - **Claude Code & Codex CLI:** `tool_name` must match `^mcp__ogbs__[A-Za-z0-9_]+$`.
    - **Antigravity `agy`:** `toolCall.name` must match `^mcp_ogbs_[A-Za-z0-9_]+$` **or** `(toolCall.name === "call_mcp_tool" && toolCall.args?.ServerName === "ogbs")` (covering `agy`'s lazy-loaded MCP dispatcher, verified against `agy-contained/deny.mjs`).
-   - **Cursor Agent:** With only the `ogbs` MCP server registered and `"failClosed": true` set on `preToolUse`, the hook permits only `^MCP:(SendToUser|UpdateState|Shell|AwaitShell|Read|Write|StrReplace|Glob|Grep|Computer|Playwright|...)$` (matching `/exec-daemon/index.js` `transformToolMatcher`'s `MCP:<toolName>` format).
+   - **Cursor Agent:** With isolated `HOME` (only the `ogbs` MCP server registered) and `"failClosed": true` set on `preToolUse`, the hook permits only `^MCP:(SendToUser|UpdateState|Shell|AwaitShell|Read|Write|StrReplace|Glob|Grep|Computer|Playwright|...)$` (matching `/exec-daemon/index.js` `transformToolMatcher`'s `MCP:<toolName>` format).
 
    Any other tool call returns an immediate local `deny`:
    > `"Local host tools are disabled. Use the ogbs MCP sandbox tools instead."`

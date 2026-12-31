@@ -21,19 +21,25 @@ Because `OpenGrokBotService` (Host A) and `sand` (Host B) share no filesystem:
 - **User Attachments -> Sandbox:** Desktop uploads attachments to `OpenGrokBotService` (`BeginGrokBotAttachmentUpload` -> `BlobStore`, issuing same-origin `PUBLIC_BASE_URL` URLs). Before running a turn referencing an attachment, `OpenGrokBotService` validates `entry_id` (`^[A-Za-z0-9_-]{1,64}$`), sanitizes `safeName = path.posix.basename(filename)`, enforces a streaming byte cap, and writes `/workspace/.attachments/<entry_id>/<safeName>` over `:1337` `ExecService/Exec`.
 - **Sandbox Artifacts & `/cursor/stores` -> User UI:** Files attached to `SendToUser` are fetched over `:1337` into `BlobStore` and served via `ResolveGrokBotAttachmentReads`. For `AgentStoreService` (`ReadAgentStoreFile`, `ListAgentStoreDirectory`), `OpenGrokBotService` canonicalizes and confines the target path under `/cursor/stores` (rejecting `..` and symlink escapes outside `/cursor/stores`) and reads directly through `:1337` so files produced by arbitrary `Shell` scripts are immediately visible without requiring the `Write` tool.
 
-### 1.4 `EnsureSandBox` and Same-Origin VNC Reverse Proxy
-Verified against `main-app.cjs` (`cle()`, `iot()`, `bPn()`, and `Kit()`, `offset 2108150–2210500`):
+### 1.4 `EnsureSandBox` and Same-Origin VNC / Box-Gateway Reverse Proxy
+Verified against `main-app.cjs` (`cle()`, `iot()`, `bPn()`, `Kit()`, `offset 2108150–2210500`) and `node-agent-coordinator/main.cjs` (`fg()`, `xv()`, `mg()`, `offset 472200–474200`):
 
-1. **Mandatory `network_token` & `?path=` Query Contract:**
-   - The desktop client disables `vncProxy` (`iot()` returns `undefined`) unless `EnsureSandBoxResponse` returns non-empty `network_token`, `vnc_url`, `fork_vnc_base_url`, and `gateway_url`.
-   - Standard noVNC and `bPn(vncUrl)` resolve `url.searchParams.get("path") || "websockify"` relative to **`url.origin` root** (which would hit `/websockify` and lose `/box-vnc/<worker_id>/`), and Electron's `BOX_VNC_PARTITION` header hook (`Kit()`) specifically extracts the `network_token` query parameter into `x-anyrun-network-token` (plus `Authorization: Bearer`).
-   - Therefore, `EnsureSandBoxResponse` returns a short-lived HMAC-signed `network_token` binding `{ userId, workerId, exp }` and formats URLs as:
+1. **Mandatory `network_token`, Primary `?path=`, and Forked Window (`mg()`) Contract:**
+   - Even when agents use `harness: "temporal"`, the desktop coordinator queries `EnsureSandBoxResponse.gateway_url` for live virtual-desktop window metadata (`getForeverBoxStatus`, `ensureForeverBox`, and `/events` `forever-box` channel, which remain active on `:1340` in official `sand` images).
+   - `iot()` disables `vncProxy` unless `EnsureSandBoxResponse` returns non-empty `network_token`, `vnc_url`, `fork_vnc_base_url`, and `gateway_url`.
+   - For the primary `:6080` desktop, `xv()` uses `vnc_url` verbatim, whereas `bPn(vncUrl)` and noVNC resolve `?path=` relative to **`url.origin` root**.
+   - Crucially, for `:6081` forked Chromium windows, `mg()` in `node-agent-coordinator/main.cjs` constructs `${forkBaseUrl}/vnc.html?network_token=<token>&...&path=websockify%3Ftoken%3D<windowIndex>%26network_token%3D<token>`, which noVNC resolves to **root `ws(s)://${PUBLIC_BASE_URL}/websockify?token=<windowIndex>&network_token=<token>`**.
+   - Therefore, `EnsureSandBoxResponse` mints a short-lived HMAC-signed `network_token` binding `{ userId, workerId, exp }` and returns:
      - `networkToken`: `<signed_worker_token>`
      - `vncUrl`: `${PUBLIC_BASE_URL}/box-vnc/<worker_id>/vnc.html?path=box-vnc/<worker_id>/websockify&network_token=<signed_worker_token>`
      - `forkVncBaseUrl`: `${PUBLIC_BASE_URL}/box-fork-vnc/<worker_id>`
      - `gatewayUrl`: `${PUBLIC_BASE_URL}/box-gateway/<worker_id>`
-2. **Worker-Bound Token Verification on HTTP & WebSocket Upgrade:**
-   - `OpenGrokBotService`'s `/box-vnc/<worker_id>/*` and `/box-fork-vnc/<worker_id>/*` HTTP and WebSocket (`Upgrade: websocket`) proxy extracts `?network_token=` (highest priority on initial navigation), `x-anyrun-network-token`, or `Authorization: Bearer`, verifies signature + expiry + `token.workerId === <worker_id>`, and proxies over the private backend network to `<worker_ip>:6080` / `:6081`.
+2. **Worker-Bound Routing Across HTTP & WebSocket Endpoints:**
+   - `OpenGrokBotService` authenticates `?network_token=` (highest priority on navigation/WS), `x-anyrun-network-token`, or `Authorization: Bearer`, verifies `exp` and `userId`, and routes:
+     - `/box-gateway/<worker_id>/*` -> `<worker_ip>:1340` (`token.workerId === <worker_id>`, restricted to box screen/window status & SSE `/events`);
+     - `/box-vnc/<worker_id>/*` -> `<worker_ip>:6080` (`token.workerId === <worker_id>`);
+     - `/box-fork-vnc/<worker_id>/*` -> `<worker_ip>:6081` (`token.workerId === <worker_id>`);
+     - Root `WS /websockify` -> resolves target `<worker_ip>` directly from `network_token.workerId`, forwarding to `:6081/websockify?token=<windowIndex>` when `?token=` is present and `:6080/websockify` otherwise.
 
 ---
 

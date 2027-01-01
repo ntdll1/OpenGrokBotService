@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -51,6 +52,290 @@ const GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED = 7;
 
 const SAND_BOX_RUN_STATE_ABSENT = 1;
 
+const GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE = 3;
+const GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL = 2;
+const GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE = 3;
+
+const GROK_BOT_SEND_STATUS_NOT_FOUND = 1;
+const GROK_BOT_SEND_STATUS_ACCEPTED = 2;
+const GROK_BOT_SEND_STATUS_REJECTED = 3;
+const GROK_BOT_SEND_STATUS_PENDING = 4;
+const GROK_BOT_SEND_STATUS_UNKNOWN_DURABILITY = 5;
+
+const GROK_BOT_TURN_FAILURE_CODE_INTERNAL = 1;
+const GROK_BOT_TURN_FAILURE_CODE_TIMEOUT = 2;
+const GROK_BOT_TURN_FAILURE_CODE_RATE_LIMIT = 4;
+const GROK_BOT_TURN_FAILURE_ACCOUNT_OWNER = 1;
+
+const HOST_ACCOUNT_SLOT = "__default__";
+const CONVERSATION_BLOBS_FILENAME = "conversation-blobs.db";
+const STORE_DB_FILENAME = "store.db";
+const MAX_PERSISTED_SEND_ACCEPTANCES = 512;
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+
+export interface PersistedSendAcceptanceRecord {
+  agentId: string;
+  sessionId: string;
+  messageId: string;
+  echoEntryId: string;
+  acceptedAtMs: number;
+  status: "accepted" | "rejected" | "pending";
+  rejectionCode?: string;
+}
+
+interface StreamingSendBubbleState {
+  readonly toolCallId: string;
+  readonly entryId: string;
+  readonly timestampMs: number;
+  argsBuf: string;
+  lastEmittedContent?: string;
+  seq?: bigint;
+  finalized: boolean;
+}
+
+interface StreamingTextBubbleState {
+  readonly entryId: string;
+  readonly timestampMs: number;
+  content: string;
+  seq?: bigint;
+  finalized: boolean;
+}
+
+interface ActiveTurnTracker {
+  readonly agentId: string;
+  sessionId: string;
+  turnId: string;
+  clientNonce: string;
+  readonly clientNonces: string[];
+  readonly startedAtMs: number;
+  readonly reservedEntryIds: Set<string>;
+  readonly streamingSendByToolCallId: Map<string, StreamingSendBubbleState>;
+  streamingTextBubble?: StreamingTextBubbleState;
+  uncaughtError?: unknown;
+  interruptRequested: boolean;
+}
+
+interface TurnAlsContext {
+  readonly agentId: string;
+  readonly sessionId: string;
+  readonly session: any;
+  readonly tracker: ActiveTurnTracker;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function sendAcceptanceKey(agentId: string, messageId: string): string {
+  return `${agentId}\0${messageId}`;
+}
+
+function isIntentionalTurnAbortError(err: unknown): boolean {
+  if (!err || typeof err !== "object") {
+    return false;
+  }
+  const anyErr = err as Record<string, unknown>;
+  if (anyErr.intentional === true) {
+    return true;
+  }
+  const name = typeof anyErr.name === "string" ? anyErr.name : "";
+  if (
+    name === "SandRunAbortError" ||
+    name === "SandTurnInterruptedBeforeDispatchError" ||
+    name === "AbortError"
+  ) {
+    return true;
+  }
+  const msg = typeof anyErr.message === "string" ? anyErr.message : "";
+  return /aborted|interrupted|cancelled|canceled|superseded/i.test(msg) && name.includes("Abort");
+}
+
+function classifyTurnFailureCode(err: unknown): number {
+  const msg = err instanceof Error ? `${err.name}: ${err.message}` : String(err ?? "");
+  if (/timeout|timed out|deadline/i.test(msg)) {
+    return GROK_BOT_TURN_FAILURE_CODE_TIMEOUT;
+  }
+  if (/429|rate[_ -]?limit|too many requests/i.test(msg)) {
+    return GROK_BOT_TURN_FAILURE_CODE_RATE_LIMIT;
+  }
+  return GROK_BOT_TURN_FAILURE_CODE_INTERNAL;
+}
+
+function summarizeTurnError(err: unknown): string {
+  if (err instanceof Error && err.message.trim().length > 0) {
+    return err.message.trim();
+  }
+  const text = String(err ?? "Agent turn failed").trim();
+  return text.length > 0 ? text : "Agent turn failed";
+}
+
+/**
+ * Extracts a partial JSON string property (e.g. `"content"` or `"text"`) from an in-flight
+ * `tool-call-delta` JSON buffer before the closing quote/brace has arrived.
+ */
+function extractPartialJsonStringField(
+  partialJson: string,
+  fieldNames: readonly string[],
+): string | undefined {
+  for (const field of fieldNames) {
+    const pattern = new RegExp(`"${field}"\\s*:\\s*"`, "g");
+    const match = pattern.exec(partialJson);
+    if (!match) {
+      continue;
+    }
+    let idx = match.index + match[0].length;
+    let out = "";
+    while (idx < partialJson.length) {
+      const ch = partialJson[idx]!;
+      if (ch === '"') {
+        return out;
+      }
+      if (ch === "\\") {
+        if (idx + 1 >= partialJson.length) {
+          // Trailing incomplete escape sequence; wait for next delta chunk
+          return out;
+        }
+        const esc = partialJson[idx + 1]!;
+        switch (esc) {
+          case '"':
+          case "\\":
+          case "/":
+            out += esc;
+            idx += 2;
+            break;
+          case "b":
+            out += "\b";
+            idx += 2;
+            break;
+          case "f":
+            out += "\f";
+            idx += 2;
+            break;
+          case "n":
+            out += "\n";
+            idx += 2;
+            break;
+          case "r":
+            out += "\r";
+            idx += 2;
+            break;
+          case "t":
+            out += "\t";
+            idx += 2;
+            break;
+          case "u": {
+            if (idx + 6 > partialJson.length) {
+              return out;
+            }
+            const hex = partialJson.slice(idx + 2, idx + 6);
+            if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+              out += String.fromCharCode(Number.parseInt(hex, 16));
+              idx += 6;
+            } else {
+              idx += 2;
+            }
+            break;
+          }
+          default:
+            out += esc;
+            idx += 2;
+            break;
+        }
+        continue;
+      }
+      out += ch;
+      idx += 1;
+    }
+    return out;
+  }
+  return undefined;
+}
+
+/**
+ * Mirrors `e4c9fc7` `nextEntryId` (`L692979`) so live streaming bubbles receive the exact
+ * deterministic `entryId` (`t0s0`, `t0a0`, `t1u`, ...) that `SandAgentDb` commits on completion.
+ */
+function predictNextTranscriptEntryId(
+  entries: readonly any[],
+  kind: "user-message" | "assistant-message" | "send-message",
+  extraUsedIds?: Iterable<string>,
+): string {
+  const existingIds = new Set<string>();
+  for (const e of entries) {
+    if (e && typeof e.id === "string" && e.id.length > 0) {
+      existingIds.add(e.id);
+    }
+  }
+  if (extraUsedIds) {
+    for (const id of extraUsedIds) {
+      if (id) existingIds.add(id);
+    }
+  }
+
+  let userMessageCount = 0;
+  for (const e of entries) {
+    if (e?.kind === "message" && e?.role === "user") {
+      userMessageCount += 1;
+    }
+  }
+
+  const pickFirstUnused = (mint: (index: number) => string, startIndex: number): string => {
+    let index = startIndex;
+    let candidate = mint(index);
+    while (existingIds.has(candidate)) {
+      index += 1;
+      candidate = mint(index);
+    }
+    return candidate;
+  };
+
+  if (kind === "user-message") {
+    return pickFirstUnused((turn) => `t${turn}u`, userMessageCount);
+  }
+
+  const turnLabel = userMessageCount === 0 ? "b" : String(userMessageCount - 1);
+  if (kind === "assistant-message") {
+    let trailingAssistant = 0;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const e = entries[i];
+      if (!e) continue;
+      if (e.kind === "message" && e.role === "user") break;
+      if (e.kind === "message" && e.role === "assistant") trailingAssistant += 1;
+    }
+    return pickFirstUnused((idx) => `t${turnLabel}a${idx}`, trailingAssistant);
+  }
+
+  let trailingSend = 0;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (!e) continue;
+    if (e.kind === "message" && e.role === "user") break;
+    if (e.kind === "send-message") trailingSend += 1;
+  }
+  return pickFirstUnused((idx) => `t${turnLabel}s${idx}`, trailingSend);
+}
+
+function healStrandedTranscriptObject(
+  raw: Record<string, unknown>,
+): { changed: boolean; healed: Record<string, unknown> } {
+  let changed = false;
+  const copy: Record<string, unknown> = { ...raw };
+  if (copy.streaming === true) {
+    copy.streaming = false;
+    changed = true;
+  }
+  if (copy.isStreaming === true) {
+    copy.isStreaming = false;
+    changed = true;
+  }
+  if (copy.kind === "tool-call" && (copy.status === "pending" || copy.status === "running")) {
+    copy.status = "failed";
+    changed = true;
+  }
+  return { changed, healed: copy };
+}
+
 export interface PersistedUserControlState {
   termsSeenAtMs: number;
   hasSeenOnboarding: boolean;
@@ -76,6 +361,7 @@ export interface PersistedUserControlState {
       credential: string;
     }
   >;
+  sendAcceptances?: Record<string, PersistedSendAcceptanceRecord>;
   updatedAtMs: number;
 }
 
@@ -123,12 +409,32 @@ export class GrokBotServiceAdapter {
   private state: PersistedUserControlState;
   private readonly userComputerHeartbeatMs: number;
 
+  private readonly acceptedSends = new Map<string, PersistedSendAcceptanceRecord>();
+  private readonly inFlightAcceptances = new Map<string, Promise<PersistedSendAcceptanceRecord>>();
+  private readonly activeTurnsByAgent = new Map<string, ActiveTurnTracker>();
+  private readonly lastSessionAliasByAgent = new Map<string, string>();
+  private readonly resetEpochByAgent = new Map<string, number>();
+  private readonly turnAls = new AsyncLocalStorage<TurnAlsContext>();
+
   constructor(deps: GrokBotServiceAdapterDeps) {
     this.deps = deps;
     this.userComputerHeartbeatMs = deps.userComputerHeartbeatMs ?? 15_000;
     fs.mkdirSync(deps.config.dataDir, { recursive: true });
     this.stateFilePath = path.join(deps.config.dataDir, "control-plane-state.json");
     this.state = this.loadOrInitState();
+    if (this.state.sendAcceptances) {
+      for (const [k, rec] of Object.entries(this.state.sendAcceptances)) {
+        if (rec && typeof rec.agentId === "string" && typeof rec.messageId === "string") {
+          this.acceptedSends.set(k, rec);
+        }
+      }
+    }
+
+    // 1. Heal any stranded `streaming: true` / `isStreaming: true` / pending `tool-call` entries from prior crashes
+    this.recoverStrandedEntriesOnStartup();
+
+    // 2. Wire `SandHost` / `TranscriptManager` / `InferencePort` live turn lifecycle & token streaming bridge
+    this.installTurnAndStreamingBridge();
   }
 
   private loadOrInitState(): PersistedUserControlState {
@@ -157,6 +463,10 @@ export class GrokBotServiceAdapter {
             typeof parsed.machines === "object" && parsed.machines !== null
               ? parsed.machines
               : {},
+          sendAcceptances:
+            typeof parsed.sendAcceptances === "object" && parsed.sendAcceptances !== null
+              ? parsed.sendAcceptances
+              : {},
           updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : Date.now(),
         };
       } catch {
@@ -178,8 +488,953 @@ export class GrokBotServiceAdapter {
       autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
       mcpSettings: { servers: [], customInstructionsByName: {} },
       machines: {},
+      sendAcceptances: {},
       updatedAtMs: now,
     };
+  }
+
+  private recordAcceptedSend(record: PersistedSendAcceptanceRecord): void {
+    const key = sendAcceptanceKey(record.agentId, record.messageId);
+    this.acceptedSends.set(key, record);
+    if (this.acceptedSends.size > MAX_PERSISTED_SEND_ACCEPTANCES) {
+      const oldestKey = this.acceptedSends.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.acceptedSends.delete(oldestKey);
+      }
+    }
+    this.state.sendAcceptances = Object.fromEntries(this.acceptedSends.entries());
+    this.saveState();
+  }
+
+  private lookupAcceptedSend(
+    agentId: string,
+    messageId: string,
+    sessionId?: string | null,
+  ): PersistedSendAcceptanceRecord | undefined {
+    const key = sendAcceptanceKey(agentId, messageId);
+    const cached = this.acceptedSends.get(key);
+    if (cached) {
+      return cached;
+    }
+
+    const tm = this.deps.host.sandHost.transcript as any;
+    try {
+      const hostLookup = tm.promptAcceptanceStatus?.({
+        accountSlot: HOST_ACCOUNT_SLOT,
+        clientNonce: messageId,
+      });
+      if (
+        hostLookup?.outcome === "found" &&
+        hostLookup.record &&
+        (!hostLookup.record.agentId || String(hostLookup.record.agentId) === agentId)
+      ) {
+        const rec: PersistedSendAcceptanceRecord = {
+          agentId,
+          sessionId: normalizeGrokBotSessionId(sessionId),
+          messageId,
+          echoEntryId: String(hostLookup.record.echoEntryId ?? ""),
+          acceptedAtMs: Number(hostLookup.record.acceptedAtMs ?? Date.now()),
+          status:
+            hostLookup.record.status === "rejected"
+              ? "rejected"
+              : hostLookup.record.status === "pending"
+                ? "pending"
+                : "accepted",
+          ...(hostLookup.record.rejectionCode ? { rejectionCode: String(hostLookup.record.rejectionCode) } : {}),
+        };
+        this.acceptedSends.set(key, rec);
+        return rec;
+      }
+    } catch {
+      // Fallback to transcript ledger scan below
+    }
+
+    if (this.deps.ledgerDb.isOpen) {
+      const canonicalSessionId = normalizeGrokBotSessionId(sessionId);
+      const page = this.deps.ledgerDb.listTranscriptEntries({
+        agentId,
+        sessionId: canonicalSessionId,
+        limit: 200,
+      });
+      for (const row of page.entries) {
+        if (row.entryKind !== "message" && row.entryKind !== "user-attachment") {
+          continue;
+        }
+        try {
+          const parsed = JSON.parse(utf8Decoder.decode(row.body)) as Record<string, unknown>;
+          if (parsed && parsed.clientNonce === messageId) {
+            const acceptedAtMs =
+              typeof parsed.timestampMs === "number" && Number.isFinite(parsed.timestampMs)
+                ? Math.trunc(parsed.timestampMs)
+                : Date.now();
+            const rec: PersistedSendAcceptanceRecord = {
+              agentId,
+              sessionId: canonicalSessionId,
+              messageId,
+              echoEntryId: row.entryId,
+              acceptedAtMs,
+              status: "accepted",
+            };
+            this.acceptedSends.set(key, rec);
+            return rec;
+          }
+        } catch {
+          // Ignore malformed JSON body
+        }
+      }
+    }
+
+    return undefined;
+  }
+
+  private bumpAgentResetEpoch(agentId: string): number {
+    const next = (this.resetEpochByAgent.get(agentId) ?? 0) + 1;
+    this.resetEpochByAgent.set(agentId, next);
+    return next;
+  }
+
+  /**
+   * Startup Crash Recovery: synchronously scans all existing `SandAgentDb` stores and
+   * `ServerTranscriptLedgerDb` streams on boot, closing any stranded `streaming: true`,
+   * `isStreaming: true`, or pending `tool-call` entries with strictly monotonic `updated_seq`.
+   */
+  private recoverStrandedEntriesOnStartup(): void {
+    const tm = this.deps.host.sandHost.transcript as any;
+    const discoveredAgentIds = new Set<string>();
+
+    // 1. Heal per-agent `SandAgentDb` (`store.db`)
+    try {
+      const agentsRootDir: string =
+        typeof tm?.sessionStore?.getRootDir === "function"
+          ? tm.sessionStore.getRootDir()
+          : path.join(this.deps.config.cursorScratchDir, "agents");
+
+      if (fs.existsSync(agentsRootDir)) {
+        for (const dirent of fs.readdirSync(agentsRootDir, { withFileTypes: true })) {
+          if (!dirent.isDirectory()) continue;
+          const agentId = dirent.name;
+          discoveredAgentIds.add(agentId);
+          const dbPath = path.join(agentsRootDir, agentId, STORE_DB_FILENAME);
+          if (!fs.existsSync(dbPath)) continue;
+
+          const liveSession =
+            tm?.sessions?.activeSession?.id === agentId
+              ? tm.sessions.activeSession
+              : tm?.sessions?.liveSessions?.get?.(agentId);
+
+          const healDb = (db: any) => {
+            const entries = typeof db?.getTranscriptEntries === "function" ? db.getTranscriptEntries() : [];
+            let healedAny = false;
+            for (const entry of entries) {
+              if (!entry || typeof entry !== "object" || typeof entry.id !== "string") continue;
+              const { changed, healed } = healStrandedTranscriptObject(entry as Record<string, unknown>);
+              if (changed) {
+                db.updateTranscriptEntry(entry.id, () => healed);
+                healedAny = true;
+              }
+            }
+            if (healedAny && tm?.sessions?.inMemoryTranscriptAgentId === agentId) {
+              tm.sessions.setActiveTranscript?.(agentId, db.getTranscriptEntries());
+            }
+          };
+
+          if (liveSession?.db?.isOpen) {
+            healDb(liveSession.db);
+          } else if (typeof tm?.sessionStore?.createAgentDb === "function") {
+            let tempDb: any;
+            try {
+              tempDb = tm.sessionStore.createAgentDb(dbPath);
+              healDb(tempDb);
+            } catch {
+              // Ignore unopenable store during crash scan
+            } finally {
+              try {
+                tempDb?.close?.();
+              } catch {}
+            }
+          }
+        }
+      }
+    } catch {
+      // Non-fatal filesystem scan guard
+    }
+
+    // 2. Heal authoritative `ServerTranscriptLedgerDb` (`transcript-ledger.db`)
+    if (!this.deps.ledgerDb.isOpen) {
+      return;
+    }
+
+    const streamKeys = new Map<string, { agentId: string; sessionId: string }>();
+    for (const agentId of discoveredAgentIds) {
+      streamKeys.set(`${agentId}\0`, { agentId, sessionId: "" });
+    }
+
+    try {
+      const rawSqlite = (this.deps.ledgerDb as any).db;
+      if (rawSqlite && typeof rawSqlite.prepare === "function") {
+        const rows = rawSqlite
+          .prepare(
+            `SELECT agent_id, session_id FROM transcript_streams
+             UNION
+             SELECT DISTINCT agent_id, session_id FROM server_transcript_rows`,
+          )
+          .all() as Array<{ agent_id?: unknown; session_id?: unknown }>;
+        for (const r of rows) {
+          if (typeof r?.agent_id === "string" && r.agent_id.length > 0) {
+            const sessionId = typeof r.session_id === "string" ? r.session_id : "";
+            streamKeys.set(`${r.agent_id}\0${sessionId}`, {
+              agentId: r.agent_id,
+              sessionId,
+            });
+          }
+        }
+      }
+    } catch {
+      // Fallback to discovered agent IDs only
+    }
+
+    for (const { agentId, sessionId } of streamKeys.values()) {
+      let beforeSeq: bigint | undefined;
+      for (;;) {
+        const page = this.deps.ledgerDb.listTranscriptEntries({
+          agentId,
+          sessionId,
+          ...(beforeSeq !== undefined ? { beforeSeq } : {}),
+          limit: 500,
+        });
+        for (const row of page.entries) {
+          try {
+            const parsed = JSON.parse(utf8Decoder.decode(row.body)) as Record<string, unknown>;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              continue;
+            }
+            const { changed, healed } = healStrandedTranscriptObject(parsed);
+            if (changed) {
+              this.deps.ledgerDb.appendOrUpdateEntry({
+                agentId,
+                sessionId,
+                generation: page.generation,
+                seq: row.seq,
+                entryId: row.entryId,
+                entryKind: row.entryKind,
+                body: healed,
+                taskNumbers: row.taskNumbers,
+              });
+            }
+          } catch {
+            // Skip non-JSON row payloads
+          }
+        }
+        if (page.nextBeforeSeq === undefined || page.entries.length === 0) {
+          break;
+        }
+        beforeSeq = page.nextBeforeSeq;
+      }
+    }
+  }
+
+  private healOpenTurnEntriesInLedger(agentId: string, sessionId: string): void {
+    if (!this.deps.ledgerDb.isOpen) {
+      return;
+    }
+    const page = this.deps.ledgerDb.listTranscriptEntries({
+      agentId,
+      sessionId,
+      limit: 100,
+    });
+    for (const row of page.entries) {
+      try {
+        const parsed = JSON.parse(utf8Decoder.decode(row.body)) as Record<string, unknown>;
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          continue;
+        }
+        const { changed, healed } = healStrandedTranscriptObject(parsed);
+        if (changed) {
+          this.deps.ledgerDb.appendOrUpdateEntry({
+            agentId,
+            sessionId,
+            generation: page.generation,
+            seq: row.seq,
+            entryId: row.entryId,
+            entryKind: row.entryKind,
+            body: healed,
+            taskNumbers: row.taskNumbers,
+          });
+        }
+      } catch {
+        // Ignore non-JSON bodies
+      }
+    }
+  }
+
+  /**
+   * Wires in-process live streaming and turn lifecycle hooks across `TranscriptManager.turnRuntime`,
+   * `SandHost.hostEvents`, and `InferencePort.createSession` without modifying `open-extension-registry.ts`.
+   */
+  private installTurnAndStreamingBridge(): void {
+    const tm = this.deps.host.sandHost.transcript as any;
+    const hostEvents = (this.deps.host.sandHost as any).hostEvents;
+
+    if (hostEvents && typeof hostEvents.subscribe === "function") {
+      hostEvents.subscribe((_event: unknown) => {
+        // Subscribed to SandHostEventBus so host-level notification & lifecycle channels stay active
+      });
+    }
+
+    const finalizeStreamingTextBubble = (ctx: TurnAlsContext) => {
+      const bubble = ctx.tracker.streamingTextBubble;
+      if (!bubble || bubble.finalized) {
+        return;
+      }
+      bubble.finalized = true;
+      if (this.deps.ledgerDb.isOpen) {
+        this.deps.ledgerDb.upsertLiveStreamingEntry({
+          agentId: ctx.agentId,
+          sessionId: ctx.tracker.sessionId,
+          entryId: bubble.entryId,
+          entryKind: "message",
+          ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
+          body: {
+            id: bubble.entryId,
+            kind: "message",
+            role: "assistant",
+            content: bubble.content,
+            isStreaming: false,
+            timestampMs: bubble.timestampMs,
+          },
+        });
+      }
+      ctx.tracker.streamingTextBubble = undefined;
+    };
+
+    // 1. Tap `inference.port.createSession` -> `executor.stream` for token-by-token `SendMessage` & `text-delta` streaming
+    const inferenceApi = (this.deps.host.extensions as any)?.api?.("inference");
+    const inferencePort = inferenceApi?.port;
+    if (inferencePort && typeof inferencePort.createSession === "function" && !inferencePort.__ogbsStreamTapped) {
+      const origCreateSession = inferencePort.createSession.bind(inferencePort);
+      inferencePort.__ogbsStreamTapped = true;
+      inferencePort.createSession = (onRequestId?: (id: string) => void, sessionOpts?: Record<string, unknown>) => {
+        const promptSession = origCreateSession(onRequestId, sessionOpts);
+        if (!promptSession || typeof promptSession.getExecutor !== "function") {
+          return promptSession;
+        }
+        const origGetExecutor = promptSession.getExecutor.bind(promptSession);
+        return {
+          ...promptSession,
+          getExecutor: (...args: unknown[]) => {
+            const executor = origGetExecutor(...args);
+            if (!executor || typeof executor.stream !== "function" || executor.__ogbsExecutorTapped) {
+              return executor;
+            }
+            const origStream = executor.stream.bind(executor);
+            executor.__ogbsExecutorTapped = true;
+            executor.stream = (streamCtx: any, invocationId: string, tools: any, streamOpts: any) => {
+              const rawResult = origStream(streamCtx, invocationId, tools, streamOpts);
+              const alsStore = this.turnAls.getStore();
+              if (!alsStore || sessionOpts?.isSubagent === true || !rawResult?.fullStream) {
+                return rawResult;
+              }
+              const origFullStream: AsyncIterable<any> = rawResult.fullStream;
+              const adapter = this;
+
+              const tappedFullStream = (async function* () {
+                const activeToolNames = new Map<string, string>();
+                for await (const part of origFullStream) {
+                  try {
+                    if (
+                      !alsStore.tracker.interruptRequested &&
+                      adapter.deps.ledgerDb.isOpen
+                    ) {
+                      if (part?.type === "tool-call-streaming-start") {
+                        finalizeStreamingTextBubble(alsStore);
+                        const toolCallId = String(part.toolCallId ?? "");
+                        const toolName = String(part.toolName ?? "");
+                        activeToolNames.set(toolCallId, toolName);
+                        if (
+                          toolCallId &&
+                          (toolName === "SendMessage" || toolName === "SendToUser") &&
+                          !alsStore.tracker.streamingSendByToolCallId.has(toolCallId)
+                        ) {
+                          const dbEntries =
+                            typeof alsStore.session?.db?.getTranscriptEntries === "function"
+                              ? alsStore.session.db.getTranscriptEntries()
+                              : [];
+                          const predictedId = predictNextTranscriptEntryId(
+                            dbEntries,
+                            "send-message",
+                            alsStore.tracker.reservedEntryIds,
+                          );
+                          alsStore.tracker.reservedEntryIds.add(predictedId);
+                          alsStore.tracker.streamingSendByToolCallId.set(toolCallId, {
+                            toolCallId,
+                            entryId: predictedId,
+                            timestampMs: Date.now(),
+                            argsBuf: "",
+                            finalized: false,
+                          });
+                        }
+                      } else if (part?.type === "tool-call-delta") {
+                        const toolCallId = String(part.toolCallId ?? "");
+                        const toolName = String(part.toolName || activeToolNames.get(toolCallId) || "");
+                        const deltaText = typeof part.argsTextDelta === "string" ? part.argsTextDelta : "";
+                        if (
+                          toolCallId &&
+                          (toolName === "SendMessage" || toolName === "SendToUser")
+                        ) {
+                          let bubble = alsStore.tracker.streamingSendByToolCallId.get(toolCallId);
+                          if (!bubble) {
+                            const dbEntries =
+                              typeof alsStore.session?.db?.getTranscriptEntries === "function"
+                                ? alsStore.session.db.getTranscriptEntries()
+                                : [];
+                            const predictedId = predictNextTranscriptEntryId(
+                              dbEntries,
+                              "send-message",
+                              alsStore.tracker.reservedEntryIds,
+                            );
+                            alsStore.tracker.reservedEntryIds.add(predictedId);
+                            bubble = {
+                              toolCallId,
+                              entryId: predictedId,
+                              timestampMs: Date.now(),
+                              argsBuf: "",
+                              finalized: false,
+                            };
+                            alsStore.tracker.streamingSendByToolCallId.set(toolCallId, bubble);
+                          }
+                          bubble.argsBuf += deltaText;
+                          const partialContent = extractPartialJsonStringField(bubble.argsBuf, [
+                            "content",
+                            "text",
+                          ]);
+                          if (
+                            partialContent !== undefined &&
+                            partialContent.length > 0 &&
+                            partialContent !== bubble.lastEmittedContent
+                          ) {
+                            bubble.lastEmittedContent = partialContent;
+                            const rec = adapter.deps.ledgerDb.upsertLiveStreamingEntry({
+                              agentId: alsStore.agentId,
+                              sessionId: alsStore.tracker.sessionId,
+                              ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
+                              entryId: bubble.entryId,
+                              entryKind: "send-message",
+                              body: {
+                                id: bubble.entryId,
+                                kind: "send-message",
+                                timestampMs: bubble.timestampMs,
+                                ...(alsStore.tracker.turnId ? { requestId: alsStore.tracker.turnId } : {}),
+                                streaming: true,
+                                message: {
+                                  type: "text",
+                                  content: partialContent,
+                                },
+                              },
+                            });
+                            bubble.seq = rec.seq;
+                          }
+                        }
+                      } else if (part?.type === "text-delta") {
+                        const chunkText = typeof part.textDelta === "string" ? part.textDelta : "";
+                        if (chunkText.length > 0) {
+                          let textBubble = alsStore.tracker.streamingTextBubble;
+                          if (!textBubble) {
+                            const dbEntries =
+                              typeof alsStore.session?.db?.getTranscriptEntries === "function"
+                                ? alsStore.session.db.getTranscriptEntries()
+                                : [];
+                            const predictedId = predictNextTranscriptEntryId(
+                              dbEntries,
+                              "assistant-message",
+                              alsStore.tracker.reservedEntryIds,
+                            );
+                            alsStore.tracker.reservedEntryIds.add(predictedId);
+                            textBubble = {
+                              entryId: predictedId,
+                              timestampMs: Date.now(),
+                              content: "",
+                              finalized: false,
+                            };
+                            alsStore.tracker.streamingTextBubble = textBubble;
+                          }
+                          textBubble.content += chunkText;
+                          const rec = adapter.deps.ledgerDb.upsertLiveStreamingEntry({
+                            agentId: alsStore.agentId,
+                            sessionId: alsStore.tracker.sessionId,
+                            ...(textBubble.seq !== undefined ? { seq: textBubble.seq } : {}),
+                            entryId: textBubble.entryId,
+                            entryKind: "message",
+                            body: {
+                              id: textBubble.entryId,
+                              kind: "message",
+                              role: "assistant",
+                              content: textBubble.content,
+                              isStreaming: true,
+                              timestampMs: textBubble.timestampMs,
+                            },
+                          });
+                          textBubble.seq = rec.seq;
+                        }
+                      }
+                    }
+                  } catch {
+                    // Never disrupt model token stream on observer error
+                  }
+                  yield part;
+                }
+                finalizeStreamingTextBubble(alsStore);
+              })();
+
+              return {
+                ...rawResult,
+                fullStream: tappedFullStream,
+              };
+            };
+            return executor;
+          },
+        };
+      };
+    }
+
+    // 2. Tap `tm.turnRuntime.handleAgentUpdate` to stamp `streaming: false` on durable `send-message` entries
+    //    and forward live tool/retry activity to `WatchGrokBotTranscriptsHub`
+    const turnRuntime = tm?.turnRuntime;
+    if (turnRuntime && typeof turnRuntime.handleAgentUpdate === "function" && !turnRuntime.__ogbsUpdateTapped) {
+      const origHandleAgentUpdate = turnRuntime.handleAgentUpdate.bind(turnRuntime);
+      turnRuntime.__ogbsUpdateTapped = true;
+      turnRuntime.handleAgentUpdate = (update: any, session?: any) => {
+        const result = origHandleAgentUpdate(update, session);
+        const resolvedSession =
+          session ?? tm?.runLifecycle?.activeRunSession ?? tm?.sessions?.activeSession ?? undefined;
+        const agentId = resolvedSession?.id ? String(resolvedSession.id) : "";
+        const tracker = agentId ? this.activeTurnsByAgent.get(agentId) : undefined;
+
+        if (update?.type === "request-id" && tracker && typeof update.requestId === "string" && update.requestId) {
+          tracker.turnId = update.requestId;
+        } else if (update?.type === "send-message" && typeof result === "string" && resolvedSession?.db?.isOpen) {
+          const sendEntryId = result;
+          try {
+            resolvedSession.db.updateTranscriptEntry(sendEntryId, (existing: Record<string, unknown>) => ({
+              ...existing,
+              streaming: false,
+            }));
+            if (tm?.sessions?.inMemoryTranscriptAgentId === agentId) {
+              tm.sessions.setActiveTranscript?.(agentId, resolvedSession.db.getTranscriptEntries());
+            }
+          } catch {
+            // Non-fatal
+          }
+          if (tracker) {
+            for (const b of tracker.streamingSendByToolCallId.values()) {
+              if (b.entryId === sendEntryId) {
+                b.finalized = true;
+              }
+            }
+          }
+          void this.deps.host.flushTranscriptPublisher(agentId).catch(() => {});
+        } else if (update?.type === "tool-call" && tracker && !tracker.interruptRequested) {
+          const isPending = update.status === "pending";
+          void this.deps.watchHub
+            .updateAgentLiveState({
+              agentId,
+              sessionId: tracker.sessionId,
+              isRunning: true,
+              isComposingMessage: !isPending,
+              ...(isPending
+                ? {
+                    activity: {
+                      kind: "tool_call",
+                      tool: String(update.name ?? ""),
+                      detail: typeof update.summary === "string" ? update.summary : "",
+                      callId: String(update.id ?? ""),
+                    },
+                  }
+                : {}),
+            })
+            .catch(() => {});
+        } else if (update?.type === "retrying" && tracker && !tracker.interruptRequested) {
+          void this.deps.watchHub
+            .updateAgentLiveState({
+              agentId,
+              sessionId: tracker.sessionId,
+              isRunning: true,
+              isRetrying: true,
+            })
+            .catch(() => {});
+        }
+
+        return result;
+      };
+    }
+
+    // 3. Tap `tm.turnRuntime.runAgentTurn` to bind `AsyncLocalStorage` and capture uncaught model errors
+    //    before `runTurn` swallows them into `trayErrors`
+    if (turnRuntime && typeof turnRuntime.runAgentTurn === "function" && !turnRuntime.__ogbsRunAgentTurnTapped) {
+      const origRunAgentTurn = turnRuntime.runAgentTurn.bind(turnRuntime);
+      turnRuntime.__ogbsRunAgentTurnTapped = true;
+      turnRuntime.runAgentTurn = async (
+        session: any,
+        runner: any,
+        prompt: string,
+        turnOptions: any,
+        connectorScope: any,
+      ) => {
+        const agentId = String(session?.id ?? "");
+        const tracker = this.activeTurnsByAgent.get(agentId);
+        const execute = async () => {
+          try {
+            return await origRunAgentTurn(session, runner, prompt, turnOptions, connectorScope);
+          } catch (err) {
+            if (tracker && !isIntentionalTurnAbortError(err) && !tracker.interruptRequested) {
+              tracker.uncaughtError = err;
+            }
+            throw err;
+          }
+        };
+
+        if (tracker) {
+          return await this.turnAls.run(
+            {
+              agentId,
+              sessionId: tracker.sessionId,
+              session,
+              tracker,
+            },
+            execute,
+          );
+        }
+        return await execute();
+      };
+    }
+
+    // 4. Tap `tm.turnRuntime.runTurn` to guarantee user-echo flush -> `agent_state(isRunning=true)` ->
+    //    turn execution -> `finally` publisher flush + streaming bubble closure + `turnFailed` (on error) +
+    //    `agent_state(isRunning=false, lastTurnSettlement)`
+    if (turnRuntime && typeof turnRuntime.runTurn === "function" && !turnRuntime.__ogbsRunTurnTapped) {
+      const origRunTurn = turnRuntime.runTurn.bind(turnRuntime);
+      turnRuntime.__ogbsRunTurnTapped = true;
+      turnRuntime.runTurn = async (
+        session: any,
+        runner: any,
+        prompt: string,
+        options2: any,
+        epoch: number,
+      ) => {
+        const agentId = String(session?.id ?? "");
+        const clientNonce = typeof options2?.clientNonce === "string" ? options2.clientNonce : "";
+        const sessionId = this.lastSessionAliasByAgent.get(agentId) ?? "";
+        const tracker: ActiveTurnTracker = {
+          agentId,
+          sessionId,
+          turnId: `turn_${crypto.randomUUID()}`,
+          clientNonce,
+          clientNonces: clientNonce ? [clientNonce] : [],
+          startedAtMs: Date.now(),
+          reservedEntryIds: new Set<string>(),
+          streamingSendByToolCallId: new Map<string, StreamingSendBubbleState>(),
+          interruptRequested: false,
+        };
+        this.activeTurnsByAgent.set(agentId, tracker);
+
+        try {
+          // Flush durable user echo entry first so its `seq` precedes any live streaming delta rows
+          await this.deps.host.flushTranscriptPublisher(agentId);
+
+          await this.deps.watchHub.updateAgentLiveState({
+            agentId,
+            sessionId: tracker.sessionId,
+            isRunning: true,
+            isComposingMessage: true,
+          });
+
+          return await origRunTurn(session, runner, prompt, options2, epoch);
+        } catch (err) {
+          if (!isIntentionalTurnAbortError(err) && !tracker.interruptRequested) {
+            tracker.uncaughtError = err;
+          }
+          throw err;
+        } finally {
+          if (this.activeTurnsByAgent.get(agentId) === tracker) {
+            this.activeTurnsByAgent.delete(agentId);
+          }
+
+          try {
+            // Close any unfinalized in-memory streaming bubbles (e.g. interrupted mid-delta before tool execution)
+            for (const bubble of tracker.streamingSendByToolCallId.values()) {
+              if (!bubble.finalized && bubble.lastEmittedContent !== undefined && this.deps.ledgerDb.isOpen) {
+                bubble.finalized = true;
+                this.deps.ledgerDb.upsertLiveStreamingEntry({
+                  agentId,
+                  sessionId: tracker.sessionId,
+                  ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
+                  entryId: bubble.entryId,
+                  entryKind: "send-message",
+                  body: {
+                    id: bubble.entryId,
+                    kind: "send-message",
+                    timestampMs: bubble.timestampMs,
+                    ...(tracker.turnId ? { requestId: tracker.turnId } : {}),
+                    streaming: false,
+                    message: {
+                      type: "text",
+                      content: bubble.lastEmittedContent,
+                    },
+                  },
+                });
+              }
+            }
+
+            if (tracker.streamingTextBubble && !tracker.streamingTextBubble.finalized && this.deps.ledgerDb.isOpen) {
+              const tb = tracker.streamingTextBubble;
+              tb.finalized = true;
+              this.deps.ledgerDb.upsertLiveStreamingEntry({
+                agentId,
+                sessionId: tracker.sessionId,
+                ...(tb.seq !== undefined ? { seq: tb.seq } : {}),
+                entryId: tb.entryId,
+                entryKind: "message",
+                body: {
+                  id: tb.entryId,
+                  kind: "message",
+                  role: "assistant",
+                  content: tb.content,
+                  isStreaming: false,
+                  timestampMs: tb.timestampMs,
+                },
+              });
+            }
+
+            await this.deps.host.flushTranscriptPublisher(agentId);
+            this.healOpenTurnEntriesInLedger(agentId, tracker.sessionId);
+          } catch {
+            // Continue to guaranteed settlement frame even if ledger already closed during shutdown
+          }
+
+          let dbSettlement: any;
+          try {
+            dbSettlement = session?.db?.isOpen ? session.db.getLastTurnSettlement?.() : undefined;
+          } catch {
+            dbSettlement = undefined;
+          }
+
+          let outcome: string;
+          if (tracker.uncaughtError) {
+            outcome = "error";
+          } else if (tracker.interruptRequested) {
+            outcome = "cancelled";
+          } else if (typeof dbSettlement?.outcome === "string" && dbSettlement.outcome.length > 0) {
+            outcome = dbSettlement.outcome;
+          } else {
+            outcome = "completed";
+          }
+
+          if (tracker.uncaughtError || outcome === "error") {
+            const errToReport = tracker.uncaughtError ?? new Error("Agent turn failed");
+            try {
+              await this.deps.watchHub.publishTurnFailed({
+                agentId,
+                sessionId: tracker.sessionId,
+                turnId: tracker.turnId,
+                code: classifyTurnFailureCode(errToReport),
+                summary: summarizeTurnError(errToReport),
+                failedAtMs: Date.now(),
+                account: GROK_BOT_TURN_FAILURE_ACCOUNT_OWNER,
+                clientNonces: tracker.clientNonces,
+              });
+            } catch {
+              // Ignore if watchHub already closed
+            }
+          }
+
+          try {
+            await this.deps.watchHub.settleTurn(
+              agentId,
+              {
+                turnId: tracker.turnId,
+                outcome,
+                settledAtMs: Date.now(),
+                clientNonce: tracker.clientNonce,
+              },
+              { sessionId: tracker.sessionId },
+            );
+          } catch {
+            // Ignore if watchHub already closed
+          }
+        }
+      };
+    }
+  }
+
+  /**
+   * Appends a durable user echo entry (`clientNonce: messageId`, integer `timestampMs`) directly
+   * when routing a mid-turn `SendGrokBotUserMessage` to `runner.steer(...)`, and registers acceptance
+   * in both `PromptAcceptanceLedger` and `GrokBotServiceAdapter`.
+   */
+  private async appendSteeredUserEcho(params: {
+    readonly agentId: string;
+    readonly sessionId: string;
+    readonly messageId: string;
+    readonly text: string;
+    readonly richText?: string;
+    readonly replyToId?: string;
+    readonly composedAtMs?: number;
+  }): Promise<PersistedSendAcceptanceRecord> {
+    const tm = this.deps.host.sandHost.transcript as any;
+    const lease = await tm.sessions.leaseBackgroundSession(params.agentId);
+    try {
+      const session = lease.session;
+      const nowMs = Date.now();
+      const timestampMs =
+        typeof params.composedAtMs === "number" && Number.isFinite(params.composedAtMs) && params.composedAtMs > 0
+          ? Math.trunc(params.composedAtMs)
+          : nowMs;
+
+      const isActiveOnScreen =
+        tm.sessions.activeSession?.id === session.id && tm.sessions.inMemoryTranscriptAgentId === session.id;
+      const currentEntries: any[] = isActiveOnScreen ? tm.getEntries() : session.db.getTranscriptEntries();
+      const storedIds: Iterable<string> = tm.sessions.storedIdsAtLastDuplicate?.(session.id) ?? [];
+      const echoEntryId = predictNextTranscriptEntryId(currentEntries, "user-message", storedIds);
+
+      const userEntry: Record<string, unknown> = {
+        kind: "message",
+        id: echoEntryId,
+        role: "user",
+        content: params.text,
+        ...(params.richText ? { richText: params.richText } : {}),
+        ...(params.replyToId ? { replyTo: params.replyToId } : {}),
+        isStreaming: false,
+        timestampMs,
+        clientNonce: params.messageId,
+      };
+
+      if (isActiveOnScreen) {
+        tm.appendEntry(userEntry, { deferEmit: true });
+      } else {
+        session.db.appendTranscriptEntry(userEntry);
+        tm.sessionStore.markSessionActivity?.(session);
+      }
+
+      // Mirror acceptance into `e4c9fc7` PromptAcceptanceLedger as well
+      try {
+        const digest = crypto
+          .createHash("sha256")
+          .update(JSON.stringify({ agentId: params.agentId, messageId: params.messageId, text: params.text }), "utf8")
+          .digest("hex");
+        tm.acceptanceLedger?.recordPending?.({
+          accountSlot: HOST_ACCOUNT_SLOT,
+          clientNonce: params.messageId,
+          inputDigest: digest,
+          agentId: params.agentId,
+          echoEntryId,
+        });
+        tm.acceptanceLedger?.markAccepted?.({
+          accountSlot: HOST_ACCOUNT_SLOT,
+          clientNonce: params.messageId,
+        });
+      } catch {
+        // Non-fatal mirror
+      }
+
+      await this.deps.host.flushTranscriptPublisher(params.agentId);
+
+      const record: PersistedSendAcceptanceRecord = {
+        agentId: params.agentId,
+        sessionId: normalizeGrokBotSessionId(params.sessionId),
+        messageId: params.messageId,
+        echoEntryId,
+        acceptedAtMs: nowMs,
+        status: "accepted",
+      };
+      this.recordAcceptedSend(record);
+      return record;
+    } finally {
+      lease?.[Symbol.dispose]?.();
+    }
+  }
+
+  /**
+   * Synchronizes `TranscriptEntryPublisher`'s internal per-agent ledger file so manual
+   * `StartFresh` (`generation + 1`) and `RollBack` (`deletes`) mutations on `ServerTranscriptLedgerDb`
+   * never emit duplicate `cleared` / `deletes` frames or regress generation numbers.
+   */
+  private async syncPublisherLedgerState(
+    agentId: string,
+    options: {
+      readonly generation: number;
+      readonly publishedThroughSeq: number;
+      readonly anchorSeq?: number;
+      readonly anchorId?: string;
+    },
+  ): Promise<void> {
+    try {
+      const pubExt = (this.deps.host.extensions as any)?.api?.("transcript-publish");
+      const publisher = pubExt?.publisher;
+      if (!publisher) {
+        return;
+      }
+      const dirty = publisher.dirtyFor?.(agentId);
+      if (dirty) {
+        dirty.entryIds?.clear?.();
+        dirty.deletedSeqs?.clear?.();
+        dirty.cleared = false;
+        dirty.resweep = false;
+      }
+      const existing = (await publisher.loadLedger?.(agentId)) ?? { version: 1, writerSeq: 0 };
+      await publisher.saveLedger?.(agentId, {
+        ...existing,
+        version: existing.version ?? 1,
+        generation: options.generation,
+        writerSeq: Math.max(Number(existing.writerSeq ?? 0), options.publishedThroughSeq),
+        publishedThroughSeq: options.publishedThroughSeq,
+        anchorSeq: options.anchorSeq,
+        anchorId: options.anchorId,
+      });
+    } catch {
+      // Non-fatal publisher sync
+    }
+  }
+
+  private async interruptAndEvictRunner(agentId: string, reason: string): Promise<boolean> {
+    const tm = this.deps.host.sandHost.transcript as any;
+    const tracker = this.activeTurnsByAgent.get(agentId);
+    if (tracker) {
+      tracker.interruptRequested = true;
+    }
+
+    const hadViaTm = Boolean(tm.interruptAgentRun?.(agentId));
+    const hadViaRegistry = Boolean(tm.runnerRegistry?.interruptRun?.(agentId, reason, "user_interrupt"));
+    const hadActiveRun = hadViaTm || hadViaRegistry || Boolean(tracker);
+
+    if (hadActiveRun && typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
+      await Promise.race([
+        Promise.resolve(tm.runLifecycle.drainExclusiveRuns(agentId)).catch(() => {}),
+        sleepMs(500),
+      ]);
+    }
+
+    const cachedRunner = tm.runnerRegistry?.runners?.get?.(agentId);
+    if (cachedRunner) {
+      try {
+        cachedRunner.interrupt?.(reason);
+      } catch {}
+      try {
+        cachedRunner.reset?.();
+      } catch {}
+      tm.runnerRegistry.runners.delete(agentId);
+    }
+
+    const cachedGroupRunner = tm.runnerRegistry?.activeGroupMemberRunners?.get?.(agentId);
+    if (cachedGroupRunner) {
+      try {
+        cachedGroupRunner.interrupt?.(reason);
+      } catch {}
+      try {
+        cachedGroupRunner.reset?.();
+      } catch {}
+      tm.runnerRegistry.activeGroupMemberRunners.delete(agentId);
+    }
+
+    return hadActiveRun;
   }
 
   private saveState(): void {
@@ -867,6 +2122,530 @@ export class GrokBotServiceAdapter {
         cloudAgentPeerIds: [],
         cloudAgentPeerIdsKnown: true,
       };
+    });
+
+    // -------------------------------------------------------------------------
+    // 5B. GrokBotService — Turn Dispatch, Steering, Interrupt, StartFresh & RollBack (M2-T2)
+    // -------------------------------------------------------------------------
+    registerUnary("aiserver.v1.GrokBotService", "SendGrokBotUserMessage", async (req) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (!agentId) {
+        throw ConnectRpcError.invalidArgument("SendGrokBotUserMessage requires agentId");
+      }
+      const messageId = String(req?.messageId ?? "").trim() || crypto.randomUUID();
+      const rawText = typeof req?.text === "string" ? req.text : "";
+      const trimmedText = rawText.trim();
+      const attachmentPaths = Array.isArray(req?.attachmentPaths)
+        ? req.attachmentPaths.filter((p: unknown): p is string => typeof p === "string" && p.length > 0)
+        : [];
+      const attachmentNames = Array.isArray(req?.attachmentNames)
+        ? req.attachmentNames.map((n: unknown) => (typeof n === "string" ? n : ""))
+        : [];
+
+      if (trimmedText.length === 0 && attachmentPaths.length === 0) {
+        throw ConnectRpcError.invalidArgument("SendGrokBotUserMessage requires non-empty text or attachmentPaths");
+      }
+
+      const rawSessionId = typeof req?.sessionId === "string" ? req.sessionId : "";
+      const canonicalSessionId = normalizeGrokBotSessionId(rawSessionId);
+      this.lastSessionAliasByAgent.set(agentId, canonicalSessionId);
+
+      // 1. Idempotency check on `(agentId, messageId)`
+      const acceptanceKey = sendAcceptanceKey(agentId, messageId);
+      const existingAccepted = this.lookupAcceptedSend(agentId, messageId, rawSessionId);
+      if (existingAccepted) {
+        return {
+          dispatched: true,
+          mode: GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE,
+          delivery: GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE,
+        };
+      }
+
+      const pendingInFlight = this.inFlightAcceptances.get(acceptanceKey);
+      if (pendingInFlight) {
+        await pendingInFlight;
+        return {
+          dispatched: true,
+          mode: GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE,
+          delivery: GROK_BOT_USER_MESSAGE_DELIVERY_DUPLICATE,
+        };
+      }
+
+      const tm = this.deps.host.sandHost.transcript as any;
+      if (!tm?.sessionStore?.agentExists?.(agentId)) {
+        throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
+      }
+
+      const dispatchAcceptPromise = (async (): Promise<PersistedSendAcceptanceRecord> => {
+        const richText = typeof req?.richText === "string" && req.richText.length > 0 ? req.richText : undefined;
+        const replyToId = typeof req?.replyToId === "string" && req.replyToId.length > 0 ? req.replyToId : undefined;
+        const composedAtMs =
+          req?.composedAtMs !== undefined && BigInt(req.composedAtMs) > 0n
+            ? Number(BigInt(req.composedAtMs))
+            : undefined;
+        const enterEpochMs =
+          req?.enterEpochMs !== undefined && BigInt(req.enterEpochMs) > 0n
+            ? Number(BigInt(req.enterEpochMs))
+            : undefined;
+
+        // 2. Check if an active 1v1 turn is already running for `agentId` -> route to `runner.steer(...)`!
+        let activeTracker = this.activeTurnsByAgent.get(agentId);
+        const isRunningInLifecycle = Boolean(tm.runLifecycle?.runningAgentIds?.()?.has?.(agentId));
+        if ((activeTracker || isRunningInLifecycle) && attachmentPaths.length === 0) {
+          let steerOutcome: { kind?: string; deliveredAtStepBoundary?: Promise<boolean> } | undefined;
+          const deadline = Date.now() + 60;
+          while (Date.now() <= deadline) {
+            const liveRunner = tm.runnerRegistry?.runners?.get?.(agentId);
+            if (liveRunner && typeof liveRunner.steer === "function") {
+              steerOutcome = liveRunner.steer(trimmedText);
+              if (steerOutcome?.kind === "steered") {
+                break;
+              }
+            }
+            activeTracker = this.activeTurnsByAgent.get(agentId);
+            if (!activeTracker && !tm.runLifecycle?.runningAgentIds?.()?.has?.(agentId)) {
+              break;
+            }
+            await sleepMs(3);
+          }
+
+          if (steerOutcome?.kind === "steered") {
+            const resetEpochAtSteer = this.resetEpochByAgent.get(agentId) ?? 0;
+            if (activeTracker) {
+              activeTracker.clientNonces.push(messageId);
+            }
+            const steeredRecord = await this.appendSteeredUserEcho({
+              agentId,
+              sessionId: rawSessionId,
+              messageId,
+              text: trimmedText,
+              ...(richText ? { richText } : {}),
+              ...(replyToId ? { replyToId } : {}),
+              ...(composedAtMs !== undefined ? { composedAtMs } : {}),
+            });
+
+            // If the active turn ended its final step right before consuming `steerInbox`,
+            // follow up cleanly with `appendUserMessage: false` so the steered prompt is never dropped
+            void Promise.resolve(steerOutcome.deliveredAtStepBoundary)
+              .then((delivered) => {
+                if (
+                  !delivered &&
+                  !activeTracker?.interruptRequested &&
+                  (this.resetEpochByAgent.get(agentId) ?? 0) === resetEpochAtSteer
+                ) {
+                  void tm
+                    .sendPrompt(trimmedText, {
+                      agentId,
+                      appendUserMessage: false,
+                      awaitTurn: false,
+                    })
+                    .catch(() => {});
+                }
+              })
+              .catch(() => {});
+
+            return steeredRecord;
+          }
+        }
+
+        // 3. Idle agent (or group room) -> dispatch non-blocking turn via `TranscriptManager.sendPrompt(..., { awaitTurn: false })`
+        const acceptedBeforeMs = Date.now();
+        await tm.sendPrompt(rawText, {
+          agentId,
+          clientNonce: messageId,
+          awaitTurn: false,
+          ...(richText ? { richText } : {}),
+          ...(replyToId ? { replyToId } : {}),
+          ...(req?.isFork === true ? { isFork: true } : {}),
+          ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
+          ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+          ...(typeof req?.traceparent === "string" && req.traceparent.length > 0
+            ? { traceparent: req.traceparent }
+            : {}),
+          ...(enterEpochMs !== undefined ? { enterEpochMs } : {}),
+          ...(composedAtMs !== undefined ? { composedAtMs } : {}),
+          ...(typeof req?.mcpConfigJson === "string" && req.mcpConfigJson.length > 0
+            ? { mcpConfigJson: req.mcpConfigJson }
+            : {}),
+          ...(typeof req?.machineId === "string" && req.machineId.length > 0 ? { machineId: req.machineId } : {}),
+        });
+
+        await this.deps.host.flushTranscriptPublisher(agentId);
+
+        const lookedUp = this.lookupAcceptedSend(agentId, messageId, rawSessionId);
+        const record: PersistedSendAcceptanceRecord = lookedUp ?? {
+          agentId,
+          sessionId: canonicalSessionId,
+          messageId,
+          echoEntryId: "",
+          acceptedAtMs: acceptedBeforeMs,
+          status: "accepted",
+        };
+        this.recordAcceptedSend(record);
+        return record;
+      })();
+
+      this.inFlightAcceptances.set(acceptanceKey, dispatchAcceptPromise);
+      try {
+        await dispatchAcceptPromise;
+      } finally {
+        this.inFlightAcceptances.delete(acceptanceKey);
+      }
+
+      return {
+        dispatched: true,
+        mode: GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE,
+        delivery: GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL,
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotSendStatus", (req) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      const messageId = String(req?.messageId ?? "").trim();
+      if (!agentId || !messageId) {
+        throw ConnectRpcError.invalidArgument("GetGrokBotSendStatus requires agentId and messageId");
+      }
+
+      const found = this.lookupAcceptedSend(agentId, messageId, req?.sessionId);
+      if (!found) {
+        const tm = this.deps.host.sandHost.transcript as any;
+        const rawLookup = tm?.promptAcceptanceStatus?.({
+          accountSlot: HOST_ACCOUNT_SLOT,
+          clientNonce: messageId,
+        });
+        if (rawLookup?.outcome === "unknown-durability") {
+          return {
+            status: GROK_BOT_SEND_STATUS_UNKNOWN_DURABILITY,
+          };
+        }
+        return {
+          status: GROK_BOT_SEND_STATUS_NOT_FOUND,
+        };
+      }
+
+      const statusEnum =
+        found.status === "rejected"
+          ? GROK_BOT_SEND_STATUS_REJECTED
+          : found.status === "pending"
+            ? GROK_BOT_SEND_STATUS_PENDING
+            : GROK_BOT_SEND_STATUS_ACCEPTED;
+
+      return {
+        status: statusEnum,
+        ...(found.echoEntryId ? { echoEntryId: found.echoEntryId } : {}),
+        ...(found.rejectionCode ? { rejectionCode: found.rejectionCode } : {}),
+        acceptedAtMs: BigInt(found.acceptedAtMs),
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "InterruptGrokBotAgentRun", async (req) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (!agentId) {
+        throw ConnectRpcError.invalidArgument("InterruptGrokBotAgentRun requires agentId");
+      }
+      const reason = typeof req?.reason === "string" && req.reason.trim().length > 0
+        ? req.reason.trim()
+        : "user_interrupt";
+      const canonicalSessionId = normalizeGrokBotSessionId(req?.sessionId);
+
+      const trackerBefore = this.activeTurnsByAgent.get(agentId);
+      if (trackerBefore) {
+        trackerBefore.interruptRequested = true;
+      }
+
+      const tm = this.deps.host.sandHost.transcript as any;
+      const hadViaTm = Boolean(tm.interruptAgentRun?.(agentId));
+      const hadViaRegistry = Boolean(tm.runnerRegistry?.interruptRun?.(agentId, reason, "user_interrupt"));
+      const liveStateBefore = this.deps.watchHub.getAgentLiveState(agentId);
+      const hadActiveRun =
+        hadViaTm || hadViaRegistry || Boolean(trackerBefore) || Boolean(liveStateBefore?.isRunning);
+
+      if (hadActiveRun && typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
+        await Promise.race([
+          Promise.resolve(tm.runLifecycle.drainExclusiveRuns(agentId)).catch(() => {}),
+          sleepMs(500),
+        ]);
+      }
+
+      // Guarantee `isRunning: false` settlement even if the run was external or exited prior to runTurn wrapper
+      if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
+        await this.deps.watchHub.settleTurn(
+          agentId,
+          {
+            turnId: trackerBefore?.turnId ?? `turn_interrupted_${Date.now()}`,
+            outcome: "cancelled",
+            settledAtMs: Date.now(),
+            clientNonce: trackerBefore?.clientNonce ?? "",
+          },
+          { sessionId: canonicalSessionId },
+        );
+      }
+
+      return {
+        hadActiveRun,
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "StartFreshGrokBotConversation", async (req) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (!agentId) {
+        throw ConnectRpcError.invalidArgument("StartFreshGrokBotConversation requires agentId");
+      }
+      const rawSessionId = typeof req?.sessionId === "string" ? req.sessionId : undefined;
+      const canonicalSessionId = normalizeGrokBotSessionId(rawSessionId);
+
+      const tm = this.deps.host.sandHost.transcript as any;
+      if (!tm?.sessionStore?.agentExists?.(agentId)) {
+        throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
+      }
+
+      this.bumpAgentResetEpoch(agentId);
+
+      // ① & ② Interrupt active run and reset/evict cached `RunnerRegistry` runner
+      await this.interruptAndEvictRunner(agentId, "start_fresh");
+      tm.sendPipeline?.turnEpochs?.delete?.(agentId);
+      tm.sendPipeline?.latestRecoverySends?.delete?.(agentId);
+      tm.sendPipeline?.recoveryBreakEpochs?.delete?.(agentId);
+
+      // ③ Clear `SandAgentDb` (`store.db`), `AgentStore` checkpoint structure, and `conversation-blobs.db`
+      const lease = await tm.sessions.leaseBackgroundSession(agentId);
+      try {
+        const session = lease.session;
+        session.db.clearConversation();
+        if (tm.sessions.inMemoryTranscriptAgentId === agentId) {
+          tm.sessions.setActiveTranscript?.(agentId, []);
+        }
+        const ctx = tm.sessionStore.ctx;
+        await session.agentStore?.resetFromDb?.(ctx);
+
+        const agentDir: string =
+          typeof tm.sessionStore.getAgentDir === "function"
+            ? tm.sessionStore.getAgentDir(agentId)
+            : path.dirname(String(session.dbPath));
+        const blobDbPath = path.join(agentDir, CONVERSATION_BLOBS_FILENAME);
+        const dbPath = path.join(agentDir, STORE_DB_FILENAME);
+        const workerPool =
+          tm.sessionStore.maintenanceHost?.()?.requireWorkerPool?.() ??
+          tm.sessionStore.materialization?.workerPool;
+        if (workerPool && typeof workerPool.clearBlobs === "function") {
+          await workerPool.clearBlobs(agentId, blobDbPath, dbPath);
+        }
+      } finally {
+        lease?.[Symbol.dispose]?.();
+      }
+
+      // ④ Increment `(agentId, canonicalSessionId)` `generation` in `ServerTranscriptLedgerDb`
+      //    (which emits `WatchFrame.cleared` via `watchHub.bindLedger`) and sync publisher generation
+      const fresh = this.deps.ledgerDb.startFreshGeneration(agentId, rawSessionId);
+      if (canonicalSessionId === "") {
+        await this.syncPublisherLedgerState(agentId, {
+          generation: fresh.newGeneration,
+          publishedThroughSeq: 0,
+        });
+      }
+
+      if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
+        await this.deps.watchHub.settleTurn(
+          agentId,
+          {
+            turnId: `turn_fresh_${Date.now()}`,
+            outcome: "cancelled",
+            settledAtMs: Date.now(),
+            clientNonce: "",
+          },
+          { sessionId: canonicalSessionId },
+        );
+      }
+
+      return {};
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "RollBackGrokBotConversation", async (req) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (!agentId) {
+        throw ConnectRpcError.invalidArgument("RollBackGrokBotConversation requires agentId");
+      }
+      const rawSessionId = typeof req?.sessionId === "string" ? req.sessionId : undefined;
+      const canonicalSessionId = normalizeGrokBotSessionId(rawSessionId);
+
+      const tm = this.deps.host.sandHost.transcript as any;
+      if (!tm?.sessionStore?.agentExists?.(agentId)) {
+        throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
+      }
+
+      this.bumpAgentResetEpoch(agentId);
+
+      // ① Interrupt active run and evict cached `runner` from `RunnerRegistry`
+      await this.interruptAndEvictRunner(agentId, "rollback_conversation");
+      await this.deps.host.flushTranscriptPublisher(agentId);
+
+      // ② Locate latest user message (`kind === "message" && role === "user"`), delete it and trailing entries
+      //    in `SandAgentDb`, and rewind `store.db` + `conversation-blobs.db` checkpoint root
+      const lease = await tm.sessions.leaseBackgroundSession(agentId);
+      try {
+        const session = lease.session;
+        const allEntries: any[] = session.db.getTranscriptEntries();
+        let lastUserIdx = -1;
+        for (let i = allEntries.length - 1; i >= 0; i--) {
+          const entry = allEntries[i];
+          if (entry?.kind === "message" && entry?.role === "user") {
+            lastUserIdx = i;
+            break;
+          }
+        }
+
+        if (lastUserIdx >= 0) {
+          const rolledBackUserEntry = allEntries[lastUserIdx];
+          const remainingEntries = allEntries.slice(0, lastUserIdx);
+          const remainingUserEntries = remainingEntries.filter(
+            (e) => e?.kind === "message" && e?.role === "user",
+          );
+          const entriesToDelete = allEntries.slice(lastUserIdx);
+
+          for (const entry of entriesToDelete) {
+            if (entry && typeof entry.id === "string") {
+              session.db.deleteTranscriptEntry(entry.id);
+            }
+          }
+
+          if (tm.sessions.inMemoryTranscriptAgentId === agentId) {
+            tm.sessions.setActiveTranscript?.(agentId, session.db.getTranscriptEntries());
+          }
+
+          const ctx = tm.sessionStore.ctx;
+          const agentDir: string =
+            typeof tm.sessionStore.getAgentDir === "function"
+              ? tm.sessionStore.getAgentDir(agentId)
+              : path.dirname(String(session.dbPath));
+          const blobDbPath = path.join(agentDir, CONVERSATION_BLOBS_FILENAME);
+          const dbPath = path.join(agentDir, STORE_DB_FILENAME);
+          const workerPool =
+            tm.sessionStore.maintenanceHost?.()?.requireWorkerPool?.() ??
+            tm.sessionStore.materialization?.workerPool;
+
+          // Clear cached prompt prefix snapshots so next turn rebuilds strictly from rewound conversation state
+          try {
+            session.db.deleteKv?.("prompt_prefix_snapshot");
+            session.db.deleteKv?.("prompt_section_snapshots");
+          } catch {}
+
+          if (remainingUserEntries.length === 0) {
+            session.db.set("latestRootBlobId", new Uint8Array());
+            await session.agentStore?.resetFromDb?.(ctx);
+            if (workerPool && typeof workerPool.clearBlobs === "function") {
+              await workerPool.clearBlobs(agentId, blobDbPath, dbPath);
+            }
+          } else if (session.agentStore) {
+            const rawStructure = session.agentStore.getConversationStateStructure?.();
+            const structure = typeof rawStructure?.clone === "function" ? rawStructure.clone() : undefined;
+            if (structure && Array.isArray(structure.turns) && structure.turns.length > 0) {
+              let cutIdx = -1;
+              // Match exact rolled-back user turn by `messageId` or steered prompt text from the tail
+              for (let i = structure.turns.length - 1; i >= 0; i--) {
+                try {
+                  const singleProbe = structure.clone();
+                  singleProbe.turns = [structure.turns[i]];
+                  const deserialized = await session.agentStore.deserializeConversationStateStructure(
+                    ctx,
+                    singleProbe,
+                  );
+                  const ct = deserialized?.turns?.[0];
+                  if (ct?.turn?.case === "agentConversationTurn") {
+                    const um = ct.turn.value?.userMessage;
+                    const umId = typeof um?.messageId === "string" ? um.messageId : "";
+                    const umText = typeof um?.text === "string" ? um.text.trim() : "";
+                    if (
+                      (rolledBackUserEntry?.id && umId === rolledBackUserEntry.id) ||
+                      (um?.turnSteer === true &&
+                        typeof rolledBackUserEntry?.content === "string" &&
+                        umText === rolledBackUserEntry.content.trim())
+                    ) {
+                      cutIdx = i;
+                      break;
+                    }
+                  }
+                } catch {
+                  // Fallback to user-turn count below
+                }
+              }
+
+              if (cutIdx < 0) {
+                cutIdx = Math.min(remainingUserEntries.length, structure.turns.length - 1);
+              }
+
+              structure.turns = structure.turns.slice(0, cutIdx);
+              await session.agentStore.handleCheckpoint(ctx, structure);
+
+              const liveRoot = session.db.get("latestRootBlobId") as Uint8Array | undefined;
+              if (
+                liveRoot &&
+                liveRoot.length > 0 &&
+                workerPool &&
+                typeof workerPool.clearStaleCheckpointRoots === "function"
+              ) {
+                await workerPool
+                  .clearStaleCheckpointRoots(
+                    agentId,
+                    blobDbPath,
+                    Buffer.from(liveRoot).toString("hex"),
+                    dbPath,
+                  )
+                  .catch(() => {});
+              }
+            }
+          }
+
+          // Sync `TranscriptEntryPublisher` dirty delete set & watermark so it doesn't emit duplicate deletes
+          if (canonicalSessionId === "") {
+            let remainingMaxSeq = 0;
+            let remainingAnchorSeq: number | undefined;
+            let remainingAnchorId: string | undefined;
+            try {
+              const postEntries: any[] = session.db.getTranscriptEntries();
+              if (postEntries.length > 0) {
+                const firstId = postEntries[0]?.id;
+                const lastId = postEntries[postEntries.length - 1]?.id;
+                const firstSeq = session.db.statements?.getTranscriptEntrySeq?.get?.(firstId)?.seq;
+                const lastSeq = session.db.statements?.getTranscriptEntrySeq?.get?.(lastId)?.seq;
+                if (typeof firstSeq === "number") {
+                  remainingAnchorSeq = firstSeq;
+                  remainingAnchorId = firstId;
+                }
+                if (typeof lastSeq === "number") {
+                  remainingMaxSeq = lastSeq;
+                }
+              }
+            } catch {}
+
+            await this.syncPublisherLedgerState(agentId, {
+              generation: this.deps.ledgerDb.getCurrentGeneration(agentId, rawSessionId),
+              publishedThroughSeq: remainingMaxSeq,
+              anchorSeq: remainingAnchorSeq,
+              anchorId: remainingAnchorId,
+            });
+          }
+        }
+      } finally {
+        lease?.[Symbol.dispose]?.();
+      }
+
+      // ③ Emit authoritative monotonic `updated_seq` delete records in `ServerTranscriptLedgerDb` -> `WatchFrame.rows`
+      this.deps.ledgerDb.rollBackLastTurn(agentId, rawSessionId);
+
+      if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
+        await this.deps.watchHub.settleTurn(
+          agentId,
+          {
+            turnId: `turn_rollback_${Date.now()}`,
+            outcome: "cancelled",
+            settledAtMs: Date.now(),
+            clientNonce: "",
+          },
+          { sessionId: canonicalSessionId },
+        );
+      }
+
+      return {};
     });
 
     // -------------------------------------------------------------------------

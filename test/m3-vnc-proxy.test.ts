@@ -1295,6 +1295,93 @@ describe("M3-T3: BoxVncGatewayProxy Same-Origin VNC, Fork-VNC, Websockify & :134
     }
   });
 
+  it("4b. enforces P2-SEC-1 /blobs/<key> multi-tenant Bearer JWT isolation, owner-bound HMAC presigned PUT persistence, and 403 rejection on /blobs/.blob-owners.json", async () => {
+    const cfg = loadOpenGrokBotConfig({
+      LISTEN_HOST: "127.0.0.1",
+      LISTEN_PORT: "0",
+      DATA_DIR: path.join(tmpRoot, "blobs-tenant-rbac"),
+      JWT_SECRET: "m3-t3-blobs-tenant-rbac-secret",
+    });
+
+    const auth = new PkceAuthController(cfg);
+    const boxProxy = new BoxVncGatewayProxy(cfg, { auth });
+    const edge = new HttpEdgeServer({
+      config: cfg,
+      auth,
+      boxProxy,
+      dispatcher: {},
+    });
+
+    await edge.listen();
+    cfg.listenPort = edge.port;
+    cfg.publicBaseUrl = edge.listenUrl;
+
+    try {
+      const jwtTenantA = mintHs256UserJwt(cfg.jwtSecret, 1);
+      const jwtTenantB = mintHs256UserJwt(cfg.jwtSecret, 2);
+
+      // 1. Tenant A uploads via user-bound presigned PUT URL -> owner recorded in `.blob-owners.json`
+      const putUrlA = edge.signBlobPresignedUrl("upl-tenant-a-doc.pdf", "PUT", 900_000, 1);
+      const putRes = await fetch(putUrlA, { method: "PUT", body: "tenant-a-pdf-bytes" });
+      assert.equal(putRes.status, 200);
+
+      // Tenant A Bearer GET succeeds (200); Tenant B Bearer GET/HEAD/PUT fails with 403 Forbidden!
+      const getByOwner = await fetch(`${edge.listenUrl}/blobs/upl-tenant-a-doc.pdf`, {
+        headers: { Authorization: `Bearer ${jwtTenantA}` },
+      });
+      assert.equal(getByOwner.status, 200);
+      assert.equal(await getByOwner.text(), "tenant-a-pdf-bytes");
+
+      const getByOther = await fetch(`${edge.listenUrl}/blobs/upl-tenant-a-doc.pdf`, {
+        headers: { Authorization: `Bearer ${jwtTenantB}` },
+      });
+      assert.equal(getByOther.status, 403);
+
+      const putByOther = await fetch(`${edge.listenUrl}/blobs/upl-tenant-a-doc.pdf`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${jwtTenantB}` },
+        body: "tamper",
+      });
+      assert.equal(putByOther.status, 403);
+
+      // 2. Unowned `att-*` system artifact on disk cannot be read via Bearer JWT by an unassociated tenant
+      fs.writeFileSync(
+        path.join(cfg.dataDir, "blobs", "att-0123456789abcdef-system.pdf"),
+        "system-artifact",
+      );
+      const unownedAttGet = await fetch(
+        `${edge.listenUrl}/blobs/att-0123456789abcdef-system.pdf`,
+        { headers: { Authorization: `Bearer ${jwtTenantB}` } },
+      );
+      assert.equal(unownedAttGet.status, 403);
+
+      // Presigned GET URL for `att-*` still works seamlessly (200 OK)
+      const presignedAttGet = edge.signBlobPresignedUrl(
+        "att-0123456789abcdef-system.pdf",
+        "GET",
+      );
+      const signedAttRes = await fetch(presignedAttGet);
+      assert.equal(signedAttRes.status, 200);
+      assert.equal(await signedAttRes.text(), "system-artifact");
+
+      // 3. `/blobs/.blob-owners.json` is strictly blocked with 403 Forbidden
+      const ownersFileExists = fs.existsSync(path.join(cfg.dataDir, "blobs", ".blob-owners.json"));
+      assert.equal(ownersFileExists, true);
+      for (const dotUrl of [
+        `${edge.listenUrl}/blobs/.blob-owners.json`,
+        `${edge.listenUrl}/blobs/%2eblob-owners.json`,
+      ]) {
+        const leakAttempt = await fetch(dotUrl, {
+          headers: { Authorization: `Bearer ${jwtTenantB}` },
+        });
+        assert.equal(leakAttempt.status, 403);
+      }
+    } finally {
+      await edge.close();
+      auth.close();
+    }
+  });
+
   it("5. boots full OpenGrokBotService with upgraded BoxVncGatewayProxy, launches real Grok Bot 1.17.0 on isolated Xvfb (162..189), and captures UI screenshot", async () => {
     assert.equal(
       fs.existsSync(GROK_BOT_BIN),

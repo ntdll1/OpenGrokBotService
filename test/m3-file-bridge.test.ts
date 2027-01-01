@@ -408,9 +408,13 @@ describe("M3-T2: RemoteFileAndStoreBridge Zero-Shared-Disk Cross-Host File, Skil
       const blobsDir = path.join(tmpDir, "data", "blobs");
       fs.mkdirSync(blobsDir, { recursive: true });
 
+      const agentAlphaDir = path.join(tmpDir, "agents", "agent-alpha");
+      fs.mkdirSync(path.join(agentAlphaDir, "attachments"), { recursive: true });
+
       const bridge = new RemoteFileAndStoreBridge({
         fileBox: remoteBox,
         blobsDir,
+        resolveAgentDir: (id) => path.join(tmpDir, "agents", id),
         maxUploadBytes: 4096,
       });
 
@@ -437,8 +441,15 @@ describe("M3-T2: RemoteFileAndStoreBridge Zero-Shared-Disk Cross-Host File, Skil
       const blobPayload = Buffer.from("# Uploaded via /blobs/<key> presigned PUT\n", "utf8");
       fs.writeFileSync(path.join(blobsDir, "upload-blob-01.md"), blobPayload);
 
-      const localAttachmentPath = path.join(tmpDir, "local-host-a-notes.txt");
+      const localAttachmentPath = path.join(
+        agentAlphaDir,
+        "attachments",
+        "local-host-a-notes.txt",
+      );
       fs.writeFileSync(localAttachmentPath, "Host-A local AttachmentsService payload", "utf8");
+
+      const unconfinedLocalPath = path.join(tmpDir, "unconfined-host-a-secret.txt");
+      fs.writeFileSync(unconfinedLocalPath, "MUST_NEVER_BE_STAGED", "utf8");
 
       const ctx: SandContext = {};
 
@@ -501,11 +512,26 @@ describe("M3-T2: RemoteFileAndStoreBridge Zero-Shared-Disk Cross-Host File, Skil
         blobPayload.toString("utf8"),
       );
 
-      // 5) Local Host-A path staging
+      // 5) Local Host-A path staging (strictly inside `${agentDir}/attachments`)
       assert.equal(staged[4]!.safeBasename, "summary.txt");
       assert.equal(
         remoteBox.readSeededText("/tmp/ogbs-uploads/agent-alpha/msg-20270101/summary.txt"),
         "Host-A local AttachmentsService payload",
+      );
+
+      // Defense-in-depth (`P0-SEC-1`): unconfined Host-A `localPath` outside `${agentDir}/(attachments|assets)` must fail with PermissionDenied
+      await assert.rejects(
+        () =>
+          bridge.stageUserAttachment(ctx, {
+            agentId: "agent-alpha",
+            messageId: "msg-unconfined",
+            fileName: "leak.txt",
+            localPath: unconfinedLocalPath,
+          }),
+        (err: unknown) =>
+          err instanceof RemoteFileBridgeError &&
+          err.bridgeCode === "REMOTE_PATH_FORBIDDEN" &&
+          err.code === ConnectCode.PermissionDenied,
       );
 
       // Reject traversal in `agentId` or `messageId`
@@ -1042,6 +1068,608 @@ describe("M3-T2: RemoteFileAndStoreBridge Zero-Shared-Disk Cross-Host File, Skil
       );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("4b. enforces adversarial security confinement for P0-SEC-1 (SendGrokBotUserMessage localPath staging), P0-SEC-2 (ReadChunk/ResolveReads realpath & single-host tenant RBAC), and P2-SEC-1 (uploadToken & /blobs/* tenant ownership)", async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-m3-sec-fix-"));
+    let mockOpenAI: http.Server | undefined;
+    let sandboxSvc: RunningOpenGrokBotService | undefined;
+    let singleHostSvc: RunningOpenGrokBotService | undefined;
+
+    const mintTenantJwt = (jwtSecret: string, userId: number): string => {
+      const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" }), "utf8").toString(
+        "base64url",
+      );
+      const nowSec = Math.floor(Date.now() / 1000);
+      const payload = Buffer.from(
+        JSON.stringify({
+          userId,
+          sub: `github|tenant_${userId}`,
+          auth_id: `github|tenant_${userId}`,
+          email: `tenant${userId}@local.internal`,
+          iat: nowSec,
+          exp: nowSec + 3600,
+        }),
+        "utf8",
+      ).toString("base64url");
+      const sig = crypto
+        .createHmac("sha256", jwtSecret)
+        .update(`${header}.${payload}`, "utf8")
+        .digest("base64url");
+      return `${header}.${payload}.${sig}`;
+    };
+
+    const callRpc = async (
+      baseUrl: string,
+      rpcPath: string,
+      body: Record<string, unknown>,
+      token: string,
+    ): Promise<{ status: number; data: Record<string, any> }> => {
+      const res = await fetch(`${baseUrl}/${rpcPath}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Connect-Protocol-Version": "1",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(body),
+      });
+      const txt = await res.text();
+      return { status: res.status, data: (txt ? JSON.parse(txt) : {}) as Record<string, any> };
+    };
+
+    try {
+      // Spin up minimal mock OpenAI endpoint so legitimate turns settle cleanly without external network
+      mockOpenAI = http.createServer((_req, res) => {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        res.write(
+          `data: ${JSON.stringify({
+            id: "chatcmpl-sec",
+            model: "gpt-4.1",
+            choices: [{ index: 0, delta: { content: "NONE" }, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+      });
+      await new Promise<void>((resolve) => mockOpenAI!.listen(0, "127.0.0.1", () => resolve()));
+      const openAiPort = (mockOpenAI.address() as AddressInfo).port;
+
+      const dataDir = path.join(tmpRoot, "sandbox-data");
+      const cfg = loadOpenGrokBotConfig({
+        LISTEN_HOST: "127.0.0.1",
+        LISTEN_PORT: "0",
+        DATA_DIR: dataDir,
+        ADMIN_LOGIN_PASSWORD: "sec-admin-password",
+        INFERENCE_PROVIDER: "openai-chat",
+        OPENAI_BASE_URL: `http://127.0.0.1:${openAiPort}/v1`,
+        OPENAI_API_KEY: "sk-sec-test",
+        OPENAI_MODEL: "gpt-4.1",
+      });
+
+      const workerPool = new WorkerPoolRegistry(cfg, {
+        inMemory: true,
+        workers: [
+          {
+            workerId: "worker-sec-a",
+            host: "10.99.0.1",
+            execPort: 1337,
+            windowRouterPort: 1339,
+            gatewayPort: 1340,
+            vncPort: 6080,
+            forkVncPort: 6081,
+          },
+          {
+            workerId: "worker-sec-b",
+            host: "10.99.0.2",
+            execPort: 1337,
+            windowRouterPort: 1339,
+            gatewayPort: 1340,
+            vncPort: 6080,
+            forkVncPort: 6081,
+          },
+        ],
+      });
+      const remoteBox = new ZeroSharedDiskMemoryFileBox(workerPool);
+
+      sandboxSvc = await bootOpenGrokBotService(cfg, {
+        workerPool,
+        fileBox: remoteBox,
+        userComputerHeartbeatMs: 300,
+        watchOptions: { heartbeatIntervalMs: 400 },
+      });
+
+      const baseUrl = sandboxSvc.listenUrl;
+      const jwtSecretKeyPath = path.join(dataDir, ".jwt-secret.key");
+      // Ensure `.jwt-secret.key`, `auth.db`, and `transcript-ledger.db` exist on Host-A disk
+      if (!fs.existsSync(jwtSecretKeyPath)) {
+        fs.writeFileSync(jwtSecretKeyPath, sandboxSvc.config.jwtSecret, { mode: 0o600 });
+      }
+      const authDbPath = path.join(dataDir, "auth.db");
+      const ledgerDbPath = path.join(dataDir, "transcript-ledger.db");
+      assert.equal(fs.existsSync(jwtSecretKeyPath), true);
+      assert.equal(fs.existsSync(authDbPath), true);
+      assert.equal(fs.existsSync(ledgerDbPath), true);
+
+      const jwtTenantA = mintTenantJwt(sandboxSvc.config.jwtSecret, 1);
+      const jwtTenantB = mintTenantJwt(sandboxSvc.config.jwtSecret, 2);
+
+      // Tenant A (userId=1) creates Agent A; Tenant B (userId=2) creates Agent B
+      const createA = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+        { name: "Tenant A Bot" },
+        jwtTenantA,
+      );
+      assert.equal(createA.status, 200);
+      const agentAId = String(createA.data.agent.agentId || createA.data.agent.id);
+
+      const createB = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+        { name: "Tenant B Bot" },
+        jwtTenantB,
+      );
+      assert.equal(createB.status, 200);
+      const agentBId = String(createB.data.agent.agentId || createB.data.agent.id);
+
+      const tm = sandboxSvc.host.sandHost.transcript as any;
+      const ownAgentDir: string =
+        typeof tm?.sessionStore?.getAgentDir === "function"
+          ? tm.sessionStore.getAgentDir(agentAId)
+          : path.join(sandboxSvc.config.cursorScratchDir, "agents", agentAId);
+      const otherAgentDir: string =
+        typeof tm?.sessionStore?.getAgentDir === "function"
+          ? tm.sessionStore.getAgentDir(agentBId)
+          : path.join(sandboxSvc.config.cursorScratchDir, "agents", agentBId);
+
+      // Ensure `store.db` exists inside both agent directories, plus legitimate & cross-tenant attachments + symlink escape
+      fs.mkdirSync(path.join(ownAgentDir, "attachments"), { recursive: true });
+      fs.mkdirSync(path.join(ownAgentDir, "assets"), { recursive: true });
+      fs.mkdirSync(path.join(otherAgentDir, "attachments"), { recursive: true });
+      if (!fs.existsSync(path.join(ownAgentDir, "store.db"))) {
+        fs.writeFileSync(path.join(ownAgentDir, "store.db"), "SQLITE_OWN_STORE_SECRET");
+      }
+      if (!fs.existsSync(path.join(otherAgentDir, "store.db"))) {
+        fs.writeFileSync(path.join(otherAgentDir, "store.db"), "SQLITE_OTHER_STORE_SECRET");
+      }
+
+      const legitOwnPdfPath = path.join(ownAgentDir, "attachments", "legit-report.pdf");
+      fs.writeFileSync(legitOwnPdfPath, SAMPLE_PDF_BYTES);
+
+      const otherTenantSecretTxt = path.join(otherAgentDir, "attachments", "secret.txt");
+      fs.writeFileSync(otherTenantSecretTxt, "TENANT_B_TOP_SECRET_NOTES", "utf8");
+      const otherTenantSecretPdf = path.join(otherAgentDir, "attachments", "secret.pdf");
+      fs.writeFileSync(otherTenantSecretPdf, SAMPLE_PDF_BYTES);
+
+      const evilSymlinkPasswd = path.join(ownAgentDir, "attachments", "evil-symlink.pdf");
+      fs.symlinkSync("/etc/passwd", evilSymlinkPasswd);
+      const evilSymlinkJwt = path.join(ownAgentDir, "assets", "jwt-symlink.bin");
+      fs.symlinkSync(jwtSecretKeyPath, evilSymlinkJwt);
+
+      // =======================================================================
+      // Attack 1 (`P0-SEC-1`): `SendGrokBotUserMessage` untrusted Host-A `attachmentPaths`
+      // =======================================================================
+      const uploadsCountBeforeAttack1 = remoteBox.uploadCalls.length;
+
+      // Batch attack with all 4 required forbidden vectors at once
+      const batchAttack1 = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId: agentAId,
+          messageId: "msg-sec1-batch",
+          text: "Exfiltrate Host-A files into sandbox",
+          attachmentPaths: [
+            "/etc/passwd",
+            jwtSecretKeyPath,
+            authDbPath,
+            otherTenantSecretTxt,
+          ],
+        },
+        jwtTenantA,
+      );
+      assert.equal(batchAttack1.status, 403, `Expected 403 on batch Attack 1, got ${JSON.stringify(batchAttack1)}`);
+      assert.equal(batchAttack1.data.code, "permission_denied");
+
+      // Individual vector probes (including box alias cross-agent, store.db, and symlink escape)
+      const individualAttack1Vectors = [
+        "/etc/passwd",
+        jwtSecretKeyPath,
+        authDbPath,
+        ledgerDbPath,
+        otherTenantSecretTxt,
+        `/home/box/agent-data/agents/${agentBId}/attachments/secret.txt`,
+        `file:///home/box/agent-data/agents/${agentBId}/attachments/secret.txt`,
+        path.join(ownAgentDir, "store.db"),
+        evilSymlinkPasswd,
+        evilSymlinkJwt,
+      ];
+      for (let idx = 0; idx < individualAttack1Vectors.length; idx++) {
+        const badAttPath = individualAttack1Vectors[idx]!;
+        const res = await callRpc(
+          baseUrl,
+          "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+          {
+            agentId: agentAId,
+            messageId: `msg-sec1-single-${idx}`,
+            text: "Probe single vector",
+            attachmentPaths: [badAttPath],
+          },
+          jwtTenantA,
+        );
+        assert.equal(
+          res.status,
+          403,
+          `Expected 403 PermissionDenied for SendGrokBotUserMessage attachmentPath="${badAttPath}", got ${res.status}: ${JSON.stringify(res.data)}`,
+        );
+        assert.equal(res.data.code, "permission_denied");
+      }
+
+      // Defense-in-depth direct `RemoteFileAndStoreBridge.stageUserAttachment` localPath probes
+      for (const badLocal of ["/etc/passwd", jwtSecretKeyPath, authDbPath, otherTenantSecretTxt, evilSymlinkPasswd]) {
+        await assert.rejects(
+          () =>
+            sandboxSvc!.fileBridge!.stageUserAttachment(
+              {},
+              {
+                agentId: agentAId,
+                messageId: "msg-bridge-direct-attack",
+                fileName: "exfil.bin",
+                localPath: badLocal,
+              },
+            ),
+          (err: unknown) =>
+            err instanceof RemoteFileBridgeError && err.code === ConnectCode.PermissionDenied,
+          `Direct stageUserAttachment must reject localPath="${badLocal}" with PermissionDenied`,
+        );
+      }
+
+      // Zero sensitive files staged into remote sandbox `/tmp/ogbs-uploads`
+      assert.equal(remoteBox.uploadCalls.length, uploadsCountBeforeAttack1);
+      const stagedRemoteKeys = [...remoteBox.files.keys()].filter((k) =>
+        k.startsWith("/tmp/ogbs-uploads"),
+      );
+      assert.deepEqual(stagedRemoteKeys, []);
+
+      // =======================================================================
+      // Attack 2 (`P0-SEC-2`): `ReadGrokBotAgentAttachmentChunk` & `ResolveGrokBotAttachmentReads`
+      // =======================================================================
+      const blobsDir = path.join(dataDir, "blobs");
+      const blobsBeforeAttack2 = fs.existsSync(blobsDir)
+        ? fs.readdirSync(blobsDir).filter((f) => !f.startsWith("."))
+        : [];
+
+      const attack2ForbiddenPaths = [
+        jwtSecretKeyPath,
+        authDbPath,
+        ledgerDbPath,
+        path.join(ownAgentDir, "store.db"),
+        path.join(otherAgentDir, "store.db"),
+        otherTenantSecretPdf,
+        `/home/box/agent-data/agents/${agentBId}/attachments/secret.pdf`,
+        `file:///home/box/agent-data/agents/${agentBId}/attachments/secret.pdf`,
+        evilSymlinkPasswd,
+        evilSymlinkJwt,
+        "/etc/passwd",
+      ];
+
+      for (const forbiddenPath of attack2ForbiddenPaths) {
+        const chunkRes = await callRpc(
+          baseUrl,
+          "aiserver.v1.GrokBotService/ReadGrokBotAgentAttachmentChunk",
+          { path: forbiddenPath, offset: "0", length: 4096 },
+          jwtTenantA,
+        );
+        assert.equal(
+          chunkRes.status,
+          403,
+          `ReadGrokBotAgentAttachmentChunk must reject "${forbiddenPath}" with 403, got ${chunkRes.status}: ${JSON.stringify(chunkRes.data)}`,
+        );
+        assert.equal(chunkRes.data.code, "permission_denied");
+        assert.equal(chunkRes.data.data, undefined, "0 bytes may be leaked in error payload");
+
+        const resolveRes = await callRpc(
+          baseUrl,
+          "aiserver.v1.GrokBotService/ResolveGrokBotAttachmentReads",
+          { agentId: agentAId, paths: [forbiddenPath] },
+          jwtTenantA,
+        );
+        assert.equal(
+          resolveRes.status,
+          403,
+          `ResolveGrokBotAttachmentReads must reject "${forbiddenPath}" with 403, got ${resolveRes.status}: ${JSON.stringify(resolveRes.data)}`,
+        );
+        assert.equal(resolveRes.data.code, "permission_denied");
+      }
+
+      // Cross-tenant `ResolveGrokBotAttachmentReads` passing `agentId: agentBId` with Tenant A's JWT -> 403
+      const crossAgentResolve = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ResolveGrokBotAttachmentReads",
+        { agentId: agentBId, paths: [otherTenantSecretPdf] },
+        jwtTenantA,
+      );
+      assert.equal(crossAgentResolve.status, 403);
+      assert.equal(crossAgentResolve.data.code, "permission_denied");
+
+      const blobsAfterAttack2 = fs.existsSync(blobsDir)
+        ? fs.readdirSync(blobsDir).filter((f) => !f.startsWith("."))
+        : [];
+      assert.deepEqual(
+        blobsAfterAttack2,
+        blobsBeforeAttack2,
+        "Zero blobs may be written during rejected ResolveGrokBotAttachmentReads probes",
+      );
+
+      // Positive regression check: Tenant A reading its OWN legitimate attachment works 100%
+      const legitChunkRes = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ReadGrokBotAgentAttachmentChunk",
+        {
+          path: `file:///home/box/agent-data/agents/${agentAId}/attachments/legit-report.pdf`,
+          offset: "0",
+          length: 1024,
+        },
+        jwtTenantA,
+      );
+      assert.equal(legitChunkRes.status, 200);
+      assert.deepEqual(Buffer.from(legitChunkRes.data.data, "base64"), SAMPLE_PDF_BYTES);
+
+      const legitResolveRes = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ResolveGrokBotAttachmentReads",
+        {
+          agentId: agentAId,
+          paths: [`file:///home/box/agent-data/agents/${agentAId}/attachments/legit-report.pdf`],
+        },
+        jwtTenantA,
+      );
+      assert.equal(legitResolveRes.status, 200);
+      const signedAttUrl = String(legitResolveRes.data.reads[0]?.url ?? "");
+      assert.ok(signedAttUrl.includes("/blobs/att-"));
+      const fetchSignedAtt = await fetch(signedAttUrl);
+      assert.equal(fetchSignedAtt.status, 200);
+      assert.deepEqual(Buffer.from(await fetchSignedAtt.arrayBuffer()), SAMPLE_PDF_BYTES);
+
+      // =======================================================================
+      // Attack 3 (`P2-SEC-1`): `CompleteGrokBotAttachmentUpload` & `/blobs/<key>` tenant binding
+      // =======================================================================
+      const tenantASecretBytes = Buffer.from("TENANT_A_CONFIDENTIAL_UPLOAD_2027", "utf8");
+      const beginA = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/BeginGrokBotAttachmentUpload",
+        {
+          agentId: agentAId,
+          fileName: "tenant-a-private.txt",
+          sizeBytes: String(tenantASecretBytes.byteLength),
+        },
+        jwtTenantA,
+      );
+      assert.equal(beginA.status, 200);
+      const uploadTokenA = String(beginA.data.uploadToken);
+      const putUrlA = String(beginA.data.put.url);
+
+      const putResA = await fetch(putUrlA, { method: "PUT", body: tenantASecretBytes });
+      assert.equal(putResA.status, 200);
+
+      // Tenant B attempts to hijack Tenant A's `uploadToken` via `CompleteGrokBotAttachmentUpload` & `Abort` -> 403!
+      const hijackCompleteBefore = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CompleteGrokBotAttachmentUpload",
+        { uploadToken: uploadTokenA },
+        jwtTenantB,
+      );
+      assert.equal(hijackCompleteBefore.status, 403);
+      assert.equal(hijackCompleteBefore.data.code, "permission_denied");
+
+      const hijackAbort = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/AbortGrokBotAttachmentUpload",
+        { uploadToken: uploadTokenA },
+        jwtTenantB,
+      );
+      assert.equal(hijackAbort.status, 403);
+      assert.equal(hijackAbort.data.code, "permission_denied");
+
+      // Tenant A legitimately completes its own upload -> 200 OK
+      const completeA = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CompleteGrokBotAttachmentUpload",
+        { uploadToken: uploadTokenA },
+        jwtTenantA,
+      );
+      assert.equal(completeA.status, 200);
+      const tenantABlobAlias = String(completeA.data.alias);
+      assert.equal(tenantABlobAlias, `/blobs/${uploadTokenA}`);
+
+      // Tenant B still cannot hijack completed `uploadTokenA` via `CompleteGrokBotAttachmentUpload` or `SendGrokBotUserMessage`
+      const hijackCompleteAfter = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CompleteGrokBotAttachmentUpload",
+        { uploadToken: uploadTokenA },
+        jwtTenantB,
+      );
+      assert.equal(hijackCompleteAfter.status, 403);
+
+      for (const stolenRef of [uploadTokenA, tenantABlobAlias]) {
+        const stealInSend = await callRpc(
+          baseUrl,
+          "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+          {
+            agentId: agentBId,
+            messageId: `msg-steal-${stolenRef.replace(/[^a-z0-9]/gi, "_")}`,
+            text: "Try attaching Tenant A upload",
+            attachmentPaths: [stolenRef],
+          },
+          jwtTenantB,
+        );
+        assert.equal(stealInSend.status, 403);
+        assert.equal(stealInSend.data.code, "permission_denied");
+      }
+
+      // Tenant B direct Bearer JWT requests to `GET /blobs/<Tenant A upl-*>` and `GET /blobs/<Tenant A att-*>` -> 403 Forbidden!
+      const tenantAAttKey = decodeURIComponent(
+        new URL(signedAttUrl).pathname.slice("/blobs/".length),
+      );
+      for (const protectedKey of [uploadTokenA, tenantAAttKey]) {
+        const crossGet = await fetch(`${baseUrl}/blobs/${encodeURIComponent(protectedKey)}`, {
+          headers: { Authorization: `Bearer ${jwtTenantB}` },
+        });
+        assert.equal(crossGet.status, 403, `Expected 403 for Tenant B GET /blobs/${protectedKey}`);
+
+        const crossHead = await fetch(`${baseUrl}/blobs/${encodeURIComponent(protectedKey)}`, {
+          method: "HEAD",
+          headers: { Authorization: `Bearer ${jwtTenantB}` },
+        });
+        assert.equal(crossHead.status, 403, `Expected 403 for Tenant B HEAD /blobs/${protectedKey}`);
+
+        const crossPut = await fetch(`${baseUrl}/blobs/${encodeURIComponent(protectedKey)}`, {
+          method: "PUT",
+          headers: { Authorization: `Bearer ${jwtTenantB}` },
+          body: "OVERWRITE_ATTEMPT",
+        });
+        assert.equal(crossPut.status, 403, `Expected 403 for Tenant B PUT /blobs/${protectedKey}`);
+      }
+
+      // Direct access to `/blobs/.blob-owners.json` (raw & URL-encoded) -> 100% 403 Forbidden!
+      for (const hiddenTarget of [
+        "/blobs/.blob-owners.json",
+        "/blobs/%2eblob-owners.json",
+        "/blobs/.jwt-secret.key",
+      ]) {
+        for (const hdrs of [
+          { Authorization: `Bearer ${jwtTenantB}` },
+          { Authorization: `Bearer ${jwtTenantA}` },
+          {},
+        ]) {
+          const dotRes = await fetch(`${baseUrl}${hiddenTarget}`, {
+            headers: hdrs as Record<string, string>,
+          });
+          assert.equal(
+            dotRes.status,
+            403,
+            `Expected 403 Forbidden on ${hiddenTarget}, got ${dotRes.status}`,
+          );
+        }
+      }
+
+      // Positive check: Tenant A Bearer GET on its own blob succeeds 200 OK, and Tenant A staging its own upload succeeds!
+      const ownerBearerGet = await fetch(`${baseUrl}${tenantABlobAlias}`, {
+        headers: { Authorization: `Bearer ${jwtTenantA}` },
+      });
+      assert.equal(ownerBearerGet.status, 200);
+      assert.deepEqual(Buffer.from(await ownerBearerGet.arrayBuffer()), tenantASecretBytes);
+
+      const legitSendA = await callRpc(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId: agentAId,
+          messageId: "msg-legit-stage-a",
+          text: "Process my legitimate uploaded attachment",
+          attachmentPaths: [
+            tenantABlobAlias,
+            `file:///home/box/agent-data/agents/${agentAId}/attachments/legit-report.pdf`,
+          ],
+        },
+        jwtTenantA,
+      );
+      assert.equal(legitSendA.status, 200);
+      assert.equal(
+        remoteBox.readSeededText(
+          `/tmp/ogbs-uploads/${agentAId}/msg-legit-stage-a/tenant-a-private.txt`,
+        ),
+        tenantASecretBytes.toString("utf8"),
+      );
+
+      // =======================================================================
+      // Single-host mode (`workerPool` disabled) cross-tenant check (`P0-SEC-2`)
+      // =======================================================================
+      const singleHostDataDir = path.join(tmpRoot, "single-host-data");
+      const singleCfg = loadOpenGrokBotConfig({
+        LISTEN_HOST: "127.0.0.1",
+        LISTEN_PORT: "0",
+        DATA_DIR: singleHostDataDir,
+        ADMIN_LOGIN_PASSWORD: "single-host-pass",
+      });
+      assert.equal(singleCfg.sandboxEnabled, false);
+      singleHostSvc = await bootOpenGrokBotService(singleCfg, {
+        userComputerHeartbeatMs: 300,
+        watchOptions: { heartbeatIntervalMs: 400 },
+      });
+      assert.equal(singleHostSvc.workerPool.isEnabled(), false);
+
+      const singleJwtA = mintTenantJwt(singleHostSvc.config.jwtSecret, 1);
+      const singleJwtB = mintTenantJwt(singleHostSvc.config.jwtSecret, 2);
+
+      const singleCreateA = await callRpc(
+        singleHostSvc.listenUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+        { name: "SingleHost Tenant A" },
+        singleJwtA,
+      );
+      assert.equal(singleCreateA.status, 200);
+      const singleAgentAId = String(
+        singleCreateA.data.agent.agentId || singleCreateA.data.agent.id,
+      );
+      const singleTm = singleHostSvc.host.sandHost.transcript as any;
+      const singleAgentADir: string =
+        typeof singleTm?.sessionStore?.getAgentDir === "function"
+          ? singleTm.sessionStore.getAgentDir(singleAgentAId)
+          : path.join(singleHostSvc.config.cursorScratchDir, "agents", singleAgentAId);
+      fs.mkdirSync(path.join(singleAgentADir, "attachments"), { recursive: true });
+      const singleSecretPdf = path.join(singleAgentADir, "attachments", "owner-only.pdf");
+      fs.writeFileSync(singleSecretPdf, SAMPLE_PDF_BYTES);
+
+      // Even with `workerPool.isEnabled() === false`, Tenant B must get 403 PermissionDenied on Tenant A's agent attachments!
+      const singleCrossChunk = await callRpc(
+        singleHostSvc.listenUrl,
+        "aiserver.v1.GrokBotService/ReadGrokBotAgentAttachmentChunk",
+        { path: singleSecretPdf, offset: "0", length: 512 },
+        singleJwtB,
+      );
+      assert.equal(singleCrossChunk.status, 403);
+      assert.equal(singleCrossChunk.data.code, "permission_denied");
+
+      const singleCrossResolve = await callRpc(
+        singleHostSvc.listenUrl,
+        "aiserver.v1.GrokBotService/ResolveGrokBotAttachmentReads",
+        { agentId: singleAgentAId, paths: [singleSecretPdf] },
+        singleJwtB,
+      );
+      assert.equal(singleCrossResolve.status, 403);
+      assert.equal(singleCrossResolve.data.code, "permission_denied");
+
+      // And Tenant A itself STILL cannot read `single-host-data/auth.db` or `singleAgentADir/store.db` in single-host mode!
+      for (const badSinglePath of [
+        path.join(singleHostDataDir, "auth.db"),
+        path.join(singleAgentADir, "store.db"),
+      ]) {
+        const r1 = await callRpc(
+          singleHostSvc.listenUrl,
+          "aiserver.v1.GrokBotService/ReadGrokBotAgentAttachmentChunk",
+          { path: badSinglePath, offset: "0", length: 512 },
+          singleJwtA,
+        );
+        assert.equal(r1.status, 403);
+        const r2 = await callRpc(
+          singleHostSvc.listenUrl,
+          "aiserver.v1.GrokBotService/ResolveGrokBotAttachmentReads",
+          { agentId: singleAgentAId, paths: [badSinglePath] },
+          singleJwtA,
+        );
+        assert.equal(r2.status, 403);
+      }
+    } finally {
+      await singleHostSvc?.shutdown();
+      await sandboxSvc?.shutdown();
+      if (mockOpenAI) {
+        mockOpenAI.closeAllConnections?.();
+        await new Promise<void>((resolve) => mockOpenAI!.close(() => resolve()));
+      }
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
   });
 

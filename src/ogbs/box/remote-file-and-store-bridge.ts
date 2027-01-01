@@ -62,6 +62,102 @@ export function normalizeAttachmentReadPath(rawPath: string): string {
   }
 }
 
+export const ALLOWED_AGENT_MEDIA_SUBDIRS: ReadonlySet<string> = new Set([
+  "attachments",
+  "assets",
+]);
+
+export interface ParsedAgentMediaReference {
+  readonly agentId: string;
+  readonly subDir: string | undefined;
+  readonly relSegments: readonly string[];
+}
+
+/**
+ * Parses explicit `/agents/<agentId>/...` references across model-visible box aliases
+ * (`/home/box/agent-data/agents/...`, `/home/box/sand-data/agents/...`), Host-A
+ * `${cursorScratchDir}/agents/...`, and POSIX `/agents/<agentId>/...` paths.
+ * Throws `ConnectRpcError.permissionDenied` immediately on control characters or `..` traversal.
+ */
+export function parseExplicitAgentMediaReference(
+  normalizedPath: string,
+  cursorScratchDir?: string,
+): ParsedAgentMediaReference | null {
+  if (/[\u0000-\u001f\u007f]/.test(normalizedPath)) {
+    throw ConnectRpcError.permissionDenied("Attachment path contains illegal control characters");
+  }
+  const posixView = normalizedPath.replace(/\\/g, "/");
+
+  for (const boxRoot of [SAND_BOX_MODEL_VISIBLE_DATA_ROOT, SAND_BOX_DATA_ROOT]) {
+    const base = `${boxRoot}/agents`;
+    if (posixView === base || posixView.startsWith(`${base}/`)) {
+      const rest = posixView.slice(base.length).replace(/^\/+/, "");
+      const rawSegs = rest.length > 0 ? rest.split("/") : [];
+      if (rawSegs.some((s) => s === "" || s === "." || s === "..")) {
+        throw ConnectRpcError.permissionDenied(`Path traversal rejected in "${normalizedPath}"`);
+      }
+      if (rawSegs.length === 0) {
+        throw ConnectRpcError.permissionDenied(`Missing agentId in "${normalizedPath}"`);
+      }
+      return {
+        agentId: rawSegs[0]!,
+        subDir: rawSegs[1],
+        relSegments: rawSegs.slice(2),
+      };
+    }
+  }
+
+  if (cursorScratchDir) {
+    if (posixView.split("/").includes("..")) {
+      const candidateProbe = path.resolve(normalizedPath);
+      const scratchResolved = path.resolve(cursorScratchDir);
+      if (
+        candidateProbe === scratchResolved ||
+        candidateProbe.startsWith(`${scratchResolved}${path.sep}`)
+      ) {
+        throw ConnectRpcError.permissionDenied(`Path traversal rejected in "${normalizedPath}"`);
+      }
+    }
+    const agentsRoot = path.resolve(cursorScratchDir, "agents");
+    const resolvedCandidate = path.resolve(normalizedPath);
+    if (
+      resolvedCandidate === agentsRoot ||
+      resolvedCandidate.startsWith(`${agentsRoot}${path.sep}`)
+    ) {
+      const rel = path.relative(agentsRoot, resolvedCandidate);
+      const segs = rel.length > 0 ? rel.split(path.sep).filter(Boolean) : [];
+      if (segs.length === 0) {
+        throw ConnectRpcError.permissionDenied("Direct access to agents root directory is forbidden");
+      }
+      return {
+        agentId: segs[0]!,
+        subDir: segs[1],
+        relSegments: segs.slice(2),
+      };
+    }
+  }
+
+  const genericMatch = /(?:^|\/)agents\/([^/]+)(?:\/(.*))?$/.exec(posixView);
+  if (genericMatch?.[1]) {
+    const agentSeg = genericMatch[1];
+    if (agentSeg === "." || agentSeg === "..") {
+      throw ConnectRpcError.permissionDenied(`Invalid agent segment in "${normalizedPath}"`);
+    }
+    const tail = (genericMatch[2] ?? "").replace(/\/+$/, "");
+    const tailSegs = tail.length > 0 ? tail.split("/") : [];
+    if (tailSegs.some((s) => s === "" || s === "." || s === "..")) {
+      throw ConnectRpcError.permissionDenied(`Path traversal rejected in "${normalizedPath}"`);
+    }
+    return {
+      agentId: agentSeg,
+      subDir: tailSegs[0],
+      relSegments: tailSegs.slice(1),
+    };
+  }
+
+  return null;
+}
+
 /**
  * Resolves a normalized attachment path (including `/home/box/agent-data/agents/...` or
  * `/home/box/sand-data/agents/...` model-visible aliases) to a Host-A local filesystem candidate.
@@ -69,20 +165,133 @@ export function normalizeAttachmentReadPath(rawPath: string): string {
 export function resolveHostPathForAttachmentRead(
   normalizedPath: string,
   cursorScratchDir?: string,
+  resolveAgentDir?: (agentId: string) => string | undefined,
 ): string {
-  if (cursorScratchDir) {
-    for (const boxRoot of [SAND_BOX_MODEL_VISIBLE_DATA_ROOT, SAND_BOX_DATA_ROOT]) {
-      const prefix = `${boxRoot}/agents/`;
-      if (normalizedPath.startsWith(prefix)) {
-        const rel = normalizedPath.slice(prefix.length);
-        const segments = rel.split("/").filter(Boolean);
-        if (segments.length > 0 && !segments.some((s) => s === "." || s === "..")) {
+  for (const boxRoot of [SAND_BOX_MODEL_VISIBLE_DATA_ROOT, SAND_BOX_DATA_ROOT]) {
+    const prefix = `${boxRoot}/agents/`;
+    if (normalizedPath.startsWith(prefix)) {
+      const rel = normalizedPath.slice(prefix.length);
+      const segments = rel.split("/").filter(Boolean);
+      if (segments.length > 0 && !segments.some((s) => s === "." || s === "..")) {
+        const [targetAgentId, ...rest] = segments;
+        const customAgentDir = targetAgentId ? resolveAgentDir?.(targetAgentId) : undefined;
+        if (customAgentDir) {
+          return path.resolve(customAgentDir, ...rest);
+        }
+        if (cursorScratchDir) {
           return path.resolve(cursorScratchDir, "agents", ...segments);
         }
       }
     }
   }
   return path.resolve(normalizedPath);
+}
+
+/**
+ * Verifies that `candidatePath` is lexically beneath at least one `allowedRoots` directory AND,
+ * if present on disk, that `await fs.promises.realpath(candidatePath)` resolves strictly beneath
+ * `await fs.promises.realpath(allowedRoot) + path.sep` (blocking all file & directory symlink escapes).
+ */
+export async function verifyRealpathStrictlyUnderRoots(
+  candidatePath: string,
+  allowedRoots: readonly string[],
+): Promise<{ status: "ok"; realPath: string; sizeBytes: number } | { status: "not-found" }> {
+  const resolvedCandidate = path.resolve(candidatePath);
+  const resolvedRoots = allowedRoots.map((r) => path.resolve(r));
+  const matchingRoots = resolvedRoots.filter((root) =>
+    resolvedCandidate.startsWith(`${root}${path.sep}`),
+  );
+  if (matchingRoots.length === 0) {
+    throw ConnectRpcError.permissionDenied(
+      `Attachment path "${candidatePath}" is outside allowed agent (attachments|assets) roots`,
+    );
+  }
+
+  let lst: fs.Stats;
+  try {
+    lst = await fs.promises.lstat(resolvedCandidate);
+  } catch (err: any) {
+    if (err?.code === "ENOENT") {
+      // Walk up ancestors inside `matchingRoots` to ensure an intermediate symlinked directory did not escape
+      for (const root of matchingRoots) {
+        if (!fs.existsSync(root)) {
+          continue;
+        }
+        const realRoot = await fs.promises.realpath(root);
+        let cursor = path.dirname(resolvedCandidate);
+        while (cursor === root || cursor.startsWith(`${root}${path.sep}`)) {
+          if (fs.existsSync(cursor)) {
+            let realCursor: string;
+            try {
+              realCursor = await fs.promises.realpath(cursor);
+            } catch {
+              throw ConnectRpcError.permissionDenied(
+                `Dangling symlink directory rejected in "${candidatePath}"`,
+              );
+            }
+            if (realCursor !== realRoot && !realCursor.startsWith(`${realRoot}${path.sep}`)) {
+              throw ConnectRpcError.permissionDenied(
+                `Symlink directory escape rejected for "${candidatePath}"`,
+              );
+            }
+            break;
+          }
+          const parent = path.dirname(cursor);
+          if (parent === cursor) break;
+          cursor = parent;
+        }
+      }
+      return { status: "not-found" };
+    }
+    throw ConnectRpcError.permissionDenied(
+      `Attachment path "${candidatePath}" cannot be accessed`,
+    );
+  }
+
+  const realAllowedRoots: string[] = [];
+  for (const root of matchingRoots) {
+    if (fs.existsSync(root)) {
+      realAllowedRoots.push(await fs.promises.realpath(root));
+    }
+  }
+  if (realAllowedRoots.length === 0) {
+    throw ConnectRpcError.permissionDenied(
+      `Allowed agent attachment root does not exist for "${candidatePath}"`,
+    );
+  }
+
+  let realCandidate: string;
+  try {
+    realCandidate = await fs.promises.realpath(resolvedCandidate);
+  } catch {
+    // `lstat` succeeded (e.g. `lst.isSymbolicLink() === true`) while `realpath` failed -> dangling symlink!
+    void lst;
+    throw ConnectRpcError.permissionDenied(
+      `Dangling or escaping symlink rejected for "${candidatePath}"`,
+    );
+  }
+
+  const isStrictlyConfined = realAllowedRoots.some((realRoot) =>
+    realCandidate.startsWith(`${realRoot}${path.sep}`),
+  );
+  if (!isStrictlyConfined) {
+    throw ConnectRpcError.permissionDenied(
+      `Symlink escape rejected: "${candidatePath}" resolved outside allowed agent media directory`,
+    );
+  }
+
+  const st = await fs.promises.stat(realCandidate);
+  if (!st.isFile()) {
+    throw ConnectRpcError.permissionDenied(
+      `Attachment path "${candidatePath}" is not a regular file`,
+    );
+  }
+
+  return {
+    status: "ok",
+    realPath: realCandidate,
+    sizeBytes: st.size,
+  };
 }
 
 /** Default byte ceiling (64 MiB) for cross-host attachment staging and remote artifact pulls. */
@@ -117,7 +326,10 @@ export const SENSITIVE_FORBIDDEN_BOX_PREFIXES: readonly string[] = Object.freeze
 ]);
 
 const SAFE_SEGMENT_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
-const SAFE_BLOB_KEY_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+/** Blob keys must NEVER start with `.` (blocks `.blob-owners.json` and dotfiles). */
+const SAFE_BLOB_KEY_PATTERN = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
+export const BLOB_OWNERS_METADATA_FILENAME = ".blob-owners.json";
+export const SYSTEM_BLOB_OWNER = "__system__";
 const ASCII_CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/g;
 const HAS_CONTROL_CHAR_REGEX = /[\u0000-\u001f\u007f]/;
 
@@ -305,6 +517,8 @@ export interface PullRemoteArtifactInput {
   maxBytes?: number;
   /** Presigned URL TTL in ms (defaults to 15 minutes). */
   presignTtlMs?: number;
+  /** Optional owning tenant `userId` to bind on the ingested `/blobs/att-*` record & presigned URL. */
+  ownerUserId?: string | number;
 }
 
 export interface GrokBotAttachmentReadDescriptor {
@@ -457,11 +671,20 @@ export interface RemoteFileAndStoreBridgeOptions {
   /** Optional explicit Host-A `${DATA_DIR}/blobs` directory (overrides `path.join(config.dataDir, "blobs")`). */
   readonly blobsDir?: string;
   /** Optional custom presigned blob URL signer (e.g. `boxVncGatewayProxy.signBlobPresignedUrl`). */
-  readonly signBlobUrl?: (blobKey: string, method: "PUT" | "GET", ttlMs?: number) => string;
+  readonly signBlobUrl?: (
+    blobKey: string,
+    method: "PUT" | "GET",
+    ttlMs?: number,
+    ownerUserId?: string | number,
+  ) => string;
   /** Optional Host-A `AttachmentsService` (`HostExtensions.Attachments`) for `ingestBytes(...)`. */
   readonly attachmentsService?: HostAttachmentsServiceLike;
   /** Optional resolver mapping `agentId -> Host-A agentDir` for `AttachmentsService.ingestBytes`. */
   readonly resolveAgentDir?: (agentId: string) => string | undefined;
+  /** Optional explicit confined Host-A attachment roots per `agentId` for `stageUserAttachment` (`localPath`). */
+  readonly allowedStageLocalRootsForAgent?: (agentId: string) => readonly string[];
+  /** Optional resolver mapping `agentId -> ownerUserId` for `/blobs/<key>` tenant ownership binding. */
+  readonly resolveAgentOwnerUserId?: (agentId: string) => string | undefined;
   /** Optional default `SkillStore` or resolver mapping `agentId -> HostSkillStoreLike`. */
   readonly resolveSkillStore?: (agentId: string) => HostSkillStoreLike | undefined;
   /** Remote sandbox staging directory for user uploads (default `/tmp/ogbs-uploads`). */
@@ -947,7 +1170,7 @@ function deduplicateBasename(safeBasename: string, usedBasenames: Set<string>): 
   return candidate;
 }
 
-function extractBlobKeyFromUrl(rawUrl: string): string {
+export function extractBlobKeyFromUrl(rawUrl: string): string {
   let pathname: string;
   if (rawUrl.startsWith("/")) {
     pathname = rawUrl.split("?")[0] ?? "/";
@@ -976,9 +1199,26 @@ function extractBlobKeyFromUrl(rawUrl: string): string {
   return decodeURIComponent(pathname.slice(idx + marker.length));
 }
 
-function assertValidBlobKey(rawKey: string): string {
+export function isValidBlobKey(rawKey: string): boolean {
+  return (
+    typeof rawKey === "string" &&
+    !rawKey.startsWith(".") &&
+    !rawKey.includes("..") &&
+    SAFE_BLOB_KEY_PATTERN.test(rawKey)
+  );
+}
+
+export function assertValidBlobKey(rawKey: string): string {
   const trimmed = rawKey.trim();
-  if (!SAFE_BLOB_KEY_PATTERN.test(trimmed) || trimmed === "." || trimmed.includes("..")) {
+  if (trimmed.startsWith(".") || trimmed.includes("..")) {
+    throw new RemoteFileBridgeError({
+      message: `Forbidden blob key "${rawKey}"`,
+      bridgeCode: "INVALID_PATH_SEGMENT",
+      connectCode: ConnectCode.PermissionDenied,
+      targetPath: rawKey,
+    });
+  }
+  if (!SAFE_BLOB_KEY_PATTERN.test(trimmed)) {
     throw new RemoteFileBridgeError({
       message: `Invalid blob key "${rawKey}"`,
       bridgeCode: "INVALID_PATH_SEGMENT",
@@ -987,6 +1227,229 @@ function assertValidBlobKey(rawKey: string): string {
     });
   }
   return trimmed;
+}
+
+/**
+ * Signs a same-origin `/blobs/<blobKey>` HMAC-SHA256 URL, optionally binding `u=<ownerUserId>`
+ * inside the signed payload so `PUT /blobs/<blobKey>` records tenant ownership on write.
+ */
+export function signPresignedBlobHttpUrl(params: {
+  publicBaseUrl: string;
+  jwtSecret: string;
+  blobKey: string;
+  method: "PUT" | "GET";
+  expiresAtMs: number;
+  ownerUserId?: string | number;
+}): string {
+  const validKey = assertValidBlobKey(params.blobKey);
+  const base = params.publicBaseUrl.replace(/\/+$/, "");
+  const uid =
+    params.ownerUserId !== undefined && String(params.ownerUserId).trim().length > 0
+      ? String(params.ownerUserId).trim()
+      : undefined;
+  if (uid !== undefined) {
+    const sig = crypto
+      .createHmac("sha256", params.jwtSecret)
+      .update(`blob:${params.method}:${validKey}:${params.expiresAtMs}:${uid}`)
+      .digest("base64url");
+    return `${base}/blobs/${encodeURIComponent(validKey)}?m=${params.method}&exp=${params.expiresAtMs}&u=${encodeURIComponent(uid)}&sig=${sig}`;
+  }
+  const sig = crypto
+    .createHmac("sha256", params.jwtSecret)
+    .update(`blob:${params.method}:${validKey}:${params.expiresAtMs}`)
+    .digest("base64url");
+  return `${base}/blobs/${encodeURIComponent(validKey)}?m=${params.method}&exp=${params.expiresAtMs}&sig=${sig}`;
+}
+
+/**
+ * Verifies an HMAC-SHA256 presigned `/blobs/<rawKey>` query string (`?m=PUT|GET&exp=...[&u=...]&sig=...`).
+ */
+export function verifyPresignedBlobQuery(params: {
+  reqUrl: string;
+  jwtSecret: string;
+  rawKey: string;
+  effectiveMethod: "PUT" | "GET";
+  nowMs?: number;
+}): { valid: boolean; signedOwnerUserId?: string } {
+  if (!isValidBlobKey(params.rawKey)) {
+    return { valid: false };
+  }
+  const qIndex = params.reqUrl.indexOf("?");
+  if (qIndex === -1) {
+    return { valid: false };
+  }
+  const search = new URLSearchParams(params.reqUrl.slice(qIndex + 1));
+  const m = search.get("m");
+  const expRaw = search.get("exp");
+  const sig = search.get("sig");
+  const uidRaw = search.get("u");
+  if (m !== params.effectiveMethod || !expRaw || !sig) {
+    return { valid: false };
+  }
+  const exp = Number.parseInt(expRaw, 10);
+  if (!Number.isFinite(exp) || exp < (params.nowMs ?? Date.now())) {
+    return { valid: false };
+  }
+  const payload =
+    uidRaw !== null && uidRaw.length > 0
+      ? `blob:${params.effectiveMethod}:${params.rawKey}:${exp}:${uidRaw}`
+      : `blob:${params.effectiveMethod}:${params.rawKey}:${exp}`;
+  const expected = crypto
+    .createHmac("sha256", params.jwtSecret)
+    .update(payload)
+    .digest("base64url");
+  const a = Buffer.from(sig);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false };
+  }
+  return uidRaw !== null && uidRaw.length > 0
+    ? { valid: true, signedOwnerUserId: uidRaw }
+    : { valid: true };
+}
+
+/**
+ * Lightweight persisted tenant ownership registry for `${DATA_DIR}/blobs/<key>`, stored at
+ * `${blobsDir}/.blob-owners.json` (which itself is blocked from `/blobs/*` HTTP access because
+ * leading-dot keys return `403 Forbidden`). Shared per canonical `blobsDir` in-process and
+ * refreshed automatically when on-disk metadata changes.
+ */
+export class BlobOwnershipStore {
+  private static readonly instances = new Map<string, BlobOwnershipStore>();
+
+  public static forBlobsDir(blobsDir: string): BlobOwnershipStore {
+    const canonicalDir = path.resolve(blobsDir);
+    let existing = BlobOwnershipStore.instances.get(canonicalDir);
+    if (!existing) {
+      existing = new BlobOwnershipStore(canonicalDir);
+      BlobOwnershipStore.instances.set(canonicalDir, existing);
+    }
+    return existing;
+  }
+
+  public readonly blobsDir: string;
+  public readonly metadataFilePath: string;
+  private readonly ownersByKey = new Map<string, Set<string>>();
+  private lastLoadedMtimeMs = -1;
+
+  private constructor(canonicalBlobsDir: string) {
+    this.blobsDir = canonicalBlobsDir;
+    this.metadataFilePath = path.join(canonicalBlobsDir, BLOB_OWNERS_METADATA_FILENAME);
+    this.reloadFromDiskIfNeeded(true);
+  }
+
+  private reloadFromDiskIfNeeded(force = false): void {
+    try {
+      if (!fs.existsSync(this.metadataFilePath)) {
+        if (this.lastLoadedMtimeMs !== -1) {
+          this.ownersByKey.clear();
+          this.lastLoadedMtimeMs = -1;
+        }
+        return;
+      }
+      const st = fs.statSync(this.metadataFilePath);
+      if (!force && st.mtimeMs === this.lastLoadedMtimeMs) {
+        return;
+      }
+      const raw = JSON.parse(fs.readFileSync(this.metadataFilePath, "utf8")) as {
+        owners?: Record<string, string[] | string>;
+      };
+      this.ownersByKey.clear();
+      const mapObj =
+        raw && typeof raw === "object" && raw.owners && typeof raw.owners === "object"
+          ? raw.owners
+          : (raw as unknown as Record<string, string[] | string>);
+      if (mapObj && typeof mapObj === "object") {
+        for (const [k, v] of Object.entries(mapObj)) {
+          if (!isValidBlobKey(k)) continue;
+          const arr = Array.isArray(v) ? v : typeof v === "string" ? [v] : [];
+          const clean = arr.map((x) => String(x).trim()).filter(Boolean);
+          if (clean.length > 0) {
+            this.ownersByKey.set(k, new Set(clean));
+          }
+        }
+      }
+      this.lastLoadedMtimeMs = st.mtimeMs;
+    } catch {
+      // Ignore corrupt or concurrently replaced metadata snapshot
+    }
+  }
+
+  private flushToDisk(): void {
+    try {
+      fs.mkdirSync(this.blobsDir, { recursive: true });
+      const serializedOwners: Record<string, string[]> = {};
+      for (const [k, set] of this.ownersByKey.entries()) {
+        if (set.size > 0) {
+          serializedOwners[k] = [...set];
+        }
+      }
+      const payload = JSON.stringify({ version: 1, owners: serializedOwners }, null, 2);
+      const tmpFile = `${this.metadataFilePath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
+      fs.writeFileSync(tmpFile, payload, { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmpFile, this.metadataFilePath);
+      try {
+        this.lastLoadedMtimeMs = fs.statSync(this.metadataFilePath).mtimeMs;
+      } catch {}
+    } catch {
+      // Best-effort persistence if directory was cleaned up during shutdown
+    }
+  }
+
+  public addOwner(blobKey: string, ownerUserId: string | number): void {
+    if (!isValidBlobKey(blobKey)) return;
+    const uid = String(ownerUserId).trim();
+    if (!uid) return;
+    this.reloadFromDiskIfNeeded();
+    let set = this.ownersByKey.get(blobKey);
+    if (!set) {
+      set = new Set<string>();
+      this.ownersByKey.set(blobKey, set);
+    }
+    if (!set.has(uid)) {
+      set.add(uid);
+      this.flushToDisk();
+    }
+  }
+
+  public setExclusiveOwner(blobKey: string, ownerUserId: string | number): void {
+    if (!isValidBlobKey(blobKey)) return;
+    const uid = String(ownerUserId).trim();
+    if (!uid) return;
+    this.reloadFromDiskIfNeeded();
+    const prev = this.ownersByKey.get(blobKey);
+    if (prev && prev.size === 1 && prev.has(uid)) {
+      return;
+    }
+    this.ownersByKey.set(blobKey, new Set([uid]));
+    this.flushToDisk();
+  }
+
+  public getOwners(blobKey: string): readonly string[] {
+    if (!isValidBlobKey(blobKey)) return [];
+    this.reloadFromDiskIfNeeded();
+    const set = this.ownersByKey.get(blobKey);
+    return set ? [...set] : [];
+  }
+
+  public hasAnyOwner(blobKey: string): boolean {
+    return this.getOwners(blobKey).length > 0;
+  }
+
+  public isOwnedBy(blobKey: string, userId: string | number): boolean {
+    const uid = String(userId).trim();
+    if (!uid) return false;
+    return this.getOwners(blobKey).includes(uid);
+  }
+
+  public hasWriteConflict(blobKey: string, userId: string | number): boolean {
+    const uid = String(userId).trim();
+    const owners = this.getOwners(blobKey);
+    if (owners.length === 0) {
+      return false;
+    }
+    return !(owners.length === 1 && owners[0] === uid);
+  }
 }
 
 function buildBlobKey(sha256: string, safeBasename: string): string {
@@ -1089,6 +1552,7 @@ export class RemoteFileAndStoreBridge {
   public readonly maxUploadBytes: number;
   public readonly maxArtifactBytes: number;
   public readonly blobsDir: string | undefined;
+  public readonly blobOwnershipStore: BlobOwnershipStore | undefined;
 
   private readonly config:
     | (Pick<OpenGrokBotConfig, "dataDir" | "publicBaseUrl" | "jwtSecret"> & {
@@ -1096,10 +1560,19 @@ export class RemoteFileAndStoreBridge {
       })
     | undefined;
   private readonly customSignBlobUrl:
-    | ((blobKey: string, method: "PUT" | "GET", ttlMs?: number) => string)
+    | ((
+        blobKey: string,
+        method: "PUT" | "GET",
+        ttlMs?: number,
+        ownerUserId?: string | number,
+      ) => string)
     | undefined;
   private readonly attachmentsService: HostAttachmentsServiceLike | undefined;
   private readonly resolveAgentDir: ((agentId: string) => string | undefined) | undefined;
+  private readonly allowedStageLocalRootsForAgent:
+    | ((agentId: string) => readonly string[])
+    | undefined;
+  private resolveAgentOwnerUserId: ((agentId: string) => string | undefined) | undefined;
   private readonly resolveSkillStore: ((agentId: string) => HostSkillStoreLike | undefined) | undefined;
   private readonly defaultStoreAgentId: string;
   private readonly now: () => number;
@@ -1122,6 +1595,8 @@ export class RemoteFileAndStoreBridge {
     this.customSignBlobUrl = options.signBlobUrl;
     this.attachmentsService = options.attachmentsService;
     this.resolveAgentDir = options.resolveAgentDir;
+    this.allowedStageLocalRootsForAgent = options.allowedStageLocalRootsForAgent;
+    this.resolveAgentOwnerUserId = options.resolveAgentOwnerUserId;
     this.resolveSkillStore = options.resolveSkillStore;
     this.stagingRootDir = (options.stagingRootDir ?? DEFAULT_REMOTE_STAGING_ROOT).replace(/\/+$/, "");
     this.remoteSkillsRootDir = (
@@ -1138,43 +1613,93 @@ export class RemoteFileAndStoreBridge {
       (options.config?.dataDir ? path.join(options.config.dataDir, "blobs") : undefined);
     if (resolvedBlobsDir) {
       fs.mkdirSync(resolvedBlobsDir, { recursive: true });
+      this.blobOwnershipStore = BlobOwnershipStore.forBlobsDir(resolvedBlobsDir);
     }
     this.blobsDir = resolvedBlobsDir;
   }
 
+  public setAgentOwnerResolverIfUnset(resolver: (agentId: string) => string | undefined): void {
+    if (!this.resolveAgentOwnerUserId) {
+      this.resolveAgentOwnerUserId = resolver;
+    }
+  }
+
   /**
-   * Signs a same-origin `/blobs/<blobKey>` URL compatible with `BoxVncGatewayProxy.signBlobPresignedUrl`.
+   * Signs a same-origin `/blobs/<blobKey>` URL compatible with `HttpEdgeServer.signBlobPresignedUrl`.
    */
   public signBlobDownloadUrl(
     blobKey: string,
     ttlMs = DEFAULT_PRESIGNED_BLOB_TTL_MS,
+    ownerUserId?: string | number,
   ): { url: string; expiresAtMs: number } | undefined {
     const validKey = assertValidBlobKey(blobKey);
     const expiresAtMs = this.now() + ttlMs;
     if (this.customSignBlobUrl) {
       return {
-        url: this.customSignBlobUrl(validKey, "GET", ttlMs),
+        url: this.customSignBlobUrl(validKey, "GET", ttlMs, ownerUserId),
         expiresAtMs,
       };
     }
     if (this.config?.publicBaseUrl && this.config?.jwtSecret) {
-      const sig = crypto
-        .createHmac("sha256", this.config.jwtSecret)
-        .update(`blob:GET:${validKey}:${expiresAtMs}`)
-        .digest("base64url");
       return {
-        url: `${this.config.publicBaseUrl.replace(/\/+$/, "")}/blobs/${encodeURIComponent(validKey)}?m=GET&exp=${expiresAtMs}&sig=${sig}`,
+        url: signPresignedBlobHttpUrl({
+          publicBaseUrl: this.config.publicBaseUrl,
+          jwtSecret: this.config.jwtSecret,
+          blobKey: validKey,
+          method: "GET",
+          expiresAtMs,
+          ...(ownerUserId !== undefined ? { ownerUserId } : {}),
+        }),
         expiresAtMs,
       };
     }
     return undefined;
   }
 
+  private getAllowedStageLocalRoots(safeAgentId: string): string[] {
+    const roots: string[] = [];
+    const agentDir = this.resolveAgentDir?.(safeAgentId);
+    const resolvedDataDir = this.config?.dataDir ? path.resolve(this.config.dataDir) : undefined;
+    const resolvedScratchDir = this.config?.cursorScratchDir
+      ? path.resolve(this.config.cursorScratchDir)
+      : undefined;
+    const resolvedAgentRoot = agentDir ? path.resolve(agentDir) : undefined;
+
+    if (resolvedAgentRoot) {
+      roots.push(
+        path.resolve(resolvedAgentRoot, "attachments"),
+        path.resolve(resolvedAgentRoot, "assets"),
+      );
+    }
+    const extraRoots = this.allowedStageLocalRootsForAgent?.(safeAgentId) ?? [];
+    for (const r of extraRoots) {
+      const resolved = path.resolve(r);
+      if (
+        resolved === path.parse(resolved).root ||
+        (resolvedDataDir && resolved === resolvedDataDir) ||
+        (resolvedScratchDir && resolved === resolvedScratchDir) ||
+        (resolvedAgentRoot && resolved === resolvedAgentRoot)
+      ) {
+        throw new RemoteFileBridgeError({
+          message: `Configured stage local root "${r}" is overly broad and forbidden`,
+          bridgeCode: "REMOTE_PATH_FORBIDDEN",
+          connectCode: ConnectCode.PermissionDenied,
+          targetPath: r,
+        });
+      }
+      roots.push(resolved);
+    }
+    return roots;
+  }
+
   // ==========================================================================
   // ① Cross-Host User Attachment Upload Staging
   // ==========================================================================
 
-  private async loadStageSourceBytes(source: StageUserAttachmentSource): Promise<Buffer> {
+  private async loadStageSourceBytes(
+    source: StageUserAttachmentSource,
+    safeAgentId: string,
+  ): Promise<Buffer> {
     if (source.bytes !== undefined) {
       return Buffer.isBuffer(source.bytes)
         ? source.bytes
@@ -1197,6 +1722,20 @@ export class RemoteFileAndStoreBridge {
           targetPath: blobKey,
         });
       }
+      const agentOwner = this.resolveAgentOwnerUserId?.(safeAgentId);
+      if (
+        agentOwner !== undefined &&
+        this.blobOwnershipStore &&
+        this.blobOwnershipStore.hasAnyOwner(blobKey) &&
+        !this.blobOwnershipStore.isOwnedBy(blobKey, agentOwner)
+      ) {
+        throw new RemoteFileBridgeError({
+          message: `Blob "${blobKey}" belongs to another tenant and cannot be staged for agent "${safeAgentId}"`,
+          bridgeCode: "REMOTE_PATH_FORBIDDEN",
+          connectCode: ConnectCode.PermissionDenied,
+          targetPath: blobKey,
+        });
+      }
       const blobFilePath = path.resolve(this.blobsDir, blobKey);
       const normalizedBlobsRoot = path.resolve(this.blobsDir);
       if (!blobFilePath.startsWith(`${normalizedBlobsRoot}${path.sep}`)) {
@@ -1208,8 +1747,21 @@ export class RemoteFileAndStoreBridge {
         });
       }
       try {
-        return await fs.promises.readFile(blobFilePath);
+        const realBlobsRoot = await fs.promises.realpath(normalizedBlobsRoot);
+        const realBlobFile = await fs.promises.realpath(blobFilePath);
+        if (!realBlobFile.startsWith(`${realBlobsRoot}${path.sep}`)) {
+          throw new RemoteFileBridgeError({
+            message: `Blob "${blobKey}" symlink escape rejected`,
+            bridgeCode: "REMOTE_PATH_FORBIDDEN",
+            connectCode: ConnectCode.PermissionDenied,
+            targetPath: blobKey,
+          });
+        }
+        return await fs.promises.readFile(realBlobFile);
       } catch (err) {
+        if (err instanceof RemoteFileBridgeError) {
+          throw err;
+        }
         if (isNotFoundLikeError(err)) {
           throw new RemoteFileBridgeError({
             message: `Uploaded blob "${blobKey}" was not found on Host-A`,
@@ -1231,32 +1783,92 @@ export class RemoteFileAndStoreBridge {
           connectCode: ConnectCode.InvalidArgument,
         });
       }
+
+      // Defense-in-depth (`P0-SEC-1`): strictly confine Host-A `localPath` via `realpath`
+      // to `${resolveAgentDir(agentId)}/(attachments|assets)` (or explicit `allowedStageLocalRootsForAgent`).
+      const allowedStageRoots = this.getAllowedStageLocalRoots(safeAgentId);
+      if (allowedStageRoots.length === 0) {
+        throw new RemoteFileBridgeError({
+          message: `Host-A localPath attachment staging is forbidden without confined agent attachment roots for agent "${safeAgentId}"`,
+          bridgeCode: "REMOTE_PATH_FORBIDDEN",
+          connectCode: ConnectCode.PermissionDenied,
+          targetPath: source.localPath,
+        });
+      }
+
+      let normalizedLocal: string;
+      let parsedAgentRef: ParsedAgentMediaReference | null;
       try {
-        const stat = await fs.promises.stat(source.localPath);
-        if (!stat.isFile()) {
+        normalizedLocal = normalizeAttachmentReadPath(source.localPath);
+        parsedAgentRef = parseExplicitAgentMediaReference(
+          normalizedLocal,
+          this.config?.cursorScratchDir,
+        );
+      } catch (err) {
+        throw new RemoteFileBridgeError({
+          message: err instanceof Error ? err.message : "Invalid attachment localPath",
+          bridgeCode: "REMOTE_PATH_FORBIDDEN",
+          connectCode: ConnectCode.PermissionDenied,
+          targetPath: source.localPath,
+          cause: err,
+        });
+      }
+
+      if (parsedAgentRef) {
+        if (parsedAgentRef.agentId !== safeAgentId) {
           throw new RemoteFileBridgeError({
-            message: `Attachment localPath is not a regular file: "${source.localPath}"`,
-            bridgeCode: "LOCAL_SOURCE_NOT_FOUND",
-            connectCode: ConnectCode.InvalidArgument,
+            message: `Cross-agent localPath staging denied: path references agent "${parsedAgentRef.agentId}", expected "${safeAgentId}"`,
+            bridgeCode: "REMOTE_PATH_FORBIDDEN",
+            connectCode: ConnectCode.PermissionDenied,
             targetPath: source.localPath,
           });
         }
-        return await fs.promises.readFile(source.localPath);
-      } catch (err) {
-        if (err instanceof RemoteFileBridgeError) {
-          throw err;
-        }
-        if (isNotFoundLikeError(err)) {
+        if (
+          !parsedAgentRef.subDir ||
+          !ALLOWED_AGENT_MEDIA_SUBDIRS.has(parsedAgentRef.subDir) ||
+          parsedAgentRef.relSegments.length === 0
+        ) {
           throw new RemoteFileBridgeError({
-            message: `Local attachment file not found on Host-A: "${source.localPath}"`,
-            bridgeCode: "LOCAL_SOURCE_NOT_FOUND",
-            connectCode: ConnectCode.NotFound,
+            message: `Host-A localPath must reside inside agent attachments/ or assets/: "${source.localPath}"`,
+            bridgeCode: "REMOTE_PATH_FORBIDDEN",
+            connectCode: ConnectCode.PermissionDenied,
+            targetPath: source.localPath,
+          });
+        }
+      }
+
+      const candidateLocal = resolveHostPathForAttachmentRead(
+        normalizedLocal,
+        this.config?.cursorScratchDir,
+        this.resolveAgentDir,
+      );
+
+      let verified: Awaited<ReturnType<typeof verifyRealpathStrictlyUnderRoots>>;
+      try {
+        verified = await verifyRealpathStrictlyUnderRoots(candidateLocal, allowedStageRoots);
+      } catch (err) {
+        if (err instanceof ConnectRpcError && err.code === ConnectCode.PermissionDenied) {
+          throw new RemoteFileBridgeError({
+            message: err.message,
+            bridgeCode: "REMOTE_PATH_FORBIDDEN",
+            connectCode: ConnectCode.PermissionDenied,
             targetPath: source.localPath,
             cause: err,
           });
         }
         throw err;
       }
+
+      if (verified.status === "not-found") {
+        throw new RemoteFileBridgeError({
+          message: `Local attachment file not found on Host-A: "${source.localPath}"`,
+          bridgeCode: "LOCAL_SOURCE_NOT_FOUND",
+          connectCode: ConnectCode.NotFound,
+          targetPath: source.localPath,
+        });
+      }
+
+      return await fs.promises.readFile(verified.realPath);
     }
 
     throw new RemoteFileBridgeError({
@@ -1310,7 +1922,7 @@ export class RemoteFileAndStoreBridge {
       });
     }
 
-    const payload = await this.loadStageSourceBytes(input);
+    const payload = await this.loadStageSourceBytes(input, safeAgentId);
     const maxBytes = input.maxBytes ?? this.maxUploadBytes;
     if (payload.byteLength > maxBytes) {
       throw new RemoteFileBridgeError({
@@ -1497,6 +2109,11 @@ export class RemoteFileAndStoreBridge {
       ingestedPath = ingestRes.absolutePath;
     }
 
+    const effectiveOwnerUserId =
+      input.ownerUserId !== undefined
+        ? String(input.ownerUserId).trim()
+        : this.resolveAgentOwnerUserId?.(safeAgentId);
+
     let blobKey: string | undefined;
     let blobPath: string | undefined;
     if (this.blobsDir) {
@@ -1509,10 +2126,15 @@ export class RemoteFileAndStoreBridge {
         await fs.promises.writeFile(tmpPath, downloaded);
         await fs.promises.rename(tmpPath, blobPath);
       }
+      if (effectiveOwnerUserId) {
+        this.blobOwnershipStore?.addOwner(blobKey, effectiveOwnerUserId);
+      }
     }
 
     const presignTtlMs = input.presignTtlMs ?? DEFAULT_PRESIGNED_BLOB_TTL_MS;
-    const signed = blobKey ? this.signBlobDownloadUrl(blobKey, presignTtlMs) : undefined;
+    const signed = blobKey
+      ? this.signBlobDownloadUrl(blobKey, presignTtlMs, effectiveOwnerUserId)
+      : undefined;
 
     const record: CachedArtifactRecord = {
       agentId: safeAgentId,
@@ -1612,26 +2234,47 @@ export class RemoteFileAndStoreBridge {
     fallbackLocalIngest?: (agentDir: string, sourcePath: string) => Promise<{ absolutePath: string }>;
   }): (sourcePath: string) => Promise<string> {
     const ctx = options.ctx ?? {};
+    const confinedLocalRoots = [
+      path.resolve(options.agentDir, "attachments"),
+      path.resolve(options.agentDir, "assets"),
+    ];
     return async (sourcePath: string): Promise<string> => {
-      if (typeof sourcePath === "string" && sourcePath.length > 0 && fs.existsSync(sourcePath)) {
-        if (options.fallbackLocalIngest) {
-          const res = await options.fallbackLocalIngest(options.agentDir, sourcePath);
-          return res.absolutePath;
-        }
-        if (this.attachmentsService?.ingest) {
-          const res = await this.attachmentsService.ingest(options.agentDir, sourcePath);
-          return res.absolutePath;
-        }
-        const bytes = await fs.promises.readFile(sourcePath);
-        if (this.attachmentsService) {
-          const res = await this.attachmentsService.ingestBytes(
-            options.agentDir,
-            sanitizeAttachmentBasename(sourcePath),
-            bytes,
+      if (typeof sourcePath === "string" && sourcePath.length > 0) {
+        const normLocal = normalizeAttachmentReadPath(sourcePath);
+        const candidateLocal = resolveHostPathForAttachmentRead(
+          normLocal,
+          this.config?.cursorScratchDir,
+          (id) => (id === options.agentId ? options.agentDir : this.resolveAgentDir?.(id)),
+        );
+        const isUnderAgentMedia = confinedLocalRoots.some((root) =>
+          candidateLocal.startsWith(`${root}${path.sep}`),
+        );
+        if (isUnderAgentMedia) {
+          const verified = await verifyRealpathStrictlyUnderRoots(
+            candidateLocal,
+            confinedLocalRoots,
           );
-          return res.absolutePath;
+          if (verified.status === "ok") {
+            if (options.fallbackLocalIngest) {
+              const res = await options.fallbackLocalIngest(options.agentDir, verified.realPath);
+              return res.absolutePath;
+            }
+            if (this.attachmentsService?.ingest) {
+              const res = await this.attachmentsService.ingest(options.agentDir, verified.realPath);
+              return res.absolutePath;
+            }
+            const bytes = await fs.promises.readFile(verified.realPath);
+            if (this.attachmentsService) {
+              const res = await this.attachmentsService.ingestBytes(
+                options.agentDir,
+                sanitizeAttachmentBasename(verified.realPath),
+                bytes,
+              );
+              return res.absolutePath;
+            }
+            return verified.realPath;
+          }
         }
-        return sourcePath;
       }
 
       const pulled = await this.pullRemoteArtifact(ctx, {
@@ -1646,17 +2289,95 @@ export class RemoteFileAndStoreBridge {
 
   /**
    * Implements `GrokBotService/ResolveGrokBotAttachmentReads`: resolves already-pulled artifacts,
-   * Host-A local attachment files, or on-demand remote sandbox paths into signed `/blobs/<key>` URLs.
+   * strictly confined Host-A `${agentDir}/(attachments|assets)` files (`realpath`-verified), or
+   * on-demand remote sandbox paths into signed `/blobs/<key>` URLs.
    */
   public async resolveAttachmentReads(
-    req: { agentId: string; sessionId?: string; paths: readonly string[] },
+    req: {
+      agentId: string;
+      sessionId?: string;
+      paths: readonly string[];
+      ownerUserId?: string | number;
+    },
     ctx: SandContext = {},
   ): Promise<{ reads: GrokBotAttachmentReadDescriptor[] }> {
     const safeAgentId = assertSafePosixSegment(req.agentId, "agentId");
+    const effectiveOwnerUserId =
+      req.ownerUserId !== undefined
+        ? String(req.ownerUserId).trim()
+        : this.resolveAgentOwnerUserId?.(safeAgentId);
+    const resolvedAgentDir = this.resolveAgentDir?.(safeAgentId);
+    const allowedLocalRoots = resolvedAgentDir
+      ? [
+          path.resolve(resolvedAgentDir, "attachments"),
+          path.resolve(resolvedAgentDir, "assets"),
+        ]
+      : [];
+    const forbiddenHostControlRoots = [
+      ...(this.config?.dataDir ? [path.resolve(this.config.dataDir)] : []),
+      ...(this.config?.cursorScratchDir ? [path.resolve(this.config.cursorScratchDir)] : []),
+      ...(resolvedAgentDir ? [path.resolve(resolvedAgentDir)] : []),
+      ...(this.blobsDir ? [path.resolve(this.blobsDir)] : []),
+    ];
+
     const reads: GrokBotAttachmentReadDescriptor[] = [];
 
     for (const rawPath of req.paths ?? []) {
       const normPath = normalizeAttachmentReadPath(rawPath);
+      if (HAS_CONTROL_CHAR_REGEX.test(normPath)) {
+        throw ConnectRpcError.permissionDenied(`Attachment path "${rawPath}" contains control characters`);
+      }
+
+      const posixNorm = normPath.replace(/\\/g, "/");
+      for (const forbiddenPrefix of SENSITIVE_FORBIDDEN_BOX_PREFIXES) {
+        if (posixNorm === forbiddenPrefix || posixNorm.startsWith(`${forbiddenPrefix}/`)) {
+          throw ConnectRpcError.permissionDenied(
+            `Forbidden sensitive system path "${rawPath}" rejected`,
+          );
+        }
+      }
+
+      // 1. Strict `/agents/<pathAgentId>/(attachments|assets)/<rel>` enforcement (`P0-SEC-2`)
+      const parsedAgentRef = parseExplicitAgentMediaReference(
+        normPath,
+        this.config?.cursorScratchDir,
+      );
+      if (parsedAgentRef) {
+        if (parsedAgentRef.agentId !== safeAgentId) {
+          throw ConnectRpcError.permissionDenied(
+            `Cross-agent attachment read denied: "${rawPath}" belongs to "${parsedAgentRef.agentId}", expected "${safeAgentId}"`,
+          );
+        }
+        if (
+          !parsedAgentRef.subDir ||
+          !ALLOWED_AGENT_MEDIA_SUBDIRS.has(parsedAgentRef.subDir) ||
+          parsedAgentRef.relSegments.length === 0
+        ) {
+          throw ConnectRpcError.permissionDenied(
+            `Attachment read outside agent (attachments|assets) is forbidden: "${rawPath}"`,
+          );
+        }
+      }
+
+      const localCandidate = resolveHostPathForAttachmentRead(
+        normPath,
+        this.config?.cursorScratchDir,
+        this.resolveAgentDir,
+      );
+
+      const isUnderAllowedAgentMedia = allowedLocalRoots.some((root) =>
+        localCandidate.startsWith(`${root}${path.sep}`),
+      );
+      const isInsideHostControlRoot = forbiddenHostControlRoots.some(
+        (root) => localCandidate === root || localCandidate.startsWith(`${root}${path.sep}`),
+      );
+      if (isInsideHostControlRoot && !isUnderAllowedAgentMedia) {
+        throw ConnectRpcError.permissionDenied(
+          `Host-A control-plane path "${rawPath}" is forbidden for attachment reads`,
+        );
+      }
+
+      // 2. Check `pulledArtifactsIndex` cache AFTER authorization & cross-agent confinement checks
       const cached =
         this.pulledArtifactsIndex.get(`${safeAgentId}\0${rawPath}`) ??
         this.pulledArtifactsIndex.get(`${safeAgentId}\0${normPath}`) ??
@@ -1664,7 +2385,19 @@ export class RemoteFileAndStoreBridge {
           ? this.pulledArtifactsIndex.get(`${safeAgentId}\0${normPath}`)
           : undefined);
       if (cached && cached.blobKey) {
-        const signed = this.signBlobDownloadUrl(cached.blobKey);
+        // If `rawPath` is a local ingested path inside `allowedLocalRoots` that still exists on disk,
+        // verify it hasn't been replaced with a malicious symlink
+        if (isUnderAllowedAgentMedia) {
+          await verifyRealpathStrictlyUnderRoots(localCandidate, allowedLocalRoots);
+        }
+        if (effectiveOwnerUserId) {
+          this.blobOwnershipStore?.addOwner(cached.blobKey, effectiveOwnerUserId);
+        }
+        const signed = this.signBlobDownloadUrl(
+          cached.blobKey,
+          DEFAULT_PRESIGNED_BLOB_TTL_MS,
+          effectiveOwnerUserId,
+        );
         reads.push({
           path: rawPath,
           outcome: signed ? AttachmentReadOutcome.STORE : AttachmentReadOutcome.NO_STORAGE,
@@ -1677,36 +2410,33 @@ export class RemoteFileAndStoreBridge {
         continue;
       }
 
-      // Check Host-A local attachment storage (including `/home/box/agent-data/agents/...` aliases)
-      const resolvedAgentDir = this.resolveAgentDir?.(safeAgentId);
-      const localCandidate = resolveHostPathForAttachmentRead(
-        normPath,
-        this.config?.cursorScratchDir,
-      );
-      const allowedLocalRoots = [
-        ...(this.config?.dataDir ? [path.resolve(this.config.dataDir)] : []),
-        ...(this.config?.cursorScratchDir ? [path.resolve(this.config.cursorScratchDir)] : []),
-        ...(resolvedAgentDir ? [path.resolve(resolvedAgentDir)] : []),
-      ];
-      const isAllowedLocal =
-        allowedLocalRoots.length > 0 &&
-        allowedLocalRoots.some(
-          (root) => localCandidate === root || localCandidate.startsWith(`${root}${path.sep}`),
-        );
-      if (isAllowedLocal && this.blobsDir && fs.existsSync(localCandidate)) {
-        const st = await fs.promises.stat(localCandidate);
-        if (st.isFile() && st.size > 0) {
-          const bytes = await fs.promises.readFile(localCandidate);
+      // 3. Confined Host-A local attachment read (`${agentDir}/attachments` or `${agentDir}/assets` ONLY + `realpath`)
+      if (parsedAgentRef !== null || isUnderAllowedAgentMedia) {
+        if (allowedLocalRoots.length === 0) {
+          throw ConnectRpcError.permissionDenied(
+            `No allowed local attachment root configured for agent "${safeAgentId}"`,
+          );
+        }
+        const verified = await verifyRealpathStrictlyUnderRoots(localCandidate, allowedLocalRoots);
+        if (verified.status === "ok" && verified.sizeBytes > 0 && this.blobsDir) {
+          const bytes = await fs.promises.readFile(verified.realPath);
           const digest = sha256Hex(bytes);
-          const safeBase = sanitizeAttachmentBasename(path.basename(localCandidate));
+          const safeBase = sanitizeAttachmentBasename(path.basename(verified.realPath));
           const blobKey = `att-${digest.slice(0, 24)}-${safeBase}`.slice(0, 120);
           fs.mkdirSync(this.blobsDir, { recursive: true });
           const dstBlob = path.join(this.blobsDir, blobKey);
           if (!fs.existsSync(dstBlob)) {
             await fs.promises.writeFile(dstBlob, bytes);
           }
+          if (effectiveOwnerUserId) {
+            this.blobOwnershipStore?.addOwner(blobKey, effectiveOwnerUserId);
+          }
           const mimeType = inferMimeType(safeBase, bytes);
-          const signed = this.signBlobDownloadUrl(blobKey);
+          const signed = this.signBlobDownloadUrl(
+            blobKey,
+            DEFAULT_PRESIGNED_BLOB_TTL_MS,
+            effectiveOwnerUserId,
+          );
           reads.push({
             path: rawPath,
             outcome: signed ? AttachmentReadOutcome.STORE : AttachmentReadOutcome.NO_STORAGE,
@@ -1718,23 +2448,25 @@ export class RemoteFileAndStoreBridge {
           });
           continue;
         }
+        reads.push({
+          path: rawPath,
+          outcome: AttachmentReadOutcome.NOT_IN_STORE,
+          url: "",
+          expiresAtMs: 0,
+          contentType: "",
+          sizeBytes: 0,
+          etag: "",
+        });
+        continue;
       }
 
-      const isBoxAgentMediaAlias =
-        normPath.startsWith(`${SAND_BOX_MODEL_VISIBLE_DATA_ROOT}/agents/`) ||
-        normPath.startsWith(`${SAND_BOX_DATA_ROOT}/agents/`);
-
-      // If missing on Host-A and box is available, try pulling on demand from remote sandbox
-      if (
-        normPath.startsWith("/") &&
-        !isBoxAgentMediaAlias &&
-        !fs.existsSync(localCandidate) &&
-        (await this.fileBox.isAvailable(safeAgentId))
-      ) {
+      // 4. Remote sandbox artifact path candidate (never reads Host-A local filesystem)
+      if (normPath.startsWith("/") && (await this.fileBox.isAvailable(safeAgentId))) {
         try {
           const pulled = await this.pullRemoteArtifact(ctx, {
             agentId: safeAgentId,
             remotePath: normPath,
+            ...(effectiveOwnerUserId ? { ownerUserId: effectiveOwnerUserId } : {}),
           });
           reads.push({
             ...pulled.attachmentRead,

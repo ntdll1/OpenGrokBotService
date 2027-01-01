@@ -7,8 +7,13 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 
 import {
+  BlobOwnershipStore,
+  SYSTEM_BLOB_OWNER,
   inferMimeType,
+  isValidBlobKey,
   sha256Hex,
+  signPresignedBlobHttpUrl,
+  verifyPresignedBlobQuery,
 } from "../box/remote-file-and-store-bridge.ts";
 import {
   WorkerAccessError,
@@ -1298,6 +1303,7 @@ export class HttpEdgeServer {
   private readonly dispatcher: ConnectRpcDispatcher;
   private readonly boxProxy: BoxVncGatewayProxyHandler;
   private readonly blobsDir: string;
+  private readonly blobOwners: BlobOwnershipStore;
   private readonly blobMetaCache = new Map<
     string,
     { mtimeMs: number; size: number; contentType: string; etag: string }
@@ -1329,6 +1335,7 @@ export class HttpEdgeServer {
     this.maxTraceEntries = options.maxTraceEntries ?? 1000;
     this.blobsDir = path.join(options.config.dataDir, "blobs");
     fs.mkdirSync(this.blobsDir, { recursive: true });
+    this.blobOwners = BlobOwnershipStore.forBlobsDir(this.blobsDir);
 
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -1383,32 +1390,34 @@ export class HttpEdgeServer {
     this.recordRawTrace(req.method ?? "GET", req.url ?? "/", res.statusCode);
   }
 
-  public signBlobPresignedUrl(rawKey: string, method: "PUT" | "GET", ttlMs = 900_000): string {
+  public signBlobPresignedUrl(
+    rawKey: string,
+    method: "PUT" | "GET",
+    ttlMs = 900_000,
+    ownerUserId?: string | number,
+  ): string {
     const exp = Date.now() + ttlMs;
-    const sig = crypto
-      .createHmac("sha256", this.config.jwtSecret)
-      .update(`blob:${method}:${rawKey}:${exp}`)
-      .digest("base64url");
-    return `${this.config.publicBaseUrl}/blobs/${encodeURIComponent(rawKey)}?m=${method}&exp=${exp}&sig=${sig}`;
+    return signPresignedBlobHttpUrl({
+      publicBaseUrl: this.config.publicBaseUrl,
+      jwtSecret: this.config.jwtSecret,
+      blobKey: rawKey,
+      method,
+      expiresAtMs: exp,
+      ...(ownerUserId !== undefined ? { ownerUserId } : {}),
+    });
   }
 
-  private verifyBlobPresignedQuery(reqUrl: string, rawKey: string, effectiveMethod: "PUT" | "GET"): boolean {
-    const qIndex = reqUrl.indexOf("?");
-    if (qIndex === -1) return false;
-    const params = new URLSearchParams(reqUrl.slice(qIndex + 1));
-    const m = params.get("m");
-    const expRaw = params.get("exp");
-    const sig = params.get("sig");
-    if (m !== effectiveMethod || !expRaw || !sig) return false;
-    const exp = Number.parseInt(expRaw, 10);
-    if (!Number.isFinite(exp) || exp < Date.now()) return false;
-    const expected = crypto
-      .createHmac("sha256", this.config.jwtSecret)
-      .update(`blob:${effectiveMethod}:${rawKey}:${exp}`)
-      .digest("base64url");
-    const a = Buffer.from(sig);
-    const b = Buffer.from(expected);
-    return a.length === b.length && crypto.timingSafeEqual(a, b);
+  private verifyBlobPresignedQuery(
+    reqUrl: string,
+    rawKey: string,
+    effectiveMethod: "PUT" | "GET",
+  ): { valid: boolean; signedOwnerUserId?: string } {
+    return verifyPresignedBlobQuery({
+      reqUrl,
+      jwtSecret: this.config.jwtSecret,
+      rawKey,
+      effectiveMethod,
+    });
   }
 
   private async handleBlobRequest(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
@@ -1417,8 +1426,28 @@ export class HttpEdgeServer {
     if (!pathname.startsWith("/blobs/")) {
       return false;
     }
-    const rawKey = decodeURIComponent(pathname.slice("/blobs/".length));
-    if (!/^[A-Za-z0-9._-]{1,128}$/.test(rawKey) || rawKey.includes("..")) {
+    const rawEncodedKey = pathname.slice("/blobs/".length);
+    let rawKey: string;
+    try {
+      rawKey = decodeURIComponent(rawEncodedKey);
+    } catch {
+      res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "invalid_blob_key" }));
+      return true;
+    }
+
+    // Explicitly block leading-dot metadata files (e.g. `.blob-owners.json`) and traversal with 403 Forbidden
+    if (
+      rawKey.startsWith(".") ||
+      rawKey.includes("..") ||
+      rawEncodedKey.toLowerCase().includes("%2e%2e")
+    ) {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "forbidden_blob_key" }));
+      return true;
+    }
+
+    if (!isValidBlobKey(rawKey)) {
       res.writeHead(400, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "invalid_blob_key" }));
       return true;
@@ -1430,15 +1459,51 @@ export class HttpEdgeServer {
       return false;
     }
 
-    const hasBearer = this.auth.authenticateRequest(req) !== null;
-    const hasPresigned = this.verifyBlobPresignedQuery(rawUrl, rawKey, effectiveMethod);
-    if (!hasBearer && !hasPresigned) {
+    const bearerPrincipal = this.auth.authenticateRequest(req);
+    const presigned = this.verifyBlobPresignedQuery(rawUrl, rawKey, effectiveMethod);
+    if (!bearerPrincipal && !presigned.valid) {
       res.writeHead(401, { "Content-Type": "application/json; charset=utf-8" });
       res.end(JSON.stringify({ error: "unauthorized_blob_access" }));
       return true;
     }
 
-    const filePath = path.join(this.blobsDir, rawKey);
+    const filePath = path.resolve(this.blobsDir, rawKey);
+    if (!filePath.startsWith(`${path.resolve(this.blobsDir)}${path.sep}`)) {
+      res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify({ error: "forbidden_blob_key" }));
+      return true;
+    }
+
+    // Enforce tenant ownership RBAC (`P2-SEC-1`) when accessed directly via `Authorization: Bearer <jwt>`
+    // without a valid HMAC presigned URL.
+    if (!presigned.valid && bearerPrincipal) {
+      const callerUserId = String(bearerPrincipal.userId);
+      const isManagedNamespace =
+        rawKey.startsWith("att-") || rawKey.startsWith("upl-") || rawKey.startsWith("chk-");
+      if (req.method === "PUT") {
+        if (
+          rawKey.startsWith("att-") ||
+          this.blobOwners.hasWriteConflict(rawKey, callerUserId) ||
+          (!this.blobOwners.hasAnyOwner(rawKey) && fs.existsSync(filePath))
+        ) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "forbidden_blob_tenant_mismatch" }));
+          return true;
+        }
+      } else {
+        if (this.blobOwners.hasAnyOwner(rawKey)) {
+          if (!this.blobOwners.isOwnedBy(rawKey, callerUserId)) {
+            res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "forbidden_blob_tenant_mismatch" }));
+            return true;
+          }
+        } else if (isManagedNamespace) {
+          res.writeHead(403, { "Content-Type": "application/json; charset=utf-8" });
+          res.end(JSON.stringify({ error: "forbidden_blob_unowned_artifact" }));
+          return true;
+        }
+      }
+    }
 
     if (req.method === "PUT") {
       const chunks: Buffer[] = [];
@@ -1455,6 +1520,15 @@ export class HttpEdgeServer {
       }
       const fullBuf = Buffer.concat(chunks);
       await fs.promises.writeFile(filePath, fullBuf);
+      if (presigned.valid) {
+        if (presigned.signedOwnerUserId) {
+          this.blobOwners.setExclusiveOwner(rawKey, presigned.signedOwnerUserId);
+        } else if (!this.blobOwners.hasAnyOwner(rawKey)) {
+          this.blobOwners.setExclusiveOwner(rawKey, SYSTEM_BLOB_OWNER);
+        }
+      } else if (bearerPrincipal) {
+        this.blobOwners.setExclusiveOwner(rawKey, String(bearerPrincipal.userId));
+      }
       const st = await fs.promises.stat(filePath);
       const etag = `"${sha256Hex(fullBuf)}"`;
       this.blobMetaCache.set(rawKey, {

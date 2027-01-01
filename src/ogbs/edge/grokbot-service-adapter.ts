@@ -8,16 +8,25 @@ import type { AnyMessage, PartialMessage } from "@bufbuild/protobuf";
 
 import type { OpenGrokBotConfig } from "../config.ts";
 import {
+  ALLOWED_AGENT_MEDIA_SUBDIRS,
   AttachmentReadOutcome,
+  BlobOwnershipStore,
   DEFAULT_MAX_BRIDGE_FILE_BYTES,
   DEFAULT_PRESIGNED_BLOB_TTL_MS,
   RemoteFileAndStoreBridge,
+  SENSITIVE_FORBIDDEN_BOX_PREFIXES,
+  assertValidBlobKey,
+  extractBlobKeyFromUrl,
   inferMimeType,
   normalizeAttachmentReadPath,
+  parseExplicitAgentMediaReference,
   resolveConfinedAgentStorePath,
   resolveHostPathForAttachmentRead,
   sanitizeAttachmentBasename,
   sha256Hex,
+  signPresignedBlobHttpUrl,
+  verifyPresignedBlobQuery,
+  verifyRealpathStrictlyUnderRoots,
   type GrokBotAttachmentReadDescriptor,
   type HostAttachmentsServiceLike,
   type IInspectableRemoteFileBox,
@@ -395,6 +404,7 @@ export interface PersistedUserControlState {
     }
   >;
   sendAcceptances?: Record<string, PersistedSendAcceptanceRecord>;
+  agentOwners?: Record<string, string>;
   updatedAtMs: number;
 }
 
@@ -445,7 +455,10 @@ export class GrokBotServiceAdapter {
   private readonly stateFilePath: string;
   private state: PersistedUserControlState;
   private readonly userComputerHeartbeatMs: number;
+  private readonly blobsDir: string;
+  private readonly blobOwnership: BlobOwnershipStore;
 
+  private readonly agentOwners = new Map<string, string>();
   private readonly acceptedSends = new Map<string, PersistedSendAcceptanceRecord>();
   private readonly inFlightAcceptances = new Map<string, Promise<PersistedSendAcceptanceRecord>>();
   private readonly activeTurnsByAgent = new Map<string, ActiveTurnTracker>();
@@ -458,6 +471,7 @@ export class GrokBotServiceAdapter {
     {
       uploadToken: string;
       blobKey: string;
+      ownerUserId: string;
       agentId: string;
       fileName: string;
       expectedSizeBytes: number;
@@ -468,6 +482,8 @@ export class GrokBotServiceAdapter {
     string,
     {
       blobKey: string;
+      ownerUserId: string;
+      agentId: string;
       fileName: string;
       sizeBytes: number;
       contentType: string;
@@ -480,6 +496,13 @@ export class GrokBotServiceAdapter {
     fs.mkdirSync(deps.config.dataDir, { recursive: true });
     this.stateFilePath = path.join(deps.config.dataDir, "control-plane-state.json");
     this.state = this.loadOrInitState();
+    if (this.state.agentOwners) {
+      for (const [aid, uid] of Object.entries(this.state.agentOwners)) {
+        if (typeof aid === "string" && aid.length > 0 && typeof uid === "string" && uid.length > 0) {
+          this.agentOwners.set(aid, uid);
+        }
+      }
+    }
     if (this.state.sendAcceptances) {
       for (const [k, rec] of Object.entries(this.state.sendAcceptances)) {
         if (rec && typeof rec.agentId === "string" && typeof rec.messageId === "string") {
@@ -490,6 +513,9 @@ export class GrokBotServiceAdapter {
 
     if (deps.fileBridge) {
       this.fileBridge = deps.fileBridge;
+      this.fileBridge.setAgentOwnerResolverIfUnset((agentId: string) =>
+        this.getBoundOwnerForAgent(agentId),
+      );
     } else if (deps.workerPool?.isEnabled()) {
       const foreverBoxApi = (deps.host.extensions as any)?.api?.("forever-box") as
         | Partial<OpenForeverBoxServiceApi>
@@ -504,6 +530,7 @@ export class GrokBotServiceAdapter {
           config: deps.config,
           attachmentsService: attachmentsApi,
           resolveAgentDir: (agentId: string) => this.resolveHostAgentDir(agentId),
+          resolveAgentOwnerUserId: (agentId: string) => this.getBoundOwnerForAgent(agentId),
           resolveSkillStore: (agentId: string) => {
             const tm = deps.host.sandHost.transcript as any;
             const live =
@@ -514,6 +541,10 @@ export class GrokBotServiceAdapter {
         });
       }
     }
+
+    this.blobsDir = this.fileBridge?.blobsDir ?? path.join(deps.config.dataDir, "blobs");
+    fs.mkdirSync(this.blobsDir, { recursive: true });
+    this.blobOwnership = BlobOwnershipStore.forBlobsDir(this.blobsDir);
 
     // 1. Heal any stranded `streaming: true` / `isStreaming: true` / pending `tool-call` entries from prior crashes
     this.recoverStrandedEntriesOnStartup();
@@ -553,14 +584,19 @@ export class GrokBotServiceAdapter {
     blobKey: string,
     method: "PUT" | "GET",
     ttlMs = DEFAULT_PRESIGNED_BLOB_TTL_MS,
+    ownerUserId?: string | number,
   ): { url: string; expiresAtMs: number; ttlMs: number } {
     const expiresAtMs = Date.now() + ttlMs;
-    const sig = crypto
-      .createHmac("sha256", this.deps.config.jwtSecret)
-      .update(`blob:${method}:${blobKey}:${expiresAtMs}`)
-      .digest("base64url");
+    const url = signPresignedBlobHttpUrl({
+      publicBaseUrl: this.deps.config.publicBaseUrl,
+      jwtSecret: this.deps.config.jwtSecret,
+      blobKey,
+      method,
+      expiresAtMs,
+      ...(ownerUserId !== undefined ? { ownerUserId } : {}),
+    });
     return {
-      url: `${this.deps.config.publicBaseUrl.replace(/\/+$/, "")}/blobs/${encodeURIComponent(blobKey)}?m=${method}&exp=${expiresAtMs}&sig=${sig}`,
+      url,
       expiresAtMs,
       ttlMs,
     };
@@ -586,32 +622,82 @@ export class GrokBotServiceAdapter {
     throw err;
   }
 
+  private getBoundOwnerForAgent(agentId: string): string | undefined {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    return this.deps.workerPool?.getBoundUserForAgent(trimmed) ?? this.agentOwners.get(trimmed);
+  }
+
+  private recordAgentOwner(agentId: string, userId: number | string): void {
+    const trimmed = agentId.trim();
+    const canonicalUser = String(userId).trim();
+    if (!trimmed || !canonicalUser) {
+      return;
+    }
+    const prev = this.agentOwners.get(trimmed);
+    this.agentOwners.set(trimmed, canonicalUser);
+    if (prev !== canonicalUser) {
+      this.state.agentOwners = Object.fromEntries(this.agentOwners.entries());
+      this.saveState();
+    }
+    this.deps.workerPool?.bindAgentToUser(trimmed, canonicalUser);
+  }
+
   /**
-   * Enforces tenant ownership on `agentId`, binds `agentId -> principal.userId` in `WorkerPoolRegistry`,
-   * and idempotently assigns an exclusive worker for `principal.userId` when `workerPool.isEnabled()`.
+   * Unconditionally enforces tenant ownership on `agentId` across both single-host and multi-worker
+   * modes, binds `agentId -> principal.userId`, and idempotently assigns an exclusive worker when
+   * `workerPool.isEnabled()`.
    */
   private ensurePrincipalWorkerForAgent(
     agentId: string | undefined,
     principal: AuthenticatedPrincipal,
-    options?: { isCreate?: boolean },
+    options?: {
+      isCreate?: boolean;
+      allowSyntheticStoreAgent?: boolean;
+      requireRegisteredOrOwned?: boolean;
+    },
   ): WorkerEndpoint | undefined {
+    const trimmedAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    const callerUserId = String(principal.userId);
+    const defaultOwnerId = String(this.deps.auth.getDefaultOwnerProfile().userId);
+
+    if (trimmedAgentId.length > 0) {
+      const existingOwner = this.getBoundOwnerForAgent(trimmedAgentId);
+      if (existingOwner !== undefined && existingOwner !== callerUserId && !options?.isCreate) {
+        throw ConnectRpcError.permissionDenied(
+          `Agent "${trimmedAgentId}" is bound to another user`,
+        );
+      }
+
+      if (options?.isCreate || options?.allowSyntheticStoreAgent) {
+        this.recordAgentOwner(trimmedAgentId, callerUserId);
+      } else if (existingOwner === undefined) {
+        if (callerUserId !== defaultOwnerId) {
+          throw ConnectRpcError.permissionDenied(
+            `Agent "${trimmedAgentId}" is not owned by user "${callerUserId}"`,
+          );
+        }
+        const tm = this.deps.host.sandHost.transcript as any;
+        const existsInStore = Boolean(tm?.sessionStore?.agentExists?.(trimmedAgentId));
+        if (options?.requireRegisteredOrOwned && !existsInStore) {
+          throw ConnectRpcError.permissionDenied(
+            `Agent "${trimmedAgentId}" is not registered to current user`,
+          );
+        }
+        if (existsInStore) {
+          this.recordAgentOwner(trimmedAgentId, callerUserId);
+        }
+      }
+    }
+
     const pool = this.deps.workerPool;
     if (!pool || !pool.isEnabled()) {
       return undefined;
     }
-    const trimmedAgentId = typeof agentId === "string" ? agentId.trim() : "";
     try {
       if (trimmedAgentId.length > 0) {
-        const existingOwner = pool.getBoundUserForAgent(trimmedAgentId);
-        if (
-          existingOwner !== undefined &&
-          existingOwner !== String(principal.userId) &&
-          !options?.isCreate
-        ) {
-          throw ConnectRpcError.permissionDenied(
-            `Agent "${trimmedAgentId}" is bound to another user`,
-          );
-        }
         return pool.assignWorkerForUser(principal.userId, trimmedAgentId);
       }
       return pool.assignWorkerForUser(principal.userId);
@@ -634,7 +720,9 @@ export class GrokBotServiceAdapter {
       return trimmed;
     }
     const syntheticId = `store-user-${principal.userId}`;
-    this.ensurePrincipalWorkerForAgent(syntheticId, principal);
+    this.ensurePrincipalWorkerForAgent(syntheticId, principal, {
+      allowSyntheticStoreAgent: true,
+    });
     return syntheticId;
   }
 
@@ -668,6 +756,10 @@ export class GrokBotServiceAdapter {
             typeof parsed.sendAcceptances === "object" && parsed.sendAcceptances !== null
               ? parsed.sendAcceptances
               : {},
+          agentOwners:
+            typeof parsed.agentOwners === "object" && parsed.agentOwners !== null
+              ? parsed.agentOwners
+              : {},
           updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : Date.now(),
         };
       } catch {
@@ -690,6 +782,7 @@ export class GrokBotServiceAdapter {
       mcpSettings: { servers: [], customInstructionsByName: {} },
       machines: {},
       sendAcceptances: {},
+      agentOwners: {},
       updatedAtMs: now,
     };
   }
@@ -2362,7 +2455,10 @@ export class GrokBotServiceAdapter {
       const agentId = String(created.agent.id);
       this.ensurePrincipalWorkerForAgent(agentId, principal, { isCreate: true });
       let promotedMain = false;
-      if (!this.state.mainAgentId) {
+      if (
+        !this.state.mainAgentId &&
+        String(principal.userId) === String(this.deps.auth.getDefaultOwnerProfile().userId)
+      ) {
         this.state.mainAgentId = agentId;
         this.saveState();
         promotedMain = true;
@@ -2419,14 +2515,20 @@ export class GrokBotServiceAdapter {
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("DeleteGrokBotAgent requires id");
       }
-      if (this.deps.workerPool?.isEnabled()) {
-        const owner = this.deps.workerPool.getBoundUserForAgent(agentId);
-        if (owner !== undefined && owner !== String(principal.userId)) {
-          throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is bound to another user`);
-        }
+      const owner = this.getBoundOwnerForAgent(agentId);
+      if (owner !== undefined && owner !== String(principal.userId)) {
+        throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is bound to another user`);
+      }
+      if (
+        owner === undefined &&
+        String(principal.userId) !== String(this.deps.auth.getDefaultOwnerProfile().userId)
+      ) {
+        throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is not owned by current user`);
       }
       await this.deps.host.sandHost.transcript.deleteAgents([agentId]);
       this.deps.ledgerDb.deleteAgentData(agentId);
+      this.agentOwners.delete(agentId);
+      this.state.agentOwners = Object.fromEntries(this.agentOwners.entries());
       if (this.state.mainAgentId === agentId) {
         this.state.mainAgentId = "";
       }
@@ -2452,6 +2554,7 @@ export class GrokBotServiceAdapter {
         memberIds,
       });
       const roomId = String(createdGroup.agent.id);
+      this.ensurePrincipalWorkerForAgent(roomId, principal, { isCreate: true });
       const protoRoom = await this.getMappedAgentOrThrow(roomId, principal);
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
@@ -2689,73 +2792,203 @@ export class GrokBotServiceAdapter {
           }
         }
 
-        // 3. Idle agent (or group room) -> stage cross-host attachments (if remote worker active)
-        //    and dispatch non-blocking turn via `TranscriptManager.sendPrompt(..., { awaitTurn: false })`
-        let effectiveAttachmentPaths = attachmentPaths;
-        let effectiveAttachmentNames = attachmentNames;
+        // 3. Idle agent (or group room) -> strictly authorize every `attachmentPaths` item (`P0-SEC-1` & `P2-SEC-1`),
+        //    stage cross-host attachments (if remote worker active), and dispatch non-blocking turn
+        let effectiveAttachmentPaths = [...attachmentPaths];
+        let effectiveAttachmentNames = [...attachmentNames];
 
-        if (
-          attachmentPaths.length > 0 &&
-          this.fileBridge &&
-          (await this.fileBridge.fileBox.isAvailable(agentId))
-        ) {
-          const stagingPrefix = `${this.fileBridge.stagingRootDir.replace(/\/+$/, "")}/`;
+        if (attachmentPaths.length > 0) {
+          const callerUserId = String(principal.userId);
+          const hostAgentDir = path.resolve(this.resolveHostAgentDir(agentId));
+          const allowedAgentLocalRoots = [
+            path.resolve(hostAgentDir, "attachments"),
+            path.resolve(hostAgentDir, "assets"),
+          ];
+          const remoteStageActive = Boolean(
+            this.fileBridge && (await this.fileBridge.fileBox.isAvailable(agentId)),
+          );
+          const stagingAgentPrefix =
+            remoteStageActive && this.fileBridge
+              ? `${this.fileBridge.stagingRootDir.replace(/\/+$/, "")}/${agentId}/`
+              : "";
           const sourcesToStage: Array<{ index: number; source: StageUserAttachmentSource }> = [];
+
+          const verifyLocalBlobFile = async (rawBlobKey: string): Promise<string> => {
+            const validKey = assertValidBlobKey(rawBlobKey);
+            const resolvedBlobsRoot = path.resolve(this.blobsDir);
+            const candidateBlob = path.resolve(resolvedBlobsRoot, validKey);
+            if (!candidateBlob.startsWith(`${resolvedBlobsRoot}${path.sep}`)) {
+              throw ConnectRpcError.permissionDenied(`Blob key "${rawBlobKey}" escaped blobsDir`);
+            }
+            if (!fs.existsSync(candidateBlob)) {
+              throw ConnectRpcError.notFound(`Uploaded blob "${validKey}" not found`);
+            }
+            const realBlobsRoot = await fs.promises.realpath(resolvedBlobsRoot);
+            const realBlobPath = await fs.promises.realpath(candidateBlob);
+            if (!realBlobPath.startsWith(`${realBlobsRoot}${path.sep}`)) {
+              throw ConnectRpcError.permissionDenied(`Blob "${validKey}" symlink escape rejected`);
+            }
+            return realBlobPath;
+          };
 
           for (let i = 0; i < attachmentPaths.length; i++) {
             const rawAttPath = attachmentPaths[i]!;
-            if (rawAttPath.startsWith(stagingPrefix)) {
+            if (
+              remoteStageActive &&
+              stagingAgentPrefix.length > 0 &&
+              rawAttPath.startsWith(stagingAgentPrefix) &&
+              !rawAttPath.includes("..") &&
+              !rawAttPath.includes("\\") &&
+              !/[\u0000-\u001f\u007f]/.test(rawAttPath)
+            ) {
               continue;
             }
+
             const explicitName = attachmentNames[i]?.trim();
             const fallbackName = explicitName && explicitName.length > 0 ? explicitName : rawAttPath;
             const completed = this.completedAttachmentUploads.get(rawAttPath);
 
+            // ① Completed upload token/alias belonging strictly to `principal.userId`
             if (completed) {
-              sourcesToStage.push({
-                index: i,
-                source: {
-                  fileName: explicitName || completed.fileName,
-                  blobKey: completed.blobKey,
-                },
+              if (completed.ownerUserId !== callerUserId) {
+                throw ConnectRpcError.permissionDenied(
+                  "Attachment upload record belongs to another tenant",
+                );
+              }
+              const realBlobPath = await verifyLocalBlobFile(completed.blobKey);
+              if (remoteStageActive) {
+                sourcesToStage.push({
+                  index: i,
+                  source: {
+                    fileName: explicitName || completed.fileName,
+                    blobKey: completed.blobKey,
+                  },
+                });
+              } else {
+                effectiveAttachmentPaths[i] = realBlobPath;
+                effectiveAttachmentNames[i] = explicitName || completed.fileName;
+              }
+              continue;
+            }
+
+            // ② `/blobs/<key>` alias or same-origin `/blobs/<key>` URL accessible by `principal.userId`
+            const isBlobPathOrUrl =
+              rawAttPath.startsWith("/blobs/") ||
+              ((rawAttPath.startsWith("http://") || rawAttPath.startsWith("https://")) &&
+                rawAttPath.includes("/blobs/"));
+            if (isBlobPathOrUrl) {
+              const extractedKey = assertValidBlobKey(extractBlobKeyFromUrl(rawAttPath));
+              const presignedGet = verifyPresignedBlobQuery({
+                reqUrl: rawAttPath,
+                jwtSecret: this.deps.config.jwtSecret,
+                rawKey: extractedKey,
+                effectiveMethod: "GET",
               });
-            } else if (rawAttPath.includes("/blobs/")) {
-              const fullBlobUrl =
-                rawAttPath.startsWith("http://") || rawAttPath.startsWith("https://")
-                  ? rawAttPath
-                  : `${this.deps.config.publicBaseUrl.replace(/\/+$/, "")}/${rawAttPath.replace(/^\/+/, "")}`;
-              sourcesToStage.push({
-                index: i,
-                source: {
-                  fileName: fallbackName,
-                  blobUrl: fullBlobUrl,
-                },
-              });
-            } else if (
-              this.fileBridge.blobsDir &&
-              !rawAttPath.includes("/") &&
-              !rawAttPath.includes("\\") &&
-              fs.existsSync(path.join(this.fileBridge.blobsDir, rawAttPath))
+              const presignedPut = !presignedGet.valid
+                ? verifyPresignedBlobQuery({
+                    reqUrl: rawAttPath,
+                    jwtSecret: this.deps.config.jwtSecret,
+                    rawKey: extractedKey,
+                    effectiveMethod: "PUT",
+                  })
+                : { valid: false as const };
+              const activePresigned = presignedGet.valid ? presignedGet : presignedPut;
+
+              if (activePresigned.valid) {
+                if (
+                  activePresigned.signedOwnerUserId &&
+                  activePresigned.signedOwnerUserId !== callerUserId
+                ) {
+                  throw ConnectRpcError.permissionDenied(
+                    `Presigned blob "${extractedKey}" belongs to another tenant`,
+                  );
+                }
+              } else {
+                const aliasCompleted = this.completedAttachmentUploads.get(`/blobs/${extractedKey}`);
+                if (aliasCompleted && aliasCompleted.ownerUserId !== callerUserId) {
+                  throw ConnectRpcError.permissionDenied(
+                    `Blob "${extractedKey}" belongs to another tenant`,
+                  );
+                }
+                if (!this.blobOwnership.isOwnedBy(extractedKey, callerUserId)) {
+                  throw ConnectRpcError.permissionDenied(
+                    `Blob "${extractedKey}" is not owned by current user`,
+                  );
+                }
+              }
+
+              const realBlobPath = await verifyLocalBlobFile(extractedKey);
+              if (remoteStageActive) {
+                sourcesToStage.push({
+                  index: i,
+                  source: {
+                    fileName: fallbackName,
+                    blobKey: extractedKey,
+                  },
+                });
+              } else {
+                effectiveAttachmentPaths[i] = realBlobPath;
+                effectiveAttachmentNames[i] =
+                  explicitName || sanitizeAttachmentBasename(extractedKey);
+              }
+              continue;
+            }
+
+            // ③ Strictly confined Host-A `${agentDir}/(attachments|assets)` file for THIS `agentId` (`realpath`-verified)
+            const normLocal = normalizeAttachmentReadPath(rawAttPath);
+            const parsedRef = parseExplicitAgentMediaReference(
+              normLocal,
+              this.deps.config.cursorScratchDir,
+            );
+            if (!parsedRef) {
+              throw ConnectRpcError.permissionDenied(
+                `Untrusted attachment path rejected: "${rawAttPath}"`,
+              );
+            }
+            if (parsedRef.agentId !== agentId) {
+              throw ConnectRpcError.permissionDenied(
+                `Cross-agent attachment path rejected for agent "${agentId}"`,
+              );
+            }
+            if (
+              !parsedRef.subDir ||
+              !ALLOWED_AGENT_MEDIA_SUBDIRS.has(parsedRef.subDir) ||
+              parsedRef.relSegments.length === 0
             ) {
+              throw ConnectRpcError.permissionDenied(
+                `Attachment path must reside inside agent attachments/ or assets/: "${rawAttPath}"`,
+              );
+            }
+
+            const candidateLocal = resolveHostPathForAttachmentRead(
+              normLocal,
+              this.deps.config.cursorScratchDir,
+              (id) => this.resolveHostAgentDir(id),
+            );
+            const verifiedLocal = await verifyRealpathStrictlyUnderRoots(
+              candidateLocal,
+              allowedAgentLocalRoots,
+            );
+            if (verifiedLocal.status === "not-found") {
+              throw ConnectRpcError.notFound(`Attachment file not found: "${rawAttPath}"`);
+            }
+
+            if (remoteStageActive) {
               sourcesToStage.push({
                 index: i,
                 source: {
                   fileName: fallbackName,
-                  blobKey: rawAttPath,
+                  localPath: verifiedLocal.realPath,
                 },
               });
             } else {
-              sourcesToStage.push({
-                index: i,
-                source: {
-                  fileName: fallbackName,
-                  localPath: rawAttPath,
-                },
-              });
+              effectiveAttachmentPaths[i] = verifiedLocal.realPath;
+              effectiveAttachmentNames[i] =
+                explicitName || path.basename(verifiedLocal.realPath);
             }
           }
 
-          if (sourcesToStage.length > 0) {
+          if (remoteStageActive && this.fileBridge && sourcesToStage.length > 0) {
             const stagedBatch = await this.fileBridge.stageUserAttachments(
               {},
               {
@@ -2764,7 +2997,6 @@ export class GrokBotServiceAdapter {
                 attachments: sourcesToStage.map((s) => s.source),
               },
             );
-            effectiveAttachmentPaths = [...attachmentPaths];
             effectiveAttachmentNames = attachmentPaths.map(
               (p: string, idx: number) => attachmentNames[idx] || path.posix.basename(p),
             );
@@ -3323,6 +3555,7 @@ export class GrokBotServiceAdapter {
     // -------------------------------------------------------------------------
     registerUnary("aiserver.v1.GrokBotService", "BeginGrokBotAttachmentUpload", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
+      const ownerUserId = String(principal.userId);
       if (agentId) {
         this.ensurePrincipalWorkerForAgent(agentId, principal);
       }
@@ -3339,10 +3572,17 @@ export class GrokBotServiceAdapter {
       const safeName = sanitizeAttachmentBasename(String(req?.fileName || "attachment.bin"));
       const rand = crypto.randomBytes(10).toString("hex");
       const blobKey = `upl-${rand}-${safeName}`.slice(0, 120);
-      const signedPut = this.signPresignedBlobUrl(blobKey, "PUT");
+      const signedPut = this.signPresignedBlobUrl(
+        blobKey,
+        "PUT",
+        DEFAULT_PRESIGNED_BLOB_TTL_MS,
+        ownerUserId,
+      );
+      this.blobOwnership.setExclusiveOwner(blobKey, ownerUserId);
       this.pendingAttachmentUploads.set(blobKey, {
         uploadToken: blobKey,
         blobKey,
+        ownerUserId,
         agentId,
         fileName: safeName,
         expectedSizeBytes: requestedSize,
@@ -3362,15 +3602,39 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "CompleteGrokBotAttachmentUpload", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "CompleteGrokBotAttachmentUpload", async (req, principal) => {
       const uploadToken = String(req?.uploadToken ?? "").trim();
       if (!uploadToken) {
         throw ConnectRpcError.invalidArgument("CompleteGrokBotAttachmentUpload requires uploadToken");
       }
+      const callerUserId = String(principal.userId);
       const maxBytes = this.fileBridge?.maxUploadBytes ?? DEFAULT_MAX_BRIDGE_FILE_BYTES;
       const pending = this.pendingAttachmentUploads.get(uploadToken);
-      const blobKey = pending?.blobKey ?? sanitizeAttachmentBasename(uploadToken);
-      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+      if (pending && pending.ownerUserId !== callerUserId) {
+        throw ConnectRpcError.permissionDenied(
+          "Attachment upload token belongs to another user",
+        );
+      }
+      const existingCompleted = this.completedAttachmentUploads.get(uploadToken);
+      if (existingCompleted && existingCompleted.ownerUserId !== callerUserId) {
+        throw ConnectRpcError.permissionDenied(
+          "Completed attachment upload token belongs to another user",
+        );
+      }
+
+      const blobKey = pending?.blobKey ?? assertValidBlobKey(uploadToken);
+      if (this.blobOwnership.hasAnyOwner(blobKey) && !this.blobOwnership.isOwnedBy(blobKey, callerUserId)) {
+        throw ConnectRpcError.permissionDenied(
+          `Blob "${blobKey}" belongs to another user`,
+        );
+      }
+      if (!pending && !existingCompleted && !this.blobOwnership.isOwnedBy(blobKey, callerUserId)) {
+        throw ConnectRpcError.permissionDenied(
+          `Upload token "${uploadToken}" was not initiated by current user`,
+        );
+      }
+
+      const blobsDir = this.blobsDir;
       const blobPath = path.resolve(blobsDir, blobKey);
       if (!blobPath.startsWith(`${path.resolve(blobsDir)}${path.sep}`) || !fs.existsSync(blobPath)) {
         return {
@@ -3385,22 +3649,22 @@ export class GrokBotServiceAdapter {
           limitBytes: BigInt(maxBytes),
         };
       }
-      const fileName = pending?.fileName ?? sanitizeAttachmentBasename(blobKey);
+      const fileName = pending?.fileName ?? existingCompleted?.fileName ?? sanitizeAttachmentBasename(blobKey);
+      const agentId = pending?.agentId ?? existingCompleted?.agentId ?? "";
       const contentType = inferMimeType(fileName, buf);
       const alias = `/blobs/${blobKey}`;
       this.pendingAttachmentUploads.delete(uploadToken);
-      this.completedAttachmentUploads.set(uploadToken, {
+      this.blobOwnership.setExclusiveOwner(blobKey, callerUserId);
+      const completedRecord = {
         blobKey,
+        ownerUserId: callerUserId,
+        agentId,
         fileName,
         sizeBytes: buf.byteLength,
         contentType,
-      });
-      this.completedAttachmentUploads.set(alias, {
-        blobKey,
-        fileName,
-        sizeBytes: buf.byteLength,
-        contentType,
-      });
+      };
+      this.completedAttachmentUploads.set(uploadToken, completedRecord);
+      this.completedAttachmentUploads.set(alias, completedRecord);
       return {
         limitBytes: BigInt(maxBytes),
         alias,
@@ -3410,12 +3674,17 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "AbortGrokBotAttachmentUpload", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "AbortGrokBotAttachmentUpload", async (req, principal) => {
       const uploadToken = String(req?.uploadToken ?? "").trim();
       const pending = this.pendingAttachmentUploads.get(uploadToken);
       if (pending) {
+        if (pending.ownerUserId !== String(principal.userId)) {
+          throw ConnectRpcError.permissionDenied(
+            "Cannot abort an attachment upload owned by another user",
+          );
+        }
         this.pendingAttachmentUploads.delete(uploadToken);
-        const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+        const blobsDir = this.blobsDir;
         const blobPath = path.resolve(blobsDir, pending.blobKey);
         if (blobPath.startsWith(`${path.resolve(blobsDir)}${path.sep}`)) {
           await fs.promises.rm(blobPath, { force: true }).catch(() => {});
@@ -3426,13 +3695,19 @@ export class GrokBotServiceAdapter {
 
     registerUnary("aiserver.v1.GrokBotService", "UploadGrokBotAgentAttachmentChunk", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
+      const callerUserId = String(principal.userId);
       if (agentId) {
         this.ensurePrincipalWorkerForAgent(agentId, principal);
       }
       const safeName = sanitizeAttachmentBasename(String(req?.fileName || "chunk.bin"));
       const uploadId = sanitizeAttachmentBasename(String(req?.uploadId || crypto.randomBytes(8).toString("hex")));
       const blobKey = `chk-${uploadId}-${safeName}`.slice(0, 120);
-      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+      if (this.blobOwnership.hasWriteConflict(blobKey, callerUserId)) {
+        throw ConnectRpcError.permissionDenied(
+          "Attachment chunk uploadId belongs to another user",
+        );
+      }
+      const blobsDir = this.blobsDir;
       fs.mkdirSync(blobsDir, { recursive: true });
       const blobPath = path.join(blobsDir, blobKey);
 
@@ -3457,8 +3732,11 @@ export class GrokBotServiceAdapter {
       }
       const stat = await fs.promises.stat(blobPath);
       const alias = `/blobs/${blobKey}`;
+      this.blobOwnership.setExclusiveOwner(blobKey, callerUserId);
       this.completedAttachmentUploads.set(alias, {
         blobKey,
+        ownerUserId: callerUserId,
+        agentId,
         fileName: safeName,
         sizeBytes: stat.size,
         contentType: inferMimeType(safeName),
@@ -3475,7 +3753,10 @@ export class GrokBotServiceAdapter {
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("ResolveGrokBotAttachmentReads requires agentId");
       }
-      this.ensurePrincipalWorkerForAgent(agentId, principal);
+      this.ensurePrincipalWorkerForAgent(agentId, principal, {
+        requireRegisteredOrOwned: true,
+      });
+      const ownerUserId = String(principal.userId);
       const rawPaths = Array.isArray(req?.paths)
         ? req.paths.filter((p: unknown): p is string => typeof p === "string" && p.length > 0)
         : [];
@@ -3486,62 +3767,118 @@ export class GrokBotServiceAdapter {
           agentId,
           sessionId: typeof req?.sessionId === "string" ? req.sessionId : undefined,
           paths: rawPaths,
+          ownerUserId,
         });
         descriptors = resolved.reads;
       } else {
-        descriptors = rawPaths.map((p: string) => ({
-          path: p,
-          outcome: AttachmentReadOutcome.NOT_IN_STORE,
-          url: "",
-          expiresAtMs: 0,
-          contentType: "",
-          sizeBytes: 0,
-          etag: "",
-        }));
-      }
+        // Single-host mode (`fileBridge` absent): strictly confine Host-A reads to THIS `agentId`'s
+        // `${agentDir}/(attachments|assets)` with `realpath` verification (NEVER `dataDir` or `cursorScratchDir`)!
+        const hostAgentDir = path.resolve(this.resolveHostAgentDir(agentId));
+        const allowedLocalRoots = [
+          path.resolve(hostAgentDir, "attachments"),
+          path.resolve(hostAgentDir, "assets"),
+        ];
+        const forbiddenHostControlRoots = [
+          path.resolve(this.deps.config.dataDir),
+          path.resolve(this.deps.config.cursorScratchDir),
+          hostAgentDir,
+          path.resolve(this.blobsDir),
+        ];
 
-      // Fallback for Host-A local ingested attachment files inside `${dataDir}` or `${cursorScratchDir}`
-      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
-      const allowedLocalRoots = [
-        path.resolve(this.deps.config.dataDir),
-        path.resolve(this.deps.config.cursorScratchDir),
-      ];
-      for (let i = 0; i < descriptors.length; i++) {
-        const d = descriptors[i]!;
-        if (d.outcome !== AttachmentReadOutcome.NOT_IN_STORE) {
-          continue;
-        }
-        const normalizedReqPath = normalizeAttachmentReadPath(d.path);
-        const candidateLocal = resolveHostPathForAttachmentRead(
-          normalizedReqPath,
-          this.deps.config.cursorScratchDir,
-        );
-        const isAllowedLocal = allowedLocalRoots.some(
-          (root) => candidateLocal.startsWith(`${root}${path.sep}`),
-        );
-        if (isAllowedLocal && fs.existsSync(candidateLocal)) {
-          const st = await fs.promises.stat(candidateLocal);
-          if (st.isFile() && st.size > 0) {
-            const bytes = await fs.promises.readFile(candidateLocal);
-            const digest = sha256Hex(bytes);
-            const safeBase = sanitizeAttachmentBasename(path.basename(candidateLocal));
-            const blobKey = `att-${digest.slice(0, 24)}-${safeBase}`.slice(0, 120);
-            fs.mkdirSync(blobsDir, { recursive: true });
-            const dstBlob = path.join(blobsDir, blobKey);
-            if (!fs.existsSync(dstBlob)) {
-              await fs.promises.writeFile(dstBlob, bytes);
-            }
-            const signedGet = this.signPresignedBlobUrl(blobKey, "GET");
-            descriptors[i] = {
-              path: d.path,
-              outcome: AttachmentReadOutcome.STORE,
-              url: signedGet.url,
-              expiresAtMs: signedGet.expiresAtMs,
-              contentType: inferMimeType(safeBase, bytes),
-              sizeBytes: bytes.byteLength,
-              etag: `"${digest}"`,
-            };
+        for (const rawPath of rawPaths) {
+          const normPath = normalizeAttachmentReadPath(rawPath);
+          if (/[\u0000-\u001f\u007f]/.test(normPath)) {
+            throw ConnectRpcError.permissionDenied(`Attachment path "${rawPath}" contains control characters`);
           }
+          const posixNorm = normPath.replace(/\\/g, "/");
+          for (const forbiddenPrefix of SENSITIVE_FORBIDDEN_BOX_PREFIXES) {
+            if (posixNorm === forbiddenPrefix || posixNorm.startsWith(`${forbiddenPrefix}/`)) {
+              throw ConnectRpcError.permissionDenied(`Forbidden sensitive path "${rawPath}" rejected`);
+            }
+          }
+
+          const parsedRef = parseExplicitAgentMediaReference(
+            normPath,
+            this.deps.config.cursorScratchDir,
+          );
+          if (parsedRef) {
+            if (parsedRef.agentId !== agentId) {
+              throw ConnectRpcError.permissionDenied(
+                `Cross-agent attachment read denied: "${rawPath}" belongs to "${parsedRef.agentId}", expected "${agentId}"`,
+              );
+            }
+            if (
+              !parsedRef.subDir ||
+              !ALLOWED_AGENT_MEDIA_SUBDIRS.has(parsedRef.subDir) ||
+              parsedRef.relSegments.length === 0
+            ) {
+              throw ConnectRpcError.permissionDenied(
+                `Attachment read outside agent (attachments|assets) is forbidden: "${rawPath}"`,
+              );
+            }
+          }
+
+          const candidateLocal = resolveHostPathForAttachmentRead(
+            normPath,
+            this.deps.config.cursorScratchDir,
+            (id) => this.resolveHostAgentDir(id),
+          );
+          const isUnderAllowedMedia = allowedLocalRoots.some((root) =>
+            candidateLocal.startsWith(`${root}${path.sep}`),
+          );
+          const isInsideControlRoot = forbiddenHostControlRoots.some(
+            (root) => candidateLocal === root || candidateLocal.startsWith(`${root}${path.sep}`),
+          );
+          if (isInsideControlRoot && !isUnderAllowedMedia) {
+            throw ConnectRpcError.permissionDenied(
+              `Host-A control-plane path "${rawPath}" is forbidden for attachment reads`,
+            );
+          }
+
+          if (parsedRef !== null || isUnderAllowedMedia) {
+            const verified = await verifyRealpathStrictlyUnderRoots(
+              candidateLocal,
+              allowedLocalRoots,
+            );
+            if (verified.status === "ok" && verified.sizeBytes > 0) {
+              const bytes = await fs.promises.readFile(verified.realPath);
+              const digest = sha256Hex(bytes);
+              const safeBase = sanitizeAttachmentBasename(path.basename(verified.realPath));
+              const blobKey = `att-${digest.slice(0, 24)}-${safeBase}`.slice(0, 120);
+              fs.mkdirSync(this.blobsDir, { recursive: true });
+              const dstBlob = path.join(this.blobsDir, blobKey);
+              if (!fs.existsSync(dstBlob)) {
+                await fs.promises.writeFile(dstBlob, bytes);
+              }
+              this.blobOwnership.addOwner(blobKey, ownerUserId);
+              const signedGet = this.signPresignedBlobUrl(
+                blobKey,
+                "GET",
+                DEFAULT_PRESIGNED_BLOB_TTL_MS,
+                ownerUserId,
+              );
+              descriptors.push({
+                path: rawPath,
+                outcome: AttachmentReadOutcome.STORE,
+                url: signedGet.url,
+                expiresAtMs: signedGet.expiresAtMs,
+                contentType: inferMimeType(safeBase, bytes),
+                sizeBytes: bytes.byteLength,
+                etag: `"${digest}"`,
+              });
+              continue;
+            }
+          }
+
+          descriptors.push({
+            path: rawPath,
+            outcome: AttachmentReadOutcome.NOT_IN_STORE,
+            url: "",
+            expiresAtMs: 0,
+            contentType: "",
+            sizeBytes: 0,
+            etag: "",
+          });
         }
       }
 
@@ -3567,30 +3904,45 @@ export class GrokBotServiceAdapter {
           throw ConnectRpcError.invalidArgument("ReadGrokBotAgentAttachmentChunk requires path");
         }
         const normalizedReqPath = normalizeAttachmentReadPath(rawPath);
-        const agentMatch = /\/agents\/([^/]+)\/(?:attachments|assets)\//.exec(
-          normalizedReqPath.replace(/\\/g, "/"),
-        );
-        if (agentMatch?.[1]) {
-          this.ensurePrincipalWorkerForAgent(agentMatch[1], principal);
-        }
-        const candidateLocal = resolveHostPathForAttachmentRead(
+        const parsedRef = parseExplicitAgentMediaReference(
           normalizedReqPath,
           this.deps.config.cursorScratchDir,
         );
+        if (
+          !parsedRef ||
+          !parsedRef.agentId ||
+          !parsedRef.subDir ||
+          !ALLOWED_AGENT_MEDIA_SUBDIRS.has(parsedRef.subDir) ||
+          parsedRef.relSegments.length === 0
+        ) {
+          throw ConnectRpcError.permissionDenied(
+            `Attachment chunk read denied: path must reside under /agents/<agentId>/(attachments|assets)/: "${rawPath}"`,
+          );
+        }
+
+        // Unconditionally enforce tenant ownership on `parsedRef.agentId` (both single-host & workerPool modes)
+        this.ensurePrincipalWorkerForAgent(parsedRef.agentId, principal, {
+          requireRegisteredOrOwned: true,
+        });
+
+        const hostAgentDir = path.resolve(this.resolveHostAgentDir(parsedRef.agentId));
         const allowedLocalRoots = [
-          path.resolve(this.deps.config.dataDir),
-          path.resolve(this.deps.config.cursorScratchDir),
+          path.resolve(hostAgentDir, "attachments"),
+          path.resolve(hostAgentDir, "assets"),
         ];
-        const isAllowedLocal = allowedLocalRoots.some(
-          (root) => candidateLocal.startsWith(`${root}${path.sep}`),
+        const candidateLocal = resolveHostPathForAttachmentRead(
+          normalizedReqPath,
+          this.deps.config.cursorScratchDir,
+          (id) => this.resolveHostAgentDir(id),
         );
-        if (!isAllowedLocal || !fs.existsSync(candidateLocal)) {
+        const verified = await verifyRealpathStrictlyUnderRoots(
+          candidateLocal,
+          allowedLocalRoots,
+        );
+        if (verified.status === "not-found") {
           throw ConnectRpcError.notFound(`attachment not found: ${rawPath}`);
         }
-        const st = await fs.promises.stat(candidateLocal);
-        if (!st.isFile()) {
-          throw ConnectRpcError.notFound(`attachment not a file: ${rawPath}`);
-        }
+
         const offset = Math.max(
           0,
           req?.offset !== undefined ? Number(BigInt(req.offset)) : 0,
@@ -3600,10 +3952,10 @@ export class GrokBotServiceAdapter {
           typeof req?.length === "number" && Number.isFinite(req.length) && req.length >= 0
             ? Math.min(Math.trunc(req.length), maxChunk)
             : maxChunk;
-        const sliceLen = Math.max(0, Math.min(requestedLength, st.size - offset));
+        const sliceLen = Math.max(0, Math.min(requestedLength, verified.sizeBytes - offset));
         let data = Buffer.alloc(0);
         if (sliceLen > 0) {
-          const fh = await fs.promises.open(candidateLocal, "r");
+          const fh = await fs.promises.open(verified.realPath, "r");
           try {
             const buf = Buffer.alloc(sliceLen);
             const { bytesRead } = await fh.read(buf, 0, sliceLen, offset);
@@ -3614,7 +3966,7 @@ export class GrokBotServiceAdapter {
         }
         return {
           data,
-          totalSize: BigInt(st.size),
+          totalSize: BigInt(verified.sizeBytes),
         };
       },
     );

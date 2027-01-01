@@ -125,6 +125,7 @@ export async function bootOpenGrokBotService(
           }
           return path.join(runtimeConfig.cursorScratchDir, "agents", agentId);
         },
+        resolveAgentOwnerUserId: (agentId: string) => workerPool.getBoundUserForAgent(agentId),
         resolveSkillStore: (agentId: string) => {
           const tm = host?.sandHost.transcript as any;
           const live =

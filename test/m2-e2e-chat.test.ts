@@ -999,6 +999,24 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
       // 2 user turns x 2 SandAgentRunner steps = 4 agent /v1/chat/completions requests
       const totalAgentReqs = mockOpenAI.agentTurnRequests.length - reqStartIdx;
       assert.equal(totalAgentReqs, 4, `Expected 4 /v1/chat/completions steps across 2 turns, got ${totalAgentReqs}`);
+
+      // Verify zero leaked private assistant text ("Turn complete." / "NONE") in Scenario 1 ledger
+      const s1FinalList = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries",
+        { agentId: streamedChatAgentId, limit: 50 },
+        token,
+      );
+      assert.equal(s1FinalList.status, 200);
+      const s1Bodies = (s1FinalList.data.entries ?? []).map((e: any) => decodeBase64JsonBody(e.body));
+      const s1Json = JSON.stringify(s1Bodies);
+      assert.equal(s1Json.includes("Turn complete."), false, "Private plain assistant text must never leak into transcript entries");
+      assert.equal(s1Json.includes('"NONE"'), false, "Memory extraction 'NONE' must never leak into transcript entries");
+      assert.equal(
+        s1Bodies.some((b: any) => b.kind === "message" && b.role === "assistant"),
+        false,
+        "No assistant role='assistant' plain message bubbles may appear in transcript ledger",
+      );
     } finally {
       await watch.close();
     }
@@ -1203,6 +1221,42 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
 
       assert.equal(sawSteeredPromptInStep2, true);
       assert.equal(stepCount, 3, "Expected Step 1 SendMessage -> Step 2 merged SendMessage -> Step 3 stop");
+
+      // Verify stale pre-steer preview bubble `t0s0` was retracted via WatchFrame.rows.deletes
+      // and ZERO duplicate Step 1 bubble or leaked private assistant text ("Turn complete." / "NONE") exists
+      assert.equal(
+        steerWatch.frames.some(
+          (f) =>
+            f.caseName === "rows" &&
+            f.raw?.agentId === midTurnSteerAgentId &&
+            (f.deletes ?? []).some((d) => d.entryId === "t0s0"),
+        ),
+        true,
+        "Stale pre-steer streaming preview bubble t0s0 must be deleted via WatchFrame.rows.deletes when Step 1 commits as t1s0",
+      );
+
+      const s2FinalList = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries",
+        { agentId: midTurnSteerAgentId, limit: 50 },
+        token,
+      );
+      assert.equal(s2FinalList.status, 200);
+      const s2Bodies = (s2FinalList.data.entries ?? []).map((e: any) => decodeBase64JsonBody(e.body));
+      const s2Json = JSON.stringify(s2Bodies);
+      assert.equal(s2Json.includes("Turn complete."), false, "Private plain assistant text must never leak in mid-turn steer");
+      assert.equal(s2Json.includes('"NONE"'), false, "Memory extraction 'NONE' must never leak in mid-turn steer");
+      const step1Bubbles = s2Bodies.filter(
+        (b: any) =>
+          b.kind === "send-message" &&
+          String(b.message?.content ?? "").includes("Step 1 in progress: compiling v0.2.0 Milestone 2 integration notes"),
+      );
+      assert.equal(
+        step1Bubbles.length,
+        1,
+        `Step 1 SendMessage bubble must appear exactly once after mid-turn steer (got ${step1Bubbles.length}: ${JSON.stringify(step1Bubbles)})`,
+      );
+      assert.equal(step1Bubbles[0]?.id, "t1s0", "Authoritative Step 1 SendMessage after mid-turn steer must carry id t1s0");
     } finally {
       await steerWatch.close();
     }
@@ -1436,6 +1490,19 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
       );
 
       assert.equal(verifiedTurn3CleanHistory, true);
+
+      // Verify zero leaked private assistant text ("Turn complete." / "NONE") in Scenario 3 ledger
+      const s3FinalList = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries",
+        { agentId: postRollbackAgentId, limit: 50 },
+        token,
+      );
+      assert.equal(s3FinalList.status, 200);
+      const s3Bodies = (s3FinalList.data.entries ?? []).map((e: any) => decodeBase64JsonBody(e.body));
+      const s3Json = JSON.stringify(s3Bodies);
+      assert.equal(s3Json.includes("Turn complete."), false, "Private plain assistant text must never leak in post-rollback chat");
+      assert.equal(s3Json.includes('"NONE"'), false, "Memory extraction 'NONE' must never leak in post-rollback chat");
     } finally {
       await watch.close();
     }

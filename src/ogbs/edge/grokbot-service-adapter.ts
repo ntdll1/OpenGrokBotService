@@ -94,14 +94,6 @@ interface StreamingSendBubbleState {
   finalized: boolean;
 }
 
-interface StreamingTextBubbleState {
-  readonly entryId: string;
-  readonly timestampMs: number;
-  content: string;
-  seq?: bigint;
-  finalized: boolean;
-}
-
 interface ActiveTurnTracker {
   readonly agentId: string;
   sessionId: string;
@@ -111,7 +103,6 @@ interface ActiveTurnTracker {
   readonly startedAtMs: number;
   readonly reservedEntryIds: Set<string>;
   readonly streamingSendByToolCallId: Map<string, StreamingSendBubbleState>;
-  streamingTextBubble?: StreamingTextBubbleState;
   uncaughtError?: unknown;
   interruptRequested: boolean;
   readonly donePromise: Promise<void>;
@@ -594,6 +585,20 @@ export class GrokBotServiceAdapter {
     return next;
   }
 
+  private async flushAgentPublisherDrained(agentId: string): Promise<void> {
+    const pubExt = (this.deps.host.extensions as any)?.api?.("transcript-publish");
+    if (pubExt && typeof pubExt.flushAgent === "function") {
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const state = await pubExt.flushAgent(agentId);
+        if (state !== "dirty") {
+          return;
+        }
+        await sleepMs(5);
+      }
+    }
+    await this.deps.host.flushTranscriptPublisher(agentId);
+  }
+
   /**
    * Startup Crash Recovery: synchronously scans all existing `SandAgentDb` stores and
    * `ServerTranscriptLedgerDb` streams on boot, closing any stranded `streaming: true`,
@@ -829,33 +834,9 @@ export class GrokBotServiceAdapter {
       });
     }
 
-    const finalizeStreamingTextBubble = (ctx: TurnAlsContext) => {
-      const bubble = ctx.tracker.streamingTextBubble;
-      if (!bubble || bubble.finalized) {
-        return;
-      }
-      bubble.finalized = true;
-      if (this.deps.ledgerDb.isOpen) {
-        this.deps.ledgerDb.upsertLiveStreamingEntry({
-          agentId: ctx.agentId,
-          sessionId: ctx.tracker.sessionId,
-          entryId: bubble.entryId,
-          entryKind: "message",
-          ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
-          body: {
-            id: bubble.entryId,
-            kind: "message",
-            role: "assistant",
-            content: bubble.content,
-            isStreaming: false,
-            timestampMs: bubble.timestampMs,
-          },
-        });
-      }
-      ctx.tracker.streamingTextBubble = undefined;
-    };
-
-    // 1. Tap `inference.port.createSession` -> `executor.stream` for token-by-token `SendMessage` & `text-delta` streaming
+    // 1. Tap `inference.port.createSession` -> `executor.stream` for token-by-token `SendMessage` / `SendToUser` streaming.
+    //    Per `SandAgentRunner` protocol, plain assistant `text-delta` (including stop scratchpad text and `extractMemories` "NONE")
+    //    is strictly private and must never be written to `ServerTranscriptLedgerDb`.
     const inferenceApi = (this.deps.host.extensions as any)?.api?.("inference");
     const inferencePort = inferenceApi?.port;
     if (inferencePort && typeof inferencePort.createSession === "function" && !inferencePort.__ogbsStreamTapped) {
@@ -899,7 +880,6 @@ export class GrokBotServiceAdapter {
                       adapter.deps.ledgerDb.isOpen
                     ) {
                       if (part?.type === "tool-call-streaming-start") {
-                        finalizeStreamingTextBubble(alsStore);
                         const toolCallId = String(part.toolCallId ?? "");
                         const toolName = String(part.toolName ?? "");
                         activeToolNames.set(toolCallId, toolName);
@@ -961,6 +941,7 @@ export class GrokBotServiceAdapter {
                             "text",
                           ]);
                           if (
+                            !bubble.finalized &&
                             partialContent !== undefined &&
                             partialContent.length > 0 &&
                             partialContent !== bubble.lastEmittedContent
@@ -987,47 +968,6 @@ export class GrokBotServiceAdapter {
                             bubble.seq = rec.seq;
                           }
                         }
-                      } else if (part?.type === "text-delta") {
-                        const chunkText = typeof part.textDelta === "string" ? part.textDelta : "";
-                        if (chunkText.length > 0) {
-                          let textBubble = alsStore.tracker.streamingTextBubble;
-                          if (!textBubble) {
-                            const dbEntries =
-                              typeof alsStore.session?.db?.getTranscriptEntries === "function"
-                                ? alsStore.session.db.getTranscriptEntries()
-                                : [];
-                            const predictedId = predictNextTranscriptEntryId(
-                              dbEntries,
-                              "assistant-message",
-                              alsStore.tracker.reservedEntryIds,
-                            );
-                            alsStore.tracker.reservedEntryIds.add(predictedId);
-                            textBubble = {
-                              entryId: predictedId,
-                              timestampMs: Date.now(),
-                              content: "",
-                              finalized: false,
-                            };
-                            alsStore.tracker.streamingTextBubble = textBubble;
-                          }
-                          textBubble.content += chunkText;
-                          const rec = adapter.deps.ledgerDb.upsertLiveStreamingEntry({
-                            agentId: alsStore.agentId,
-                            sessionId: alsStore.tracker.sessionId,
-                            ...(textBubble.seq !== undefined ? { seq: textBubble.seq } : {}),
-                            entryId: textBubble.entryId,
-                            entryKind: "message",
-                            body: {
-                              id: textBubble.entryId,
-                              kind: "message",
-                              role: "assistant",
-                              content: textBubble.content,
-                              isStreaming: true,
-                              timestampMs: textBubble.timestampMs,
-                            },
-                          });
-                          textBubble.seq = rec.seq;
-                        }
                       }
                     }
                   } catch {
@@ -1035,7 +975,6 @@ export class GrokBotServiceAdapter {
                   }
                   yield part;
                 }
-                finalizeStreamingTextBubble(alsStore);
               })();
 
               return {
@@ -1078,13 +1017,50 @@ export class GrokBotServiceAdapter {
             // Non-fatal
           }
           if (tracker) {
+            tracker.reservedEntryIds.add(sendEntryId);
+            let matchedBubble: StreamingSendBubbleState | undefined;
             for (const b of tracker.streamingSendByToolCallId.values()) {
               if (b.entryId === sendEntryId) {
-                b.finalized = true;
+                matchedBubble = b;
+                break;
+              }
+            }
+            if (!matchedBubble) {
+              for (const b of tracker.streamingSendByToolCallId.values()) {
+                if (!b.finalized) {
+                  matchedBubble = b;
+                  break;
+                }
+              }
+            }
+            if (matchedBubble) {
+              matchedBubble.finalized = true;
+              if (
+                matchedBubble.seq !== undefined &&
+                matchedBubble.entryId !== sendEntryId &&
+                this.deps.ledgerDb.isOpen
+              ) {
+                try {
+                  this.deps.ledgerDb.commitFromPublisher({
+                    agentId,
+                    sessionId: tracker.sessionId,
+                    generation: this.deps.ledgerDb.getCurrentGeneration(agentId, tracker.sessionId),
+                    entries: [],
+                    deletes: [
+                      {
+                        seq: Number(matchedBubble.seq),
+                        updatedSeq: 0,
+                        entryId: matchedBubble.entryId,
+                      },
+                    ],
+                  });
+                } catch {
+                  // Non-fatal stale preview bubble retraction guard
+                }
               }
             }
           }
-          void this.deps.host.flushTranscriptPublisher(agentId).catch(() => {});
+          void this.flushAgentPublisherDrained(agentId).catch(() => {});
         } else if (update?.type === "tool-call" && tracker && !tracker.interruptRequested) {
           const isPending = update.status === "pending";
           void this.deps.watchHub
@@ -1196,7 +1172,7 @@ export class GrokBotServiceAdapter {
 
         try {
           // Flush durable user echo entry first so its `seq` precedes any live streaming delta rows
-          await this.deps.host.flushTranscriptPublisher(agentId);
+          await this.flushAgentPublisherDrained(agentId);
 
           await this.deps.watchHub.updateAgentLiveState({
             agentId,
@@ -1242,27 +1218,7 @@ export class GrokBotServiceAdapter {
               }
             }
 
-            if (tracker.streamingTextBubble && !tracker.streamingTextBubble.finalized && this.deps.ledgerDb.isOpen) {
-              const tb = tracker.streamingTextBubble;
-              tb.finalized = true;
-              this.deps.ledgerDb.upsertLiveStreamingEntry({
-                agentId,
-                sessionId: tracker.sessionId,
-                ...(tb.seq !== undefined ? { seq: tb.seq } : {}),
-                entryId: tb.entryId,
-                entryKind: "message",
-                body: {
-                  id: tb.entryId,
-                  kind: "message",
-                  role: "assistant",
-                  content: tb.content,
-                  isStreaming: false,
-                  timestampMs: tb.timestampMs,
-                },
-              });
-            }
-
-            await this.deps.host.flushTranscriptPublisher(agentId);
+            await this.flushAgentPublisherDrained(agentId);
             this.healOpenTurnEntriesInLedger(agentId, tracker.sessionId);
           } catch {
             // Continue to guaranteed settlement frame even if ledger already closed during shutdown
@@ -1395,7 +1351,7 @@ export class GrokBotServiceAdapter {
         // Non-fatal mirror
       }
 
-      await this.deps.host.flushTranscriptPublisher(params.agentId);
+      await this.flushAgentPublisherDrained(params.agentId);
 
       const record: PersistedSendAcceptanceRecord = {
         agentId: params.agentId,
@@ -2327,7 +2283,7 @@ export class GrokBotServiceAdapter {
           ...(typeof req?.machineId === "string" && req.machineId.length > 0 ? { machineId: req.machineId } : {}),
         });
 
-        await this.deps.host.flushTranscriptPublisher(agentId);
+        await this.flushAgentPublisherDrained(agentId);
 
         const lookedUp = this.lookupAcceptedSend(agentId, messageId, rawSessionId);
         const record: PersistedSendAcceptanceRecord = lookedUp ?? {
@@ -2551,7 +2507,7 @@ export class GrokBotServiceAdapter {
 
       // ① Interrupt active run and evict cached `runner` from `RunnerRegistry`
       await this.interruptAndEvictRunner(agentId, "rollback_conversation");
-      await this.deps.host.flushTranscriptPublisher(agentId);
+      await this.flushAgentPublisherDrained(agentId);
 
       // ② Locate latest user message (`kind === "message" && role === "user"`), delete it and trailing entries
       //    in `SandAgentDb`, and rewind `store.db` + `conversation-blobs.db` checkpoint root

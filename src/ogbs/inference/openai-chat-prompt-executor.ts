@@ -1215,23 +1215,27 @@ export class OpenAIChatPromptExecutor extends BasePromptExecutor {
               return true;
             }
             if (multiLineDataParts.length === 0) {
+              let parsedSingle: OpenAISseChunkPayload;
               try {
-                processParsedSsePayload(JSON.parse(payload) as OpenAISseChunkPayload);
-                return false;
+                parsedSingle = JSON.parse(payload) as OpenAISseChunkPayload;
               } catch {
                 multiLineDataParts.push(payload);
                 return false;
               }
+              processParsedSsePayload(parsedSingle);
+              return false;
             }
             multiLineDataParts.push(payload);
+            let parsedMulti: OpenAISseChunkPayload;
             try {
               const joined = multiLineDataParts.join("\n");
-              const parsed = JSON.parse(joined) as OpenAISseChunkPayload;
-              multiLineDataParts = [];
-              processParsedSsePayload(parsed);
+              parsedMulti = JSON.parse(joined) as OpenAISseChunkPayload;
             } catch {
               // Wait for remaining data lines before blank line
+              return false;
             }
+            multiLineDataParts = [];
+            processParsedSsePayload(parsedMulti);
             return false;
           };
 

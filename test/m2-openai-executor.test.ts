@@ -962,6 +962,34 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
       },
       (err: unknown) => err instanceof core.InputTokenLimitError,
     );
+
+    // Part D: Mid-stream HTTP 200 SSE `data: {"error":...}` followed by `data: [DONE]` must reject immediately
+    //         instead of being swallowed into `multiLineDataParts`
+    mockServer.enqueueHandler((_captured, _req, res) => {
+      res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+      res.write(
+        `data: ${JSON.stringify({
+          error: {
+            message: "Mid-stream provider quota error",
+            code: "insufficient_quota",
+          },
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    const sseErrExec = buildWrappedOpenAIExecutor([{ role: "user", content: "Trigger mid-stream error" }], cfg);
+    const sseErrStream = sseErrExec.stream(core.createContext(), "inv-sse-err");
+    await assert.rejects(
+      async () => {
+        for await (const chunk of sseErrStream.fullStream) {
+          void chunk;
+        }
+      },
+      /Mid-stream provider quota error/,
+    );
+    await assert.rejects(sseErrStream.response, /Mid-stream provider quota error/);
     assert.ok(abortElapsedMs >= 0);
   });
 
@@ -1431,14 +1459,16 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
 
       await waitForCondition(() => {
         const listed = service.ledgerDb.listTranscriptEntries({ agentId, limit: 20 });
-        return listed.entries.some((e) => {
-          const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
-          return (
-            parsed.kind === "send-message" &&
-            parsed.streaming !== true &&
-            String(parsed.message?.content ?? "").includes("OpenAIChatPromptExecutor (/v1/chat/completions SSE) is live!")
-          );
-        });
+        return (
+          listed.entries.some((e) => {
+            const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
+            return (
+              parsed.kind === "send-message" &&
+              parsed.streaming !== true &&
+              String(parsed.message?.content ?? "").includes("OpenAIChatPromptExecutor (/v1/chat/completions SSE) is live!")
+            );
+          }) && service.watchHub.getAgentLiveState(agentId)?.isRunning === false
+        );
       }, 10_000);
 
       // Turn 2 follow-up verifying multi-turn history replay over /v1/chat/completions SSE
@@ -1456,17 +1486,40 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
 
       await waitForCondition(() => {
         const listed = service.ledgerDb.listTranscriptEntries({ agentId, limit: 30 });
-        return listed.entries.some((e) => {
-          const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
-          return (
-            parsed.kind === "send-message" &&
-            parsed.streaming !== true &&
-            String(parsed.message?.content ?? "").includes("multi-turn PromptMessage[] history")
-          );
-        });
+        return (
+          listed.entries.some((e) => {
+            const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
+            return (
+              parsed.kind === "send-message" &&
+              parsed.streaming !== true &&
+              String(parsed.message?.content ?? "").includes("multi-turn PromptMessage[] history")
+            );
+          }) && service.watchHub.getAgentLiveState(agentId)?.isRunning === false
+        );
       }, 10_000);
 
       assert.equal(chatSseTurns, 2, "Expected 2 full /v1/chat/completions SSE user turns");
+
+      // Negative assertions: neither Step 2 stop text ("Turn complete.") nor memory extraction ("NONE")
+      // may leak into ServerTranscriptLedgerDb
+      const finalLedger = service.ledgerDb.listTranscriptEntries({ agentId, limit: 30 });
+      const finalBodies = finalLedger.entries.map((e) => JSON.parse(Buffer.from(e.body).toString("utf8")));
+      const finalJson = JSON.stringify(finalBodies);
+      assert.equal(
+        finalJson.includes("Turn complete."),
+        false,
+        "Private plain assistant text 'Turn complete.' must never leak into transcript ledger",
+      );
+      assert.equal(
+        finalJson.includes('"NONE"'),
+        false,
+        "Memory extraction 'NONE' must never leak into transcript ledger",
+      );
+      assert.equal(
+        finalBodies.some((b: any) => b.kind === "message" && b.role === "assistant"),
+        false,
+        "No assistant role='assistant' plain message bubbles may appear in transcript ledger",
+      );
 
       // Keep pinnedAgents: [] so Grok Bot 1.17.0 renders the standard vertical conversation sidebar
       const setMain = await callConnectJson(

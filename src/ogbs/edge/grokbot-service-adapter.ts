@@ -862,8 +862,13 @@ export class GrokBotServiceAdapter {
               const alsStore = this.turnAls.getStore();
               if (
                 !alsStore ||
+                this.activeTurnsByAgent.get(alsStore.agentId) !== alsStore.tracker ||
                 sessionOpts?.isSubagent === true ||
                 sessionOpts?.isSummarizationSession === true ||
+                sessionOpts?.requestSource === "prewarm" ||
+                sessionOpts?.skipLabeling === true ||
+                !Array.isArray(tools) ||
+                tools.length === 0 ||
                 !rawResult?.fullStream
               ) {
                 return rawResult;

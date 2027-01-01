@@ -563,6 +563,12 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
       "Default createOpenHostInference must make TurnExecutionRegistry ready without overrides",
     );
 
+    const healthRes = await fetch(`${baseUrl}/healthz`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as { ok: boolean; version: string };
+    assert.equal(healthJson.ok, true);
+    assert.equal(healthJson.version, "0.2.0");
+
     const ensureMain = await callConnectJson(
       baseUrl,
       "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
@@ -1246,6 +1252,12 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
       const s2Json = JSON.stringify(s2Bodies);
       assert.equal(s2Json.includes("Turn complete."), false, "Private plain assistant text must never leak in mid-turn steer");
       assert.equal(s2Json.includes('"NONE"'), false, "Memory extraction 'NONE' must never leak in mid-turn steer");
+      const allS2SendMessages = s2Bodies.filter((b: any) => b.kind === "send-message");
+      assert.equal(
+        allS2SendMessages.length,
+        2,
+        `Mid-turn steer transcript must have strictly 2 send-message entries (Step 1 t1s0 + Step 2 t1s1), got ${allS2SendMessages.length}: ${JSON.stringify(allS2SendMessages)}`,
+      );
       const step1Bubbles = s2Bodies.filter(
         (b: any) =>
           b.kind === "send-message" &&

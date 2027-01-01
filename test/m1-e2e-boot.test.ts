@@ -155,6 +155,7 @@ describe("M1-T5: End-to-End OpenGrokBotService Boot, ConnectRPC Edge & Real Grok
     assert.equal(statsig.status, 200);
     const parsedGates = JSON.parse(statsig.data.config);
     assert.equal(parsedGates.feature_gates.sand_transcript_server_tail.value, true);
+    assert.equal(parsedGates.feature_gates.sand_grok_main_agent.value, true);
 
     const me = await callConnectJson(baseUrl, "aiserver.v1.DashboardService/GetMe", {}, tokens.accessToken);
     assert.equal(me.status, 200);
@@ -283,6 +284,14 @@ describe("M1-T5: End-to-End OpenGrokBotService Boot, ConnectRPC Edge & Real Grok
     assert.equal(createdA.status, 200);
     const agentAId = createdA.data.agent.id as string;
     assert.equal(createdA.data.agent.harness, "temporal");
+    assert.equal(createdA.data.agent.kind, "GROK_BOT_AGENT_KIND_AGENT");
+    assert.equal(createdA.data.agent.viewerAccess, "GROK_BOT_AGENT_VIEWER_ACCESS_DIRECT");
+    assert.deepEqual(createdA.data.agent.memberAgentIds ?? [], []);
+    assert.deepEqual(createdA.data.agent.people ?? [], []);
+    assert.deepEqual(createdA.data.agent.seatedBots ?? [], []);
+    assert.equal(createdA.data.agent.ownerDisplayName, undefined);
+    assert.equal(createdA.data.agent.avatarVersion, undefined);
+    assert.equal(createdA.data.agent.sharedWithOthers, false);
 
     const createdB = await callConnectJson(
       baseUrl,
@@ -306,6 +315,10 @@ describe("M1-T5: End-to-End OpenGrokBotService Boot, ConnectRPC Edge & Real Grok
     assert.equal(createdRoom.status, 200);
     const roomId = createdRoom.data.agent.id as string;
     assert.equal(createdRoom.data.agent.kind, "GROK_BOT_AGENT_KIND_ROOM");
+    assert.equal(createdRoom.data.agent.viewerAccess, "GROK_BOT_AGENT_VIEWER_ACCESS_GROUP");
+    assert.deepEqual(createdRoom.data.agent.memberAgentIds, [agentAId, agentBId]);
+    assert.equal((createdRoom.data.agent.seatedBots ?? []).length, 2);
+    assert.equal((createdRoom.data.agent.people ?? []).length, 1);
 
     await waitFor(
       () => receivedWatchFrames.filter((f) => f.frame?.case === "rosterChanged").length >= 3,

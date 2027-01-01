@@ -183,12 +183,20 @@ export interface PersistedAgentClientState {
   readonly notifyOnlyMe: boolean;
 }
 
+export interface LatestVisibleMessageSummary {
+  readonly entryId: string;
+  readonly entryKind: string;
+  readonly previewText: string;
+  readonly timestampMs: number;
+}
+
 export interface UpsertAgentClientStateInput {
   readonly agentId: string;
   readonly markRead?: boolean;
   readonly markUnread?: boolean;
   readonly markFollowedThreadsRead?: boolean;
   readonly dismissSharedSection?: boolean;
+  readonly clearMessagePreview?: boolean;
   readonly lastViewedAtMs?: number | bigint;
   readonly unreadCount?: number;
   readonly lastActivityAtMs?: number | bigint;
@@ -1622,6 +1630,79 @@ export class ServerTranscriptLedgerDb {
     };
   }
 
+  getLatestVisibleMessageSummary(
+    agentId: string,
+    sessionId?: string | null,
+  ): LatestVisibleMessageSummary | undefined {
+    const canonicalSessionId = normalizeGrokBotSessionId(sessionId);
+    const currentGeneration = this.getCurrentGeneration(agentId, canonicalSessionId);
+    const rows = this.db
+      .prepare(
+        `SELECT entry_id, entry_kind, body, updated_at_ms
+         FROM server_transcript_rows
+         WHERE agent_id = ? AND session_id = ? AND generation = ? AND deleted = 0
+           AND entry_kind IN ('send-message', 'message')
+         ORDER BY seq DESC
+         LIMIT 50`,
+      )
+      .all(agentId, canonicalSessionId, currentGeneration) as unknown as Array<
+      Pick<ServerTranscriptDbRow, "entry_id" | "entry_kind" | "body" | "updated_at_ms">
+    >;
+
+    for (const row of rows) {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const decoded = JSON.parse(textDecoder.decode(row.body));
+        if (decoded && typeof decoded === "object") {
+          parsed = decoded as Record<string, unknown>;
+        }
+      } catch {
+        parsed = null;
+      }
+      if (!parsed) continue;
+
+      let rawPreview = "";
+      if (row.entry_kind === "send-message") {
+        if (parsed.streaming === true) continue;
+        const msgObj =
+          parsed.message && typeof parsed.message === "object"
+            ? (parsed.message as Record<string, unknown>)
+            : undefined;
+        rawPreview =
+          typeof msgObj?.content === "string"
+            ? msgObj.content
+            : typeof msgObj?.text === "string"
+              ? msgObj.text
+              : typeof parsed.content === "string"
+                ? parsed.content
+                : typeof parsed.text === "string"
+                  ? parsed.text
+                  : "";
+      } else if (row.entry_kind === "message") {
+        if (parsed.role !== "user" || parsed.isStreaming === true || parsed.isSystem === true || parsed.isHidden === true) {
+          continue;
+        }
+        rawPreview = typeof parsed.content === "string" ? parsed.content : "";
+      }
+
+      const normalized = rawPreview.replace(/\s+/g, " ").trim();
+      if (normalized.length === 0) continue;
+      const previewText = normalized.length > 140 ? `${normalized.slice(0, 139)}\u2026` : normalized;
+      const tsCandidate =
+        typeof parsed.timestampMs === "number" && Number.isFinite(parsed.timestampMs) && parsed.timestampMs > 0
+          ? Math.trunc(parsed.timestampMs)
+          : Math.max(1, Math.trunc(row.updated_at_ms ?? this.now()));
+      return {
+        entryId: row.entry_id,
+        entryKind: row.entry_kind,
+        previewText,
+        timestampMs: tsCandidate,
+      };
+    }
+
+    return undefined;
+  }
+
   getAgentClientState(agentId: string, userId: number = DEFAULT_CLIENT_STATE_USER_ID): PersistedAgentClientState | undefined {
     const row = this.db
       .prepare(
@@ -1686,16 +1767,25 @@ export class ServerTranscriptLedgerDb {
         sharedSectionExpiresAtMs = 0n;
       }
 
+      const clearPreview = input.clearMessagePreview === true;
       const lastActivityAtMs =
         input.lastActivityAtMs !== undefined ? BigInt(input.lastActivityAtMs) : existing?.lastActivityAtMs;
-      const lastEntryId = input.lastEntryId ?? existing?.lastEntryId;
-      const lastEntryKind = input.lastEntryKind ?? existing?.lastEntryKind;
-      const lastMessageId = input.lastMessageId ?? existing?.lastMessageId;
-      const lastMessagePreview = input.lastMessagePreview ?? existing?.lastMessagePreview;
-      const lastEntryPreview = input.lastEntryPreview ?? existing?.lastEntryPreview;
-      const lastMessageTaskId = input.lastMessageTaskId ?? existing?.lastMessageTaskId;
+      const lastEntryId = clearPreview ? input.lastEntryId : (input.lastEntryId ?? existing?.lastEntryId);
+      const lastEntryKind = clearPreview ? input.lastEntryKind : (input.lastEntryKind ?? existing?.lastEntryKind);
+      const lastMessageId = clearPreview ? input.lastMessageId : (input.lastMessageId ?? existing?.lastMessageId);
+      const lastMessagePreview = clearPreview
+        ? input.lastMessagePreview
+        : (input.lastMessagePreview ?? existing?.lastMessagePreview);
+      const lastEntryPreview = clearPreview
+        ? input.lastEntryPreview
+        : (input.lastEntryPreview ?? existing?.lastEntryPreview);
+      const lastMessageTaskId = clearPreview
+        ? input.lastMessageTaskId
+        : (input.lastMessageTaskId ?? existing?.lastMessageTaskId);
       const removedFromSidebar = input.removedFromSidebar ?? existing?.removedFromSidebar;
-      const lastEntryPreviewEntryId = input.lastEntryPreviewEntryId ?? existing?.lastEntryPreviewEntryId;
+      const lastEntryPreviewEntryId = clearPreview
+        ? input.lastEntryPreviewEntryId
+        : (input.lastEntryPreviewEntryId ?? existing?.lastEntryPreviewEntryId);
       const threadReply = input.threadReply ?? existing?.threadReply;
 
       const merged: PersistedAgentClientState = {

@@ -350,6 +350,7 @@ export class WatchGrokBotTranscriptsHub {
   private readonly liveStates = new Map<string, EmittedAgentLiveState>();
   private readonly lastLiveUpdatedAtMsByAgent = new Map<string, number>();
   private readonly liveRenewalTimers = new Map<string, ReturnType<typeof setInterval>>();
+  private readonly subscriberWriteChains = new WeakMap<WatchSubscriber, Promise<unknown>>();
 
   private readonly clientStatesByUser = new Map<number, Map<string, PersistedAgentClientState>>();
   private closed = false;
@@ -521,21 +522,32 @@ export class WatchGrokBotTranscriptsHub {
   }
 
   private async safeWrite(subscriber: WatchSubscriber, frame: PartialMessage<AnyMessage>): Promise<boolean> {
-    if (this.closed || subscriber.writer.isClosed) {
-      this.subscribers.delete(subscriber.id);
-      return false;
-    }
-    try {
-      const ok = await subscriber.writer.write(frame);
-      if (!ok || subscriber.writer.isClosed) {
+    const prev = this.subscriberWriteChains.get(subscriber) ?? Promise.resolve();
+    const run = prev.then(async () => {
+      if (this.closed || subscriber.writer.isClosed) {
         this.subscribers.delete(subscriber.id);
         return false;
       }
-      return true;
-    } catch {
-      this.subscribers.delete(subscriber.id);
-      return false;
-    }
+      try {
+        const ok = await subscriber.writer.write(frame);
+        if (!ok || subscriber.writer.isClosed) {
+          this.subscribers.delete(subscriber.id);
+          return false;
+        }
+        return true;
+      } catch {
+        this.subscribers.delete(subscriber.id);
+        return false;
+      }
+    });
+    this.subscriberWriteChains.set(
+      subscriber,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return await run;
   }
 
   private async broadcastFrame(
@@ -1121,6 +1133,20 @@ export class WatchGrokBotTranscriptsHub {
       unreadCount = Math.max(1, unreadCount);
     }
 
+    const clearPreview = input.clearMessagePreview === true;
+    const lastEntryId = clearPreview ? input.lastEntryId : (input.lastEntryId ?? existing?.lastEntryId);
+    const lastEntryKind = clearPreview ? input.lastEntryKind : (input.lastEntryKind ?? existing?.lastEntryKind);
+    const lastMessageId = clearPreview ? input.lastMessageId : (input.lastMessageId ?? existing?.lastMessageId);
+    const lastMessagePreview = clearPreview
+      ? input.lastMessagePreview
+      : (input.lastMessagePreview ?? existing?.lastMessagePreview);
+    const lastEntryPreview = clearPreview
+      ? input.lastEntryPreview
+      : (input.lastEntryPreview ?? existing?.lastEntryPreview);
+    const lastEntryPreviewEntryId = clearPreview
+      ? input.lastEntryPreviewEntryId
+      : (input.lastEntryPreviewEntryId ?? existing?.lastEntryPreviewEntryId);
+
     const state: PersistedAgentClientState = {
       agentId: input.agentId,
       ...(lastViewedAtMs !== undefined ? { lastViewedAtMs } : {}),
@@ -1130,26 +1156,12 @@ export class WatchGrokBotTranscriptsHub {
         : existing?.lastActivityAtMs !== undefined
           ? { lastActivityAtMs: existing.lastActivityAtMs }
           : {}),
-      ...(input.lastEntryId !== undefined
-        ? { lastEntryId: input.lastEntryId }
-        : existing?.lastEntryId !== undefined
-          ? { lastEntryId: existing.lastEntryId }
-          : {}),
-      ...(input.lastEntryKind !== undefined
-        ? { lastEntryKind: input.lastEntryKind }
-        : existing?.lastEntryKind !== undefined
-          ? { lastEntryKind: existing.lastEntryKind }
-          : {}),
-      ...(input.lastMessageId !== undefined
-        ? { lastMessageId: input.lastMessageId }
-        : existing?.lastMessageId !== undefined
-          ? { lastMessageId: existing.lastMessageId }
-          : {}),
-      ...(input.lastMessagePreview !== undefined
-        ? { lastMessagePreview: input.lastMessagePreview }
-        : existing?.lastMessagePreview !== undefined
-          ? { lastMessagePreview: existing.lastMessagePreview }
-          : {}),
+      ...(lastEntryId !== undefined ? { lastEntryId } : {}),
+      ...(lastEntryKind !== undefined ? { lastEntryKind } : {}),
+      ...(lastMessageId !== undefined ? { lastMessageId } : {}),
+      ...(lastMessagePreview !== undefined ? { lastMessagePreview } : {}),
+      ...(lastEntryPreview !== undefined ? { lastEntryPreview } : {}),
+      ...(lastEntryPreviewEntryId !== undefined ? { lastEntryPreviewEntryId } : {}),
       notificationsEnabled: input.notificationsEnabled ?? existing?.notificationsEnabled ?? true,
       notifyOnUpdatesEnabled: input.notifyOnUpdatesEnabled ?? existing?.notifyOnUpdatesEnabled ?? false,
       hiddenFromSidebar: input.hiddenFromSidebar ?? existing?.hiddenFromSidebar ?? false,

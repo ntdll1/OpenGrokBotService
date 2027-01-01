@@ -1823,4 +1823,215 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
       fs.rmSync(clientTmp, { recursive: true, force: true });
     }
   });
+
+  it("6. enforces 1:1 single-avatar vs multi-bot room GrokBotAgent protocol separation, mainAgentId star gate, and ledger-backed sidebar message previews", async () => {
+    const statsig = await callConnectJson(baseUrl, "aiserver.v1.AnalyticsService/BootstrapStatsig", {});
+    assert.equal(statsig.status, 200);
+    const gates = JSON.parse(statsig.data.config);
+    assert.equal(
+      gates.feature_gates?.sand_grok_main_agent?.value,
+      true,
+      "BootstrapStatsig must enable sand_grok_main_agent so main bot displays its bottom-right star badge",
+    );
+
+    const singleA = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+      { name: "M2-T3 Single Avatar Bot A" },
+      token,
+    );
+    assert.equal(singleA.status, 200);
+    const singleAId = String(singleA.data.agent.agentId || singleA.data.agent.id);
+
+    const singleB = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+      { name: "M2-T3 Single Avatar Bot B" },
+      token,
+    );
+    assert.equal(singleB.status, 200);
+    const singleBId = String(singleB.data.agent.agentId || singleB.data.agent.id);
+
+    const roomRes = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotRoom",
+      {
+        name: "M2-T3 Multi-Bot Room",
+        memberAgentIds: [singleAId, singleBId],
+      },
+      token,
+    );
+    assert.equal(roomRes.status, 200);
+    const roomId = String(roomRes.data.agent.agentId || roomRes.data.agent.id);
+
+    const watch = await openWatchTranscriptsStream(baseUrl, token, {
+      cursors: [{ agentId: singleAId, generation: 0, afterUpdatedSeq: "0" }],
+      includeUnlistedAgents: true,
+    });
+
+    try {
+      const listRes = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/ListGrokBotAgents",
+        {},
+        token,
+      );
+      assert.equal(listRes.status, 200);
+      const agentsById = new Map<string, any>(
+        (listRes.data.agents ?? []).map((a: any) => [String(a.agentId || a.id), a]),
+      );
+
+      for (const id of [singleAId, singleBId]) {
+        const bot = agentsById.get(id);
+        assert.ok(bot, `Expected 1:1 agent ${id} in ListGrokBotAgents`);
+        assert.equal(bot.kind, "GROK_BOT_AGENT_KIND_AGENT", "1:1 bot must use GROK_BOT_AGENT_KIND_AGENT");
+        assert.equal(
+          bot.viewerAccess,
+          "GROK_BOT_AGENT_VIEWER_ACCESS_DIRECT",
+          "1:1 bot must use GROK_BOT_AGENT_VIEWER_ACCESS_DIRECT",
+        );
+        assert.deepEqual(bot.memberAgentIds ?? [], [], "1:1 bot must not carry memberAgentIds");
+        assert.deepEqual(bot.people ?? [], [], "1:1 bot must not carry room people stack");
+        assert.deepEqual(bot.seatedBots ?? [], [], "1:1 bot must not carry room seatedBots");
+        assert.equal(bot.ownerDisplayName, undefined, "Owned 1:1 bot must not fabricate ownerDisplayName");
+        assert.equal(bot.avatarVersion, undefined, "Default geometric 1:1 bot must omit avatarVersion");
+        assert.equal(bot.sharedWithOthers, false);
+      }
+
+      const room = agentsById.get(roomId);
+      assert.ok(room, "Expected multi-bot room in ListGrokBotAgents");
+      assert.equal(room.kind, "GROK_BOT_AGENT_KIND_ROOM");
+      assert.equal(room.viewerAccess, "GROK_BOT_AGENT_VIEWER_ACCESS_GROUP");
+      assert.deepEqual(room.memberAgentIds, [singleAId, singleBId]);
+      assert.equal((room.seatedBots ?? []).length, 2);
+      assert.equal((room.people ?? []).length, 1);
+      assert.equal(room.people[0].isViewer, true);
+
+      // Verify sidebar single-line message preview updates on turn settlement, rollback, and startFresh
+      let previewTurn = 0;
+      mockOpenAI.setAgentTurnHandler(async (captured, _req, res) => {
+        if (captured.body.messages.at(-1)?.role === "tool") {
+          writeStopSse(res);
+          return;
+        }
+        previewTurn += 1;
+        await streamSendMessageSse(res, {
+          callId: `call_preview_${previewTurn}`,
+          reasoning: "Emitting preview test reply.",
+          content:
+            previewTurn === 1
+              ? "Preview Turn 1: single avatar sidebar summary active."
+              : "Preview Turn 2: temporary turn before rollback.",
+          chunks: 3,
+          chunkDelayMs: 6,
+        });
+      });
+
+      const send1 = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        { agentId: singleAId, messageId: "preview-nonce-1", text: "Test sidebar preview 1" },
+        token,
+      );
+      assert.equal(send1.status, 200);
+
+      await waitFor(
+        () =>
+          watch.frames.some(
+            (f) =>
+              f.caseName === "agentState" &&
+              (f.raw?.client ?? []).some(
+                (cs: any) =>
+                  cs.agentId === singleAId &&
+                  cs.lastMessagePreview === "Preview Turn 1: single avatar sidebar summary active." &&
+                  cs.lastEntryPreview?.preview?.case === "text" &&
+                  cs.lastEntryPreview?.preview?.value?.text ===
+                    "Preview Turn 1: single avatar sidebar summary active.",
+              ),
+          ),
+        8_000,
+        25,
+        "Turn 1 sidebar message preview clientState broadcast",
+      );
+
+      const send2 = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        { agentId: singleAId, messageId: "preview-nonce-2", text: "Test sidebar preview 2" },
+        token,
+      );
+      assert.equal(send2.status, 200);
+
+      await waitFor(
+        () =>
+          watch.frames.some(
+            (f) =>
+              f.caseName === "agentState" &&
+              (f.raw?.client ?? []).some(
+                (cs: any) =>
+                  cs.agentId === singleAId &&
+                  cs.lastMessagePreview === "Preview Turn 2: temporary turn before rollback.",
+              ),
+          ),
+        8_000,
+        25,
+        "Turn 2 sidebar message preview clientState broadcast",
+      );
+
+      const framesBeforeRollback = watch.frames.length;
+      const rbRes = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/RollBackGrokBotConversation",
+        { agentId: singleAId },
+        token,
+      );
+      assert.equal(rbRes.status, 200);
+
+      await waitFor(
+        () =>
+          watch.frames.slice(framesBeforeRollback).some(
+            (f) =>
+              f.caseName === "agentState" &&
+              (f.raw?.client ?? []).some(
+                (cs: any) =>
+                  cs.agentId === singleAId &&
+                  cs.lastMessagePreview === "Preview Turn 1: single avatar sidebar summary active.",
+              ),
+          ),
+        5_000,
+        25,
+        "Post-rollback sidebar message preview rewound to Turn 1",
+      );
+
+      const framesBeforeFresh = watch.frames.length;
+      const freshRes = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/StartFreshGrokBotConversation",
+        { agentId: singleAId },
+        token,
+      );
+      assert.equal(freshRes.status, 200);
+
+      await waitFor(
+        () =>
+          watch.frames.slice(framesBeforeFresh).some(
+            (f) =>
+              f.caseName === "agentState" &&
+              (f.raw?.client ?? []).some(
+                (cs: any) => cs.agentId === singleAId && !cs.lastMessagePreview,
+              ),
+          ),
+        5_000,
+        25,
+        "StartFresh sidebar message preview cleared",
+      );
+    } finally {
+      await watch.close();
+      for (const id of [roomId, singleAId, singleBId]) {
+        await callConnectJson(baseUrl, "aiserver.v1.GrokBotService/DeleteGrokBotAgent", { id }, token).catch(
+          () => {},
+        );
+      }
+    }
+  });
 });

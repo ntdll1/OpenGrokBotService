@@ -74,6 +74,15 @@ const MAX_PERSISTED_SEND_ACCEPTANCES = 512;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
 
+function isRoomRawHostAgent(raw: any): boolean {
+  return Boolean(
+    raw?.isGroup === true ||
+      raw?.kind === "room" ||
+      raw?.kind === GROK_BOT_AGENT_KIND_ROOM ||
+      (raw?.isGroup === undefined && Array.isArray(raw?.memberAgentIds) && raw.memberAgentIds.length > 0),
+  );
+}
+
 export interface PersistedSendAcceptanceRecord {
   agentId: string;
   sessionId: string;
@@ -1225,6 +1234,7 @@ export class GrokBotServiceAdapter {
 
             await this.flushAgentPublisherDrained(agentId);
             this.healOpenTurnEntriesInLedger(agentId, tracker.sessionId);
+            this.syncAgentPreviewClientState(agentId);
           } catch {
             // Continue to guaranteed settlement frame even if ledger already closed during shutdown
           }
@@ -1481,9 +1491,74 @@ export class GrokBotServiceAdapter {
     return principal;
   }
 
+  private syncAgentPreviewClientState(agentId: string, userId?: number): void {
+    if (!agentId || !this.deps.ledgerDb.isOpen) return;
+    try {
+      const summary = this.deps.ledgerDb.getLatestVisibleMessageSummary(agentId, "");
+      const existing = this.deps.ledgerDb.getAgentClientState(agentId, userId);
+      if (summary) {
+        const existingActivityMs = Number(existing?.lastActivityAtMs ?? 0n);
+        if (
+          existing?.lastMessagePreview === summary.previewText &&
+          existing?.lastMessageId === summary.entryId &&
+          existing?.lastEntryId === summary.entryId &&
+          existing?.lastEntryPreviewEntryId === summary.entryId &&
+          existingActivityMs >= summary.timestampMs
+        ) {
+          return;
+        }
+        this.deps.ledgerDb.upsertAgentClientState(
+          {
+            agentId,
+            lastActivityAtMs: Math.max(existingActivityMs, summary.timestampMs),
+            lastEntryId: summary.entryId,
+            lastEntryKind: summary.entryKind,
+            lastMessageId: summary.entryId,
+            lastMessagePreview: summary.previewText,
+            lastEntryPreviewEntryId: summary.entryId,
+            lastEntryPreview: {
+              preview: {
+                case: "text",
+                value: {
+                  text: summary.previewText,
+                },
+              },
+            },
+          },
+          userId,
+        );
+      } else if (
+        existing &&
+        (existing.lastMessagePreview !== undefined ||
+          existing.lastEntryPreview !== undefined ||
+          existing.lastMessageId !== undefined ||
+          existing.lastEntryId !== undefined)
+      ) {
+        this.deps.ledgerDb.upsertAgentClientState(
+          {
+            agentId,
+            clearMessagePreview: true,
+          },
+          userId,
+        );
+      }
+    } catch {
+      // Non-fatal preview sync guard
+    }
+  }
+
   private buildStatsigBootstrapJson(): string {
     return JSON.stringify({
+      has_updates: true,
+      time: Date.now(),
+      hash_used: "none",
       feature_gates: {
+        sand_grok_main_agent: {
+          name: "sand_grok_main_agent",
+          value: true,
+          rule_id: "default",
+          secondary_exposures: [],
+        },
         sand_transcript_server_tail: {
           name: "sand_transcript_server_tail",
           value: true,
@@ -1534,26 +1609,49 @@ export class GrokBotServiceAdapter {
     principal: AuthenticatedPrincipal,
   ): Record<string, unknown> {
     const id = String(raw?.id ?? raw?.agentId ?? "");
-    const isRoom = Boolean(raw?.isGroup || raw?.kind === "room" || Array.isArray(raw?.memberIds));
+    const isRoom = isRoomRawHostAgent(raw);
     const now = Date.now();
-    const createdAtMs = toBigIntMs(raw?.createdAtMs ?? raw?.createdAt, now);
-    const updatedAtMs = toBigIntMs(raw?.updatedAtMs ?? raw?.updatedAt, now);
+    this.syncAgentPreviewClientState(id, principal.userId);
     const clientState = this.deps.ledgerDb.getAgentClientState(id, principal.userId);
+    const createdAtMs = toBigIntMs(raw?.createdAtMs ?? raw?.createdAt, now);
+    const rawUpdatedAtMs = toBigIntMs(raw?.updatedAtMs ?? raw?.updatedAt, now);
+    const updatedAtMs =
+      clientState?.lastActivityAtMs !== undefined && clientState.lastActivityAtMs > rawUpdatedAtMs
+        ? clientState.lastActivityAtMs
+        : rawUpdatedAtMs;
 
-    const memberIds: string[] = isRoom && Array.isArray(raw?.memberIds)
-      ? raw.memberIds.map((m: unknown) => String(m))
+    const rawMembers = Array.isArray(raw?.memberIds)
+      ? raw.memberIds
+      : Array.isArray(raw?.memberAgentIds)
+        ? raw.memberAgentIds
+        : [];
+    const memberIds: string[] = isRoom ? rawMembers.map((m: unknown) => String(m)) : [];
+
+    const seatedBots = isRoom
+      ? memberIds.map((memberId) => {
+          const m = allRawById.get(memberId);
+          const memberOwnerName =
+            typeof m?.ownerDisplayName === "string" && m.ownerDisplayName.trim().length > 0
+              ? m.ownerDisplayName.trim()
+              : undefined;
+          return {
+            agentId: memberId,
+            name: String(m?.name ?? memberId),
+            avatarShape: typeof m?.avatarShape === "string" ? m.avatarShape : "",
+            avatarColor: typeof m?.avatarColor === "string" ? m.avatarColor : "",
+            ...(memberOwnerName ? { ownerDisplayName: memberOwnerName } : {}),
+          };
+        })
       : [];
 
-    const seatedBots = memberIds.map((memberId) => {
-      const m = allRawById.get(memberId);
-      return {
-        agentId: memberId,
-        name: String(m?.name ?? memberId),
-        avatarShape: String(m?.avatarShape ?? "circle"),
-        avatarColor: String(m?.avatarColor ?? "#3b82f6"),
-        ownerDisplayName: "Local Owner",
-      };
-    });
+    const avatarVersion =
+      typeof raw?.avatarVersion === "string" && raw.avatarVersion.trim().length > 0
+        ? raw.avatarVersion.trim()
+        : undefined;
+    const explicitOwnerDisplayName =
+      typeof raw?.ownerDisplayName === "string" && raw.ownerDisplayName.trim().length > 0
+        ? raw.ownerDisplayName.trim()
+        : undefined;
 
     return {
       id,
@@ -1562,9 +1660,9 @@ export class GrokBotServiceAdapter {
       name: String(raw?.name ?? (isRoom ? "Room" : "Assistant")),
       description: String(raw?.description ?? ""),
       title: String(raw?.title ?? raw?.name ?? ""),
-      avatarShape: String(raw?.avatarShape ?? "circle"),
-      avatarColor: String(raw?.avatarColor ?? (isRoom ? "#8b5cf6" : "#3b82f6")),
-      avatarVersion: String(raw?.avatarVersion ?? "1"),
+      avatarShape: typeof raw?.avatarShape === "string" ? raw.avatarShape : "",
+      avatarColor: typeof raw?.avatarColor === "string" ? raw.avatarColor : "",
+      ...(avatarVersion ? { avatarVersion } : {}),
       createdAtMs,
       updatedAtMs,
       harness: "temporal",
@@ -1574,7 +1672,7 @@ export class GrokBotServiceAdapter {
       viewerCanManage: true,
       kind: isRoom ? GROK_BOT_AGENT_KIND_ROOM : GROK_BOT_AGENT_KIND_AGENT,
       memberAgentIds: memberIds,
-      ownerDisplayName: "Local Owner",
+      ...(explicitOwnerDisplayName ? { ownerDisplayName: explicitOwnerDisplayName } : {}),
       people: isRoom
         ? [
             {
@@ -1588,6 +1686,7 @@ export class GrokBotServiceAdapter {
         ? GROK_BOT_AGENT_VIEWER_ACCESS_GROUP
         : GROK_BOT_AGENT_VIEWER_ACCESS_DIRECT,
       accessOwnerOnly: true,
+      ...(!isRoom ? { sharedWithOthers: false } : {}),
       purpose: String(raw?.purpose ?? ""),
       origin: String(raw?.origin ?? "user"),
       hiddenFromSidebar: Boolean(clientState?.hiddenFromSidebar ?? false),
@@ -1793,9 +1892,19 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserRuntimeSettings", () => ({
-      settings: this.buildRuntimeSettingsMessage(),
-    }));
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserRuntimeSettings", async () => {
+      if (!this.state.mainAgentId) {
+        const existing = await this.listRawHostAgents();
+        const nonRooms = existing.filter((a) => !isRoomRawHostAgent(a));
+        if (nonRooms.length > 0) {
+          this.state.mainAgentId = String(nonRooms[0].id);
+          this.saveState();
+        }
+      }
+      return {
+        settings: this.buildRuntimeSettingsMessage(),
+      };
+    });
 
     registerUnary("aiserver.v1.GrokBotService", "UpdateGrokBotUserRuntimeSettings", async (req) => {
       if (req?.pinnedAgents?.agentIds) {
@@ -1843,7 +1952,7 @@ export class GrokBotServiceAdapter {
 
     registerUnary("aiserver.v1.GrokBotService", "EnsureGrokBotDefaultMainAgent", async (_req, principal) => {
       const existing = await this.listRawHostAgents();
-      const nonRooms = existing.filter((a) => !a?.isGroup);
+      const nonRooms = existing.filter((a) => !isRoomRawHostAgent(a));
       if (this.state.mainAgentId && nonRooms.some((a) => String(a.id) === this.state.mainAgentId)) {
         return {
           agentId: this.state.mainAgentId,
@@ -1944,8 +2053,12 @@ export class GrokBotServiceAdapter {
           name: requestedName,
           description: String(req?.description ?? ""),
           title: String(req?.title ?? requestedName),
-          avatarShape: String(req?.avatarShape || "circle"),
-          avatarColor: String(req?.avatarColor || "#3b82f6"),
+          ...(typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0
+            ? { avatarShape: req.avatarShape.trim() }
+            : {}),
+          ...(typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0
+            ? { avatarColor: req.avatarColor.trim() }
+            : {}),
           purpose: String(req?.purpose ?? ""),
         },
         String(req?.origin || "user"),
@@ -1956,9 +2069,11 @@ export class GrokBotServiceAdapter {
         },
       );
       const agentId = String(created.agent.id);
+      let promotedMain = false;
       if (!this.state.mainAgentId) {
         this.state.mainAgentId = agentId;
         this.saveState();
+        promotedMain = true;
       }
       const protoAgent = await this.getMappedAgentOrThrow(agentId, principal);
       await this.deps.watchHub.publishRosterChanged({
@@ -1967,6 +2082,13 @@ export class GrokBotServiceAdapter {
         changedAtMs: Date.now(),
         agent: protoAgent,
       });
+      if (promotedMain) {
+        await this.deps.watchHub.publishRosterChanged({
+          kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
+          agentId,
+          changedAtMs: Date.now(),
+        });
+      }
       return {
         agent: protoAgent,
         harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
@@ -2477,6 +2599,7 @@ export class GrokBotServiceAdapter {
           generation: fresh.newGeneration,
           publishedThroughSeq: 0,
         });
+        this.syncAgentPreviewClientState(agentId);
       }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -2753,6 +2876,9 @@ export class GrokBotServiceAdapter {
 
       // ③ Emit authoritative monotonic `updated_seq` delete records in `ServerTranscriptLedgerDb` -> `WatchFrame.rows`
       this.deps.ledgerDb.rollBackLastTurn(agentId, rawSessionId);
+      if (canonicalSessionId === "") {
+        this.syncAgentPreviewClientState(agentId);
+      }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
         await this.deps.watchHub.settleTurn(

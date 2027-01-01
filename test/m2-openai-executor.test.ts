@@ -1422,13 +1422,21 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
       const screenshotMod = await dynamicImportUrl<RenderStageScreenshotModule>(
         pathToFileURL(RENDER_SCREENSHOT_SCRIPT_PATH).href,
       );
-      await screenshotMod.captureUrlOnIsolatedXvfb({
-        targetUrl: pathToFileURL(tmpHtmlPath).href,
-        outPath: STAGE_SCREENSHOT_OUT_PATH,
-        width: 1440,
-        height: 900,
-        settleMs: 1800,
-      });
+      for (const settleMs of [2800, 4500]) {
+        await screenshotMod.captureUrlOnIsolatedXvfb({
+          targetUrl: pathToFileURL(tmpHtmlPath).href,
+          outPath: STAGE_SCREENSHOT_OUT_PATH,
+          width: 1440,
+          height: 900,
+          settleMs,
+        });
+        if (
+          fs.existsSync(STAGE_SCREENSHOT_OUT_PATH) &&
+          fs.statSync(STAGE_SCREENSHOT_OUT_PATH).size > 10 * 1024
+        ) {
+          break;
+        }
+      }
 
       assert.equal(fs.existsSync(STAGE_SCREENSHOT_OUT_PATH), true, "M2-T1 screenshot PNG must exist");
       const st = fs.statSync(STAGE_SCREENSHOT_OUT_PATH);

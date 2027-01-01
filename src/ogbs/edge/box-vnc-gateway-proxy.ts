@@ -1,15 +1,85 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingHttpHeaders, IncomingMessage, OutgoingHttpHeaders, ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import path from "node:path";
 import type { Duplex } from "node:stream";
 
+import {
+  WorkerAccessError,
+  WorkerPoolRegistry,
+  formatWorkerHostForUrl,
+  isValidWorkerId,
+  type WorkerEndpoint,
+} from "../box/worker-pool-registry.ts";
 import type { OpenGrokBotConfig } from "../config.ts";
 import { ConnectCodec } from "../proto/connect-framing.ts";
 import type { ConnectRpcDispatcher } from "../proto/connect-framing.ts";
 import type { PkceAuthController } from "./pkce-auth-controller.ts";
+
+export const VNC_SESSION_COOKIE_NAME = "ogbs_vnc_token";
+
+/**
+ * Strictly audited `:1340` `sand-host` subpaths permitted through `/box-gateway/<worker_id>/*`.
+ * All other paths (including `/local-exec*`, `/webauthn*`, legacy bot-harness `/api/*`, and `..`)
+ * are rejected with `403 Forbidden`.
+ */
+export const ALLOWED_BOX_GATEWAY_SUBPATHS: ReadonlySet<string> = new Set<string>([
+  "/health",
+  "/events",
+  "/events/echo",
+  "/api/getForeverBoxStatus",
+  "/api/ensureForeverBox",
+  "/api/handBackForeverBox",
+  "/api/setScreenSeat",
+  "/api/getHostSettings",
+  "/api/setHostSettings",
+]);
+
+const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set<string>([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "proxy-connection",
+  "te",
+  "trailer",
+  "transfer-encoding",
+  "upgrade",
+]);
+
+const GATEWAY_STRIPPED_REQUEST_HEADERS: ReadonlySet<string> = new Set<string>([
+  ...HOP_BY_HOP_HEADERS,
+  "host",
+  "origin",
+  "cookie",
+  "authorization",
+  "x-sand-gateway-credential",
+  "x-sand-gateway-token",
+  "x-anyrun-network-token",
+  "x-anyrun-port-token",
+]);
+
+const VNC_HTTP_STRIPPED_REQUEST_HEADERS: ReadonlySet<string> = new Set<string>([
+  ...HOP_BY_HOP_HEADERS,
+  "host",
+  "origin",
+  "cookie",
+  "authorization",
+  "x-sand-gateway-credential",
+  "x-sand-gateway-token",
+  "x-anyrun-network-token",
+  "x-anyrun-port-token",
+]);
+
+const WS_FORWARDED_HEADER_ALLOWLIST: ReadonlySet<string> = new Set<string>([
+  "sec-websocket-key",
+  "sec-websocket-version",
+  "sec-websocket-protocol",
+  "sec-websocket-extensions",
+  "user-agent",
+]);
 
 export interface RecordedHttpTraceEntry {
   readonly method: string;
@@ -21,49 +91,1113 @@ export interface RecordedHttpTraceEntry {
 export interface BoxVncGatewayProxyHandler {
   handleHttpProxy?(req: IncomingMessage, res: ServerResponse): Promise<boolean> | boolean;
   handleWebSocketUpgrade?(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<boolean> | boolean;
+  close?(): Promise<void> | void;
+}
+
+export interface BoxVncGatewayProxyOptions {
+  readonly workerPool?: WorkerPoolRegistry;
+  readonly auth?: PkceAuthController;
+  readonly connectTimeoutMs?: number;
+}
+
+type PrefixedRouteKind = "vnc" | "fork-vnc" | "gateway";
+
+interface ParsedPrefixedRoute {
+  readonly kind: PrefixedRouteKind;
+  readonly rawWorkerSegment: string;
+  readonly rawSubpath: string;
+}
+
+type ProxyAuthResult =
+  | {
+      readonly ok: true;
+      readonly worker: WorkerEndpoint;
+      readonly userId: number | string;
+      readonly cookieToken: string;
+      readonly shouldSetCookie: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly statusCode: 401 | 403;
+      readonly error: string;
+    };
+
+function splitRawUrl(rawUrl: string): { rawPathname: string; rawQuery: string } {
+  const qIndex = rawUrl.indexOf("?");
+  if (qIndex === -1) {
+    return { rawPathname: rawUrl || "/", rawQuery: "" };
+  }
+  return {
+    rawPathname: rawUrl.slice(0, qIndex) || "/",
+    rawQuery: rawUrl.slice(qIndex + 1),
+  };
+}
+
+function parsePrefixedRoute(rawPathname: string): ParsedPrefixedRoute | null {
+  const prefixes: ReadonlyArray<{ kind: PrefixedRouteKind; base: string; slash: string }> = [
+    { kind: "vnc", base: "/box-vnc", slash: "/box-vnc/" },
+    { kind: "fork-vnc", base: "/box-fork-vnc", slash: "/box-fork-vnc/" },
+    { kind: "gateway", base: "/box-gateway", slash: "/box-gateway/" },
+  ];
+
+  for (const entry of prefixes) {
+    if (rawPathname === entry.base) {
+      return { kind: entry.kind, rawWorkerSegment: "", rawSubpath: "/" };
+    }
+    if (rawPathname.startsWith(entry.slash)) {
+      const rest = rawPathname.slice(entry.slash.length);
+      const nextSlash = rest.indexOf("/");
+      if (nextSlash === -1) {
+        return {
+          kind: entry.kind,
+          rawWorkerSegment: rest,
+          rawSubpath: "/",
+        };
+      }
+      return {
+        kind: entry.kind,
+        rawWorkerSegment: rest.slice(0, nextSlash),
+        rawSubpath: rest.slice(nextSlash) || "/",
+      };
+    }
+  }
+  return null;
+}
+
+function hasPathTraversalOrUnsafeEncoding(rawSegmentOrPath: string): boolean {
+  const lower = rawSegmentOrPath.toLowerCase();
+  if (
+    lower.includes("%00") ||
+    lower.includes("%2f") ||
+    lower.includes("%5c") ||
+    rawSegmentOrPath.includes("\0") ||
+    rawSegmentOrPath.includes("\\")
+  ) {
+    return true;
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(rawSegmentOrPath);
+  } catch {
+    return true;
+  }
+
+  if (decoded.includes("\0") || decoded.includes("\\") || decoded.includes("..")) {
+    return true;
+  }
+
+  const segments = decoded.split("/");
+  for (const seg of segments) {
+    if (seg === "." || seg === "..") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function parseCookieValues(cookieHeader: string | string[] | undefined, targetName: string): string[] {
+  if (!cookieHeader) {
+    return [];
+  }
+  const joined = Array.isArray(cookieHeader) ? cookieHeader.join("; ") : cookieHeader;
+  const values: string[] = [];
+  for (const part of joined.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) {
+      continue;
+    }
+    const name = part.slice(0, eqIdx).trim();
+    if (name !== targetName) {
+      continue;
+    }
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!rawVal) {
+      continue;
+    }
+    try {
+      values.push(decodeURIComponent(rawVal));
+    } catch {
+      values.push(rawVal);
+    }
+  }
+  return values;
+}
+
+function isEncryptedRequest(req: IncomingMessage): boolean {
+  return Boolean((req.socket as { encrypted?: boolean } | undefined)?.encrypted);
+}
+
+function buildForwardedQueryWithoutNetworkToken(rawQuery: string): string {
+  if (!rawQuery) {
+    return "";
+  }
+  const params = new URLSearchParams(rawQuery);
+  params.delete("network_token");
+  const serialized = params.toString();
+  return serialized.length > 0 ? `?${serialized}` : "";
+}
+
+function writeJsonError(res: ServerResponse, statusCode: number, error: string, extra?: Record<string, unknown>): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) {
+      res.end();
+    }
+    return;
+  }
+  const body = JSON.stringify({ error, ...extra });
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(Buffer.byteLength(body)));
+  res.writeHead(statusCode);
+  res.end(body);
+}
+
+function writeUpgradeErrorAndDestroy(socket: Duplex, statusCode: 400 | 401 | 403 | 404 | 502): void {
+  const reason: Record<400 | 401 | 403 | 404 | 502, string> = {
+    400: "Bad Request",
+    401: "Unauthorized",
+    403: "Forbidden",
+    404: "Not Found",
+    502: "Bad Gateway",
+  };
+  try {
+    if (!socket.destroyed && socket.writable) {
+      socket.write(
+        `HTTP/1.1 ${statusCode} ${reason[statusCode]}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${reason[statusCode].length}\r\nConnection: close\r\n\r\n${reason[statusCode]}`,
+      );
+    }
+  } catch {
+    // Ignore write failure on closing socket
+  }
+  try {
+    socket.destroy();
+  } catch {
+    // Ignore destroy error
+  }
+}
+
+function resolveForkDisplayTarget(
+  params: URLSearchParams,
+  forceForkRoute: boolean,
+): { isFork: boolean; forkToken?: string; invalidDisplay?: boolean } {
+  const rawCandidate =
+    params.get("token") ??
+    params.get("display") ??
+    params.get("windowIndex") ??
+    params.get("window");
+
+  if (rawCandidate === null || rawCandidate.trim().length === 0) {
+    return { isFork: forceForkRoute };
+  }
+
+  const trimmed = rawCandidate.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const parsed = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > 999) {
+      return { isFork: forceForkRoute, invalidDisplay: true };
+    }
+    if (parsed >= 2) {
+      return { isFork: true, forkToken: String(parsed) };
+    }
+    return {
+      isFork: forceForkRoute,
+      ...(forceForkRoute ? { forkToken: String(parsed) } : {}),
+    };
+  }
+
+  if (!/^[A-Za-z0-9._-]{1,64}$/.test(trimmed) || trimmed === "." || trimmed.includes("..")) {
+    return { isFork: forceForkRoute, invalidDisplay: true };
+  }
+
+  return { isFork: true, forkToken: trimmed };
 }
 
 /**
- * M1 HTTP/WS shell for same-origin `/box-vnc/*`, `/box-fork-vnc/*`, `/box-gateway/*`, and `WS /websockify`.
- * In M1/M2 (`sandboxEnabled = false`), returns 404 cleanly; upgraded in M3 with full RBAC & `:6080/:6081/:1340` forwarding.
+ * Same-origin VNC (`/box-vnc/<worker_id>/*` -> `:6080`), Fork-VNC (`/box-fork-vnc/<worker_id>/*` -> `:6081`),
+ * Websockify (`WS /websockify` + path-prefixed `/websockify*`), and Forever-Box Gateway
+ * (`/box-gateway/<worker_id>/*` -> `:1340`) reverse proxy with strict tenant RBAC,
+ * `Kit()`-immune Path-Scoped Cookie subresource auth, 9-route gateway allowlist, and header sanitization.
  */
 export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
   private readonly config: OpenGrokBotConfig;
+  private workerPool: WorkerPoolRegistry | undefined;
+  private ownedFallbackPool: WorkerPoolRegistry | undefined;
+  private auth: PkceAuthController | undefined;
+  private readonly connectTimeoutMs: number;
 
-  constructor(config: OpenGrokBotConfig) {
+  constructor(config: OpenGrokBotConfig, options?: BoxVncGatewayProxyOptions) {
     this.config = config;
+    this.workerPool = options?.workerPool;
+    this.auth = options?.auth;
+    this.connectTimeoutMs = options?.connectTimeoutMs ?? 10_000;
+  }
+
+  public attachAuthIfUnset(auth: PkceAuthController): void {
+    if (!this.auth) {
+      this.auth = auth;
+    }
+  }
+
+  public attachWorkerPoolIfUnset(workerPool: WorkerPoolRegistry): void {
+    if (!this.workerPool) {
+      this.workerPool = workerPool;
+    }
+  }
+
+  private resolveActiveWorkerPool(): WorkerPoolRegistry | null {
+    if (this.workerPool) {
+      return this.workerPool.isEnabled() ? this.workerPool : null;
+    }
+    if (!this.config.sandboxEnabled) {
+      return null;
+    }
+    if (!this.ownedFallbackPool) {
+      this.ownedFallbackPool = new WorkerPoolRegistry(this.config, {
+        inMemory: true,
+        env: {},
+      });
+    }
+    return this.ownedFallbackPool.isEnabled() ? this.ownedFallbackPool : null;
+  }
+
+  public close(): void {
+    if (this.ownedFallbackPool) {
+      this.ownedFallbackPool.close();
+      this.ownedFallbackPool = undefined;
+    }
+  }
+
+  private authenticateProxyRequest(input: {
+    req: IncomingMessage;
+    pool: WorkerPoolRegistry;
+    queryParams: URLSearchParams;
+    expectedWorkerId: string | undefined;
+    allowCookieAuth: boolean;
+  }): ProxyAuthResult {
+    const { req, pool, queryParams, expectedWorkerId, allowCookieAuth } = input;
+
+    // 1. Explicit `?network_token=<tok>` query parameter (authoritative when present)
+    if (queryParams.has("network_token")) {
+      const queryTok = (queryParams.get("network_token") ?? "").trim();
+      if (!queryTok) {
+        return { ok: false, statusCode: 401, error: "missing_network_token" };
+      }
+
+      const rawClaims = pool.verifyNetworkToken(queryTok, { checkLeaseRbac: false });
+      if (!rawClaims) {
+        return { ok: false, statusCode: 401, error: "invalid_network_token" };
+      }
+
+      if (expectedWorkerId !== undefined && rawClaims.workerId !== expectedWorkerId) {
+        return { ok: false, statusCode: 403, error: "cross_worker_token_forbidden" };
+      }
+
+      const targetWorkerId = expectedWorkerId ?? rawClaims.workerId;
+      const liveClaims = pool.verifyNetworkToken(queryTok, {
+        expectedWorkerId: targetWorkerId,
+        checkLeaseRbac: true,
+      });
+      if (!liveClaims) {
+        return { ok: false, statusCode: 403, error: "worker_lease_forbidden" };
+      }
+
+      const worker = pool.getWorker(targetWorkerId);
+      if (!worker || !worker.enabled) {
+        return { ok: false, statusCode: 403, error: "worker_disabled" };
+      }
+
+      return {
+        ok: true,
+        worker,
+        userId: liveClaims.userId,
+        cookieToken: queryTok,
+        shouldSetCookie: allowCookieAuth,
+      };
+    }
+
+    let sawInvalidCredential = false;
+
+    // 2. `Authorization: Bearer <jwt>` control-plane user token
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === "string" && authHeader.trim().length > 0) {
+      const principal = this.auth?.authenticateRequest(req) ?? null;
+      if (principal) {
+        let targetWorkerId = expectedWorkerId;
+        if (targetWorkerId === undefined) {
+          const leases = pool.listLeases({ userId: principal.userId });
+          targetWorkerId = leases.find((l) => pool.canUserAccessWorker(principal.userId, l.workerId))?.workerId;
+        }
+        if (!targetWorkerId || !pool.canUserAccessWorker(principal.userId, targetWorkerId)) {
+          return { ok: false, statusCode: 403, error: "worker_access_forbidden" };
+        }
+        try {
+          const worker = pool.assertUserCanAccessWorker(principal.userId, targetWorkerId);
+          const cookieToken = allowCookieAuth
+            ? pool.mintNetworkToken({ userId: principal.userId, workerId: worker.workerId })
+            : "";
+          return {
+            ok: true,
+            worker,
+            userId: principal.userId,
+            cookieToken,
+            shouldSetCookie: allowCookieAuth,
+          };
+        } catch (err) {
+          if (err instanceof WorkerAccessError) {
+            return { ok: false, statusCode: 403, error: err.code.toLowerCase() };
+          }
+          throw err;
+        }
+      } else {
+        sawInvalidCredential = true;
+      }
+    }
+
+    // 3. `x-anyrun-network-token` header (`Kit()` host-scoped header immunity: validates userId -> targetWorkerId lease)
+    const rawHeaderToken = req.headers["x-anyrun-network-token"];
+    const headerToken = Array.isArray(rawHeaderToken) ? rawHeaderToken[0] : rawHeaderToken;
+    if (typeof headerToken === "string" && headerToken.trim().length > 0) {
+      const trimmedTok = headerToken.trim();
+      const rawClaims = pool.verifyNetworkToken(trimmedTok, { checkLeaseRbac: false });
+      if (rawClaims) {
+        const targetWorkerId = expectedWorkerId ?? rawClaims.workerId;
+        if (!pool.canUserAccessWorker(rawClaims.userId, targetWorkerId)) {
+          return { ok: false, statusCode: 403, error: "worker_access_forbidden" };
+        }
+        try {
+          const worker = pool.assertUserCanAccessWorker(rawClaims.userId, targetWorkerId);
+          const cookieToken = allowCookieAuth
+            ? rawClaims.workerId === worker.workerId
+              ? trimmedTok
+              : pool.mintNetworkToken({ userId: rawClaims.userId, workerId: worker.workerId })
+            : "";
+          return {
+            ok: true,
+            worker,
+            userId: rawClaims.userId,
+            cookieToken,
+            shouldSetCookie: allowCookieAuth,
+          };
+        } catch (err) {
+          if (err instanceof WorkerAccessError) {
+            return { ok: false, statusCode: 403, error: err.code.toLowerCase() };
+          }
+          throw err;
+        }
+      } else {
+        sawInvalidCredential = true;
+      }
+    }
+
+    // 4. Path-Scoped VNC Session Cookie (`HttpOnly; SameSite=Lax; Path=/box-(fork-)?vnc/<worker_id>/`)
+    if (allowCookieAuth) {
+      const cookieTokens = parseCookieValues(req.headers.cookie, VNC_SESSION_COOKIE_NAME);
+      if (cookieTokens.length > 0) {
+        let sawForbiddenOrRevokedCookie = false;
+        for (const cookieTok of cookieTokens) {
+          const rawClaims = pool.verifyNetworkToken(cookieTok, { checkLeaseRbac: false });
+          if (!rawClaims) {
+            sawInvalidCredential = true;
+            continue;
+          }
+          if (expectedWorkerId !== undefined && rawClaims.workerId !== expectedWorkerId) {
+            sawForbiddenOrRevokedCookie = true;
+            continue;
+          }
+          const targetWorkerId = expectedWorkerId ?? rawClaims.workerId;
+          const liveClaims = pool.verifyNetworkToken(cookieTok, {
+            expectedWorkerId: targetWorkerId,
+            checkLeaseRbac: true,
+          });
+          if (!liveClaims) {
+            sawForbiddenOrRevokedCookie = true;
+            continue;
+          }
+          const worker = pool.getWorker(targetWorkerId);
+          if (!worker || !worker.enabled) {
+            sawForbiddenOrRevokedCookie = true;
+            continue;
+          }
+          return {
+            ok: true,
+            worker,
+            userId: liveClaims.userId,
+            cookieToken: cookieTok,
+            shouldSetCookie: false,
+          };
+        }
+
+        if (sawForbiddenOrRevokedCookie) {
+          return { ok: false, statusCode: 403, error: "cookie_worker_forbidden_or_revoked" };
+        }
+        return { ok: false, statusCode: 401, error: "invalid_vnc_cookie" };
+      }
+    }
+
+    return {
+      ok: false,
+      statusCode: 401,
+      error: sawInvalidCredential ? "invalid_credentials" : "unauthorized",
+    };
   }
 
   public async handleHttpProxy(req: IncomingMessage, res: ServerResponse): Promise<boolean> {
-    const pathname = (req.url ?? "/").split("?")[0] ?? "/";
-    if (
-      pathname.startsWith("/box-vnc/") ||
-      pathname.startsWith("/box-fork-vnc/") ||
-      pathname.startsWith("/box-gateway/")
-    ) {
-      if (!this.config.sandboxEnabled) {
-        res.writeHead(404, { "Content-Type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: "sandbox_disabled" }));
+    const rawUrl = req.url ?? "/";
+    const { rawPathname, rawQuery } = splitRawUrl(rawUrl);
+    const parsedRoute = parsePrefixedRoute(rawPathname);
+    if (!parsedRoute) {
+      return false;
+    }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return true;
+    }
+
+    const pool = this.resolveActiveWorkerPool();
+    if (!pool) {
+      writeJsonError(res, 404, "sandbox_disabled");
+      return true;
+    }
+
+    const workerSegmentTraversal = hasPathTraversalOrUnsafeEncoding(parsedRoute.rawWorkerSegment);
+    let decodedWorkerId = "";
+    if (!workerSegmentTraversal) {
+      try {
+        decodedWorkerId = decodeURIComponent(parsedRoute.rawWorkerSegment);
+      } catch {
+        writeJsonError(res, 400, "invalid_worker_id");
         return true;
       }
     }
-    return false;
+
+    if (workerSegmentTraversal) {
+      writeJsonError(res, 403, "forbidden_path");
+      return true;
+    }
+
+    if (!isValidWorkerId(decodedWorkerId)) {
+      writeJsonError(res, 400, "invalid_worker_id");
+      return true;
+    }
+
+    const queryParams = new URLSearchParams(rawQuery);
+
+    if (parsedRoute.kind === "vnc" || parsedRoute.kind === "fork-vnc") {
+      return await this.handleVncStaticProxy({
+        req,
+        res,
+        pool,
+        kind: parsedRoute.kind,
+        workerId: decodedWorkerId,
+        rawSubpath: parsedRoute.rawSubpath,
+        rawQuery,
+        queryParams,
+      });
+    }
+
+    return await this.handleBoxGatewayProxy({
+      req,
+      res,
+      pool,
+      workerId: decodedWorkerId,
+      rawSubpath: parsedRoute.rawSubpath,
+      rawQuery,
+      queryParams,
+    });
   }
 
-  public async handleWebSocketUpgrade(req: IncomingMessage, socket: Duplex, _head: Buffer): Promise<boolean> {
-    const pathname = (req.url ?? "/").split("?")[0] ?? "/";
+  private async handleVncStaticProxy(input: {
+    req: IncomingMessage;
+    res: ServerResponse;
+    pool: WorkerPoolRegistry;
+    kind: "vnc" | "fork-vnc";
+    workerId: string;
+    rawSubpath: string;
+    rawQuery: string;
+    queryParams: URLSearchParams;
+  }): Promise<boolean> {
+    const { req, res, pool, kind, workerId, rawSubpath, rawQuery, queryParams } = input;
+
+    const method = req.method ?? "GET";
+    if (method !== "GET" && method !== "HEAD") {
+      res.setHeader("Allow", "GET, HEAD, OPTIONS");
+      writeJsonError(res, 405, "method_not_allowed");
+      return true;
+    }
+
+    const authResult = this.authenticateProxyRequest({
+      req,
+      pool,
+      queryParams,
+      expectedWorkerId: workerId,
+      allowCookieAuth: true,
+    });
+    if (!authResult.ok) {
+      writeJsonError(res, authResult.statusCode, authResult.error);
+      return true;
+    }
+
+    if (hasPathTraversalOrUnsafeEncoding(rawSubpath)) {
+      writeJsonError(res, 403, "forbidden_path");
+      return true;
+    }
+
+    const worker = authResult.worker;
+    const targetPort = kind === "vnc" ? worker.vncPort : worker.forkVncPort;
+    const upstreamHeaders = this.buildSanitizedHttpRequestHeaders(
+      req.headers,
+      VNC_HTTP_STRIPPED_REQUEST_HEADERS,
+      worker.host,
+      targetPort,
+    );
+
+    const cookieScopePrefix = kind === "vnc" ? "/box-vnc" : "/box-fork-vnc";
+    const cookiePath = `${cookieScopePrefix}/${encodeURIComponent(worker.workerId)}/`;
+    const setCookieHeader =
+      authResult.shouldSetCookie && authResult.cookieToken
+        ? `${VNC_SESSION_COOKIE_NAME}=${encodeURIComponent(authResult.cookieToken)}; Path=${cookiePath}; HttpOnly; SameSite=Lax${isEncryptedRequest(req) ? "; Secure" : ""}`
+        : undefined;
+
+    const normalizedSubpath = rawSubpath.startsWith("/") ? rawSubpath : `/${rawSubpath}`;
+    const upstreamPath = `${normalizedSubpath}${buildForwardedQueryWithoutNetworkToken(rawQuery)}`;
+
+    await this.forwardHttpRequest({
+      req,
+      res,
+      targetHost: worker.host,
+      targetPort,
+      upstreamPath,
+      upstreamHeaders,
+      isSseStream: false,
+      setCookieHeader,
+    });
+    return true;
+  }
+
+  private async handleBoxGatewayProxy(input: {
+    req: IncomingMessage;
+    res: ServerResponse;
+    pool: WorkerPoolRegistry;
+    workerId: string;
+    rawSubpath: string;
+    rawQuery: string;
+    queryParams: URLSearchParams;
+  }): Promise<boolean> {
+    const { req, res, pool, workerId, rawSubpath, rawQuery, queryParams } = input;
+
+    const authResult = this.authenticateProxyRequest({
+      req,
+      pool,
+      queryParams,
+      expectedWorkerId: workerId,
+      allowCookieAuth: false,
+    });
+    if (!authResult.ok) {
+      writeJsonError(res, authResult.statusCode, authResult.error);
+      return true;
+    }
+
+    if (hasPathTraversalOrUnsafeEncoding(rawSubpath) || rawSubpath.includes("//")) {
+      writeJsonError(res, 403, "forbidden_gateway_path");
+      return true;
+    }
+
+    let decodedSubpath: string;
+    try {
+      decodedSubpath = decodeURIComponent(rawSubpath);
+    } catch {
+      writeJsonError(res, 403, "forbidden_gateway_path");
+      return true;
+    }
+
+    if (!ALLOWED_BOX_GATEWAY_SUBPATHS.has(rawSubpath) || !ALLOWED_BOX_GATEWAY_SUBPATHS.has(decodedSubpath)) {
+      writeJsonError(res, 403, "forbidden_gateway_route", { path: decodedSubpath });
+      return true;
+    }
+
+    const worker = authResult.worker;
+    const upstreamHeaders = this.buildSanitizedHttpRequestHeaders(
+      req.headers,
+      GATEWAY_STRIPPED_REQUEST_HEADERS,
+      worker.host,
+      worker.gatewayPort,
+    );
+    upstreamHeaders.authorization = `Bearer ${worker.gatewayToken}`;
+
+    const upstreamPath = `${decodedSubpath}${buildForwardedQueryWithoutNetworkToken(rawQuery)}`;
+    const isSseStream = decodedSubpath === "/events";
+
+    await this.forwardHttpRequest({
+      req,
+      res,
+      targetHost: worker.host,
+      targetPort: worker.gatewayPort,
+      upstreamPath,
+      upstreamHeaders,
+      isSseStream,
+    });
+    return true;
+  }
+
+  private buildSanitizedHttpRequestHeaders(
+    incoming: IncomingHttpHeaders,
+    strippedLowerNames: ReadonlySet<string>,
+    targetHost: string,
+    targetPort: number,
+  ): OutgoingHttpHeaders {
+    const out: OutgoingHttpHeaders = {};
+    for (const [rawName, rawValue] of Object.entries(incoming)) {
+      if (rawValue === undefined) {
+        continue;
+      }
+      const lower = rawName.toLowerCase();
+      if (strippedLowerNames.has(lower)) {
+        continue;
+      }
+      out[lower] = rawValue;
+    }
+    out.host = `${formatWorkerHostForUrl(targetHost)}:${targetPort}`;
+    return out;
+  }
+
+  private async forwardHttpRequest(input: {
+    req: IncomingMessage;
+    res: ServerResponse;
+    targetHost: string;
+    targetPort: number;
+    upstreamPath: string;
+    upstreamHeaders: OutgoingHttpHeaders;
+    isSseStream: boolean;
+    setCookieHeader?: string;
+  }): Promise<void> {
+    const {
+      req,
+      res,
+      targetHost,
+      targetPort,
+      upstreamPath,
+      upstreamHeaders,
+      isSseStream,
+      setCookieHeader,
+    } = input;
+
+    (req.socket as Socket | undefined)?.setNoDelay?.(true);
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const finish = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        resolve();
+      };
+
+      const upstreamReq = http.request(
+        {
+          host: targetHost,
+          port: targetPort,
+          method: req.method ?? "GET",
+          path: upstreamPath,
+          headers: upstreamHeaders,
+          agent: false,
+        },
+        (upstreamRes) => {
+          clearTimeout(connectTimer);
+
+          const statusCode = upstreamRes.statusCode ?? 502;
+          const preserveEdgeCors = res.hasHeader("Access-Control-Allow-Origin");
+
+          for (const [headerName, headerValue] of Object.entries(upstreamRes.headers)) {
+            if (headerValue === undefined) {
+              continue;
+            }
+            const lower = headerName.toLowerCase();
+            if (HOP_BY_HOP_HEADERS.has(lower)) {
+              continue;
+            }
+            if (preserveEdgeCors && lower.startsWith("access-control-")) {
+              continue;
+            }
+            if (lower === "set-cookie" && setCookieHeader) {
+              continue;
+            }
+            res.setHeader(headerName, headerValue);
+          }
+
+          if (setCookieHeader) {
+            const existingCookies = upstreamRes.headers["set-cookie"];
+            if (Array.isArray(existingCookies) && existingCookies.length > 0) {
+              res.setHeader("Set-Cookie", [...existingCookies, setCookieHeader]);
+            } else {
+              res.setHeader("Set-Cookie", setCookieHeader);
+            }
+          }
+
+          const contentType = String(upstreamRes.headers["content-type"] ?? "").toLowerCase();
+          const streamUnbuffered = isSseStream || contentType.includes("text/event-stream");
+          if (streamUnbuffered) {
+            if (!res.hasHeader("Cache-Control")) {
+              res.setHeader("Cache-Control", "no-cache, no-transform");
+            }
+            res.setHeader("X-Accel-Buffering", "no");
+          }
+
+          res.writeHead(statusCode);
+          if (streamUnbuffered) {
+            res.flushHeaders();
+          }
+
+          if (req.method === "HEAD") {
+            upstreamRes.resume();
+            res.end();
+            finish();
+            return;
+          }
+
+          upstreamRes.on("data", (chunk: Buffer) => {
+            if (!res.destroyed && !res.writableEnded) {
+              res.write(chunk);
+            }
+          });
+
+          upstreamRes.on("end", () => {
+            if (!res.destroyed && !res.writableEnded) {
+              res.end();
+            }
+            finish();
+          });
+
+          upstreamRes.on("error", () => {
+            if (!res.destroyed && !res.writableEnded) {
+              res.destroy();
+            }
+            finish();
+          });
+        },
+      );
+
+      upstreamReq.on("socket", (sock: Socket) => {
+        sock.setNoDelay(true);
+      });
+
+      const connectTimer = setTimeout(() => {
+        upstreamReq.destroy(new Error("Upstream connect timeout"));
+      }, this.connectTimeoutMs);
+      connectTimer.unref?.();
+
+      const abortUpstream = () => {
+        clearTimeout(connectTimer);
+        if (!upstreamReq.destroyed) {
+          upstreamReq.destroy();
+        }
+        finish();
+      };
+
+      req.once("aborted", abortUpstream);
+      res.once("close", () => {
+        if (!res.writableEnded) {
+          abortUpstream();
+        } else {
+          clearTimeout(connectTimer);
+          finish();
+        }
+      });
+
+      upstreamReq.on("error", (err: Error) => {
+        clearTimeout(connectTimer);
+        if (!res.headersSent) {
+          writeJsonError(res, 502, "upstream_unavailable", { message: err.message });
+        } else if (!res.destroyed && !res.writableEnded) {
+          res.destroy();
+        }
+        finish();
+      });
+
+      if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
+        req.resume();
+        upstreamReq.end();
+      } else {
+        req.on("error", abortUpstream);
+        req.pipe(upstreamReq);
+      }
+    });
+  }
+
+  public async handleWebSocketUpgrade(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+  ): Promise<boolean> {
+    const rawUrl = req.url ?? "/";
+    const { rawPathname, rawQuery } = splitRawUrl(rawUrl);
+
+    const isRootWebsockify = rawPathname === "/websockify" || rawPathname === "/websockify/";
+    const parsedRoute = isRootWebsockify ? null : parsePrefixedRoute(rawPathname);
+
     if (
-      pathname === "/websockify" ||
-      pathname.startsWith("/box-vnc/") ||
-      pathname.startsWith("/box-fork-vnc/")
+      !isRootWebsockify &&
+      (!parsedRoute || (parsedRoute.kind !== "vnc" && parsedRoute.kind !== "fork-vnc"))
     ) {
-      if (!this.config.sandboxEnabled) {
-        socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
-        socket.destroy();
+      return false;
+    }
+
+    // Attach defensive error handler and disable Nagle immediately on client upgrade socket
+    socket.on("error", () => {
+      // Prevent unhandled socket errors on abrupt client close
+    });
+    (socket as Socket).setNoDelay?.(true);
+
+    const pool = this.resolveActiveWorkerPool();
+    if (!pool) {
+      writeUpgradeErrorAndDestroy(socket, 404);
+      return true;
+    }
+
+    const upgradeHeader = String(req.headers.upgrade ?? "").toLowerCase();
+    if (upgradeHeader !== "websocket") {
+      writeUpgradeErrorAndDestroy(socket, 400);
+      return true;
+    }
+
+    const queryParams = new URLSearchParams(rawQuery);
+    let expectedWorkerId: string | undefined;
+
+    if (parsedRoute) {
+      if (
+        hasPathTraversalOrUnsafeEncoding(parsedRoute.rawWorkerSegment) ||
+        hasPathTraversalOrUnsafeEncoding(parsedRoute.rawSubpath)
+      ) {
+        writeUpgradeErrorAndDestroy(socket, 403);
         return true;
       }
+      let decodedWorkerId: string;
+      try {
+        decodedWorkerId = decodeURIComponent(parsedRoute.rawWorkerSegment);
+      } catch {
+        writeUpgradeErrorAndDestroy(socket, 400);
+        return true;
+      }
+      if (!isValidWorkerId(decodedWorkerId)) {
+        writeUpgradeErrorAndDestroy(socket, 400);
+        return true;
+      }
+      expectedWorkerId = decodedWorkerId;
+    } else {
+      const explicitQueryWorker = queryParams.get("workerId") ?? queryParams.get("worker_id");
+      if (explicitQueryWorker !== null && explicitQueryWorker.trim().length > 0) {
+        const trimmedWorker = explicitQueryWorker.trim();
+        if (!isValidWorkerId(trimmedWorker)) {
+          writeUpgradeErrorAndDestroy(socket, 400);
+          return true;
+        }
+        expectedWorkerId = trimmedWorker;
+      }
     }
-    return false;
+
+    const authResult = this.authenticateProxyRequest({
+      req,
+      pool,
+      queryParams,
+      expectedWorkerId,
+      allowCookieAuth: true,
+    });
+    if (!authResult.ok) {
+      writeUpgradeErrorAndDestroy(socket, authResult.statusCode);
+      return true;
+    }
+
+    const forceForkRoute = parsedRoute?.kind === "fork-vnc";
+    const forkTarget = resolveForkDisplayTarget(queryParams, forceForkRoute);
+    if (forkTarget.invalidDisplay) {
+      writeUpgradeErrorAndDestroy(socket, 400);
+      return true;
+    }
+
+    const worker = authResult.worker;
+    const targetPort = forkTarget.isFork ? worker.forkVncPort : worker.vncPort;
+
+    const upstreamParams = new URLSearchParams();
+    if (forkTarget.isFork && forkTarget.forkToken) {
+      upstreamParams.set("token", forkTarget.forkToken);
+    }
+    const bridgeToken = queryParams.get("bridge_token");
+    if (bridgeToken && bridgeToken.trim().length > 0) {
+      upstreamParams.set("bridge_token", bridgeToken.trim());
+    }
+    const upstreamQuery = upstreamParams.toString();
+    const upstreamPath = upstreamQuery.length > 0 ? `/websockify?${upstreamQuery}` : "/websockify";
+
+    const upstreamHeaders: OutgoingHttpHeaders = {
+      host: `${formatWorkerHostForUrl(worker.host)}:${targetPort}`,
+      upgrade: "websocket",
+      connection: "Upgrade",
+    };
+    for (const [rawName, rawValue] of Object.entries(req.headers)) {
+      if (rawValue === undefined) {
+        continue;
+      }
+      const lower = rawName.toLowerCase();
+      if (WS_FORWARDED_HEADER_ALLOWLIST.has(lower)) {
+        upstreamHeaders[rawName] = rawValue;
+      }
+    }
+
+    await this.tunnelWebSocketUpgrade({
+      clientSocket: socket,
+      clientHead: head,
+      targetHost: worker.host,
+      targetPort,
+      upstreamPath,
+      upstreamHeaders,
+    });
+    return true;
+  }
+
+  private async tunnelWebSocketUpgrade(input: {
+    clientSocket: Duplex;
+    clientHead: Buffer;
+    targetHost: string;
+    targetPort: number;
+    upstreamPath: string;
+    upstreamHeaders: OutgoingHttpHeaders;
+  }): Promise<void> {
+    const {
+      clientSocket,
+      clientHead,
+      targetHost,
+      targetPort,
+      upstreamPath,
+      upstreamHeaders,
+    } = input;
+
+    await new Promise<void>((resolve) => {
+      let handshakeDone = false;
+      const finishHandshake = () => {
+        if (handshakeDone) {
+          return;
+        }
+        handshakeDone = true;
+        resolve();
+      };
+
+      const upstreamReq = http.request({
+        host: targetHost,
+        port: targetPort,
+        method: "GET",
+        path: upstreamPath,
+        headers: upstreamHeaders,
+        agent: false,
+      });
+
+      upstreamReq.on("socket", (sock: Socket) => {
+        sock.setNoDelay(true);
+      });
+
+      const handshakeTimer = setTimeout(() => {
+        upstreamReq.destroy(new Error("Upstream WebSocket upgrade timeout"));
+      }, this.connectTimeoutMs);
+      handshakeTimer.unref?.();
+
+      const onPreUpgradeClientClose = () => {
+        clearTimeout(handshakeTimer);
+        if (!upstreamReq.destroyed) {
+          upstreamReq.destroy();
+        }
+        finishHandshake();
+      };
+      clientSocket.once("close", onPreUpgradeClientClose);
+
+      upstreamReq.once("upgrade", (upstreamRes, upstreamSocket, upstreamHead) => {
+        clearTimeout(handshakeTimer);
+        clientSocket.off("close", onPreUpgradeClientClose);
+
+        if (clientSocket.destroyed) {
+          upstreamSocket.destroy();
+          finishHandshake();
+          return;
+        }
+
+        upstreamSocket.setNoDelay(true);
+
+        let statusAndHeaders = `HTTP/1.1 ${upstreamRes.statusCode ?? 101} ${upstreamRes.statusMessage || "Switching Protocols"}\r\n`;
+        const rawHeaders = upstreamRes.rawHeaders;
+        for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
+          const hName = rawHeaders[i]!.replace(/[\r\n]/g, "");
+          const hVal = rawHeaders[i + 1]!.replace(/[\r\n]/g, "");
+          statusAndHeaders += `${hName}: ${hVal}\r\n`;
+        }
+        statusAndHeaders += "\r\n";
+
+        let tornDown = false;
+        const teardownTunnel = () => {
+          if (tornDown) {
+            return;
+          }
+          tornDown = true;
+          try {
+            clientSocket.unpipe(upstreamSocket);
+          } catch {}
+          try {
+            upstreamSocket.unpipe(clientSocket);
+          } catch {}
+          if (!clientSocket.destroyed) {
+            clientSocket.destroy();
+          }
+          if (!upstreamSocket.destroyed) {
+            upstreamSocket.destroy();
+          }
+        };
+
+        clientSocket.on("error", teardownTunnel);
+        clientSocket.on("close", teardownTunnel);
+        clientSocket.on("end", teardownTunnel);
+        upstreamSocket.on("error", teardownTunnel);
+        upstreamSocket.on("close", teardownTunnel);
+        upstreamSocket.on("end", teardownTunnel);
+
+        try {
+          clientSocket.write(statusAndHeaders);
+          if (clientHead && clientHead.byteLength > 0) {
+            upstreamSocket.write(clientHead);
+          }
+          if (upstreamHead && upstreamHead.byteLength > 0) {
+            clientSocket.write(upstreamHead);
+          }
+          clientSocket.pipe(upstreamSocket);
+          upstreamSocket.pipe(clientSocket);
+        } catch {
+          teardownTunnel();
+        }
+
+        finishHandshake();
+      });
+
+      upstreamReq.once("response", (upstreamRes) => {
+        clearTimeout(handshakeTimer);
+        clientSocket.off("close", onPreUpgradeClientClose);
+        const code = upstreamRes.statusCode;
+        upstreamRes.resume();
+        if (code === 400 || code === 401 || code === 403 || code === 404) {
+          writeUpgradeErrorAndDestroy(clientSocket, code);
+        } else {
+          writeUpgradeErrorAndDestroy(clientSocket, 502);
+        }
+        upstreamReq.destroy();
+        finishHandshake();
+      });
+
+      upstreamReq.once("error", () => {
+        clearTimeout(handshakeTimer);
+        clientSocket.off("close", onPreUpgradeClientClose);
+        writeUpgradeErrorAndDestroy(clientSocket, 502);
+        finishHandshake();
+      });
+
+      upstreamReq.end();
+    });
   }
 }
 
@@ -73,6 +1207,7 @@ export interface HttpEdgeServerOptions {
   readonly dispatcher: ConnectRpcDispatcher;
   readonly codec?: ConnectCodec;
   readonly boxProxy?: BoxVncGatewayProxyHandler;
+  readonly workerPool?: WorkerPoolRegistry;
   readonly maxTraceEntries?: number;
 }
 
@@ -167,7 +1302,18 @@ export class HttpEdgeServer {
     this.auth = options.auth;
     this.codec = options.codec ?? new ConnectCodec();
     this.dispatcher = options.dispatcher;
-    this.boxProxy = options.boxProxy ?? new BoxVncGatewayProxy(options.config);
+    this.boxProxy =
+      options.boxProxy ??
+      new BoxVncGatewayProxy(options.config, {
+        auth: options.auth,
+        workerPool: options.workerPool,
+      });
+    if (this.boxProxy instanceof BoxVncGatewayProxy) {
+      this.boxProxy.attachAuthIfUnset(options.auth);
+      if (options.workerPool) {
+        this.boxProxy.attachWorkerPoolIfUnset(options.workerPool);
+      }
+    }
     this.maxTraceEntries = options.maxTraceEntries ?? 1000;
     this.blobsDir = path.join(options.config.dataDir, "blobs");
     fs.mkdirSync(this.blobsDir, { recursive: true });
@@ -435,5 +1581,7 @@ export class HttpEdgeServer {
     await new Promise<void>((resolve) => {
       this.server.close(() => resolve());
     });
+
+    await this.boxProxy.close?.();
   }
 }

@@ -114,6 +114,7 @@ interface ActiveTurnTracker {
   streamingTextBubble?: StreamingTextBubbleState;
   uncaughtError?: unknown;
   interruptRequested: boolean;
+  readonly donePromise: Promise<void>;
 }
 
 interface TurnAlsContext {
@@ -775,6 +776,53 @@ export class GrokBotServiceAdapter {
     const tm = this.deps.host.sandHost.transcript as any;
     const hostEvents = (this.deps.host.sandHost as any).hostEvents;
 
+    // Ensure offline `telemetry.brain.startTurn` returns a full `SandTurnTelemetry` handle
+    // (`noteRetry`, `setModel`, `setRequestId`, `finalize`) when using M1's callable-bag stub
+    if (tm?.telemetry) {
+      let needsStartTurnPatch = true;
+      try {
+        const probe = tm.telemetry.startTurn?.({ conversationId: "__probe__", turnType: "new" });
+        if (probe && typeof probe.finalize === "function" && typeof probe.setModel === "function") {
+          probe.finalize("cancelled");
+          needsStartTurnPatch = false;
+        }
+      } catch {
+        needsStartTurnPatch = true;
+      }
+      if (needsStartTurnPatch) {
+        tm.telemetry.startTurn = (_start?: unknown) => ({
+          noteRetry: (_report?: unknown) => {},
+          setModel: (_modelId?: string) => {},
+          setRequestId: (_requestId?: string) => {},
+          finalize: (_outcome?: string, _err?: unknown, _detail?: unknown) => {},
+        });
+      }
+    }
+
+    // Ensure offline M1 extension stubs provide turn-time methods required by `SandAgentRunner`
+    const localToolPerm = (this.deps.host.extensions as any)?.api?.("local-tool-permission");
+    if (localToolPerm && typeof localToolPerm === "object") {
+      if (typeof localToolPerm.beginTurn !== "function") {
+        localToolPerm.beginTurn = (_conversationId?: string) => {};
+      }
+      if (typeof localToolPerm.directionEpoch !== "function") {
+        localToolPerm.directionEpoch = (_conversationId?: string) => 0;
+      }
+      if (typeof localToolPerm.endTurn !== "function") {
+        localToolPerm.endTurn = (_conversationId?: string) => {};
+      }
+    }
+
+    const foreverBoxApi = (this.deps.host.extensions as any)?.api?.("forever-box");
+    if (foreverBoxApi && typeof foreverBoxApi === "object") {
+      const dpr = (foreverBoxApi.diskPressureReminder ??= {});
+      if (typeof dpr.claim !== "function") dpr.claim = (_claim?: unknown) => null;
+      if (typeof dpr.commit !== "function") dpr.commit = (_claim?: unknown) => false;
+      if (typeof dpr.release !== "function") dpr.release = (_claim?: unknown) => {};
+      if (typeof dpr.forgetAgent !== "function") dpr.forgetAgent = (_agentId?: string) => {};
+      if (typeof dpr.enroll !== "function") dpr.enroll = (_agentIds?: unknown) => {};
+    }
+
     if (hostEvents && typeof hostEvents.subscribe === "function") {
       hostEvents.subscribe((_event: unknown) => {
         // Subscribed to SandHostEventBus so host-level notification & lifecycle channels stay active
@@ -831,7 +879,12 @@ export class GrokBotServiceAdapter {
             executor.stream = (streamCtx: any, invocationId: string, tools: any, streamOpts: any) => {
               const rawResult = origStream(streamCtx, invocationId, tools, streamOpts);
               const alsStore = this.turnAls.getStore();
-              if (!alsStore || sessionOpts?.isSubagent === true || !rawResult?.fullStream) {
+              if (
+                !alsStore ||
+                sessionOpts?.isSubagent === true ||
+                sessionOpts?.isSummarizationSession === true ||
+                !rawResult?.fullStream
+              ) {
                 return rawResult;
               }
               const origFullStream: AsyncIterable<any> = rawResult.fullStream;
@@ -1123,6 +1176,10 @@ export class GrokBotServiceAdapter {
         const agentId = String(session?.id ?? "");
         const clientNonce = typeof options2?.clientNonce === "string" ? options2.clientNonce : "";
         const sessionId = this.lastSessionAliasByAgent.get(agentId) ?? "";
+        let resolveDone!: () => void;
+        const donePromise = new Promise<void>((resolve) => {
+          resolveDone = resolve;
+        });
         const tracker: ActiveTurnTracker = {
           agentId,
           sessionId,
@@ -1133,6 +1190,7 @@ export class GrokBotServiceAdapter {
           reservedEntryIds: new Set<string>(),
           streamingSendByToolCallId: new Map<string, StreamingSendBubbleState>(),
           interruptRequested: false,
+          donePromise,
         };
         this.activeTurnsByAgent.set(agentId, tracker);
 
@@ -1259,6 +1317,8 @@ export class GrokBotServiceAdapter {
             );
           } catch {
             // Ignore if watchHub already closed
+          } finally {
+            resolveDone();
           }
         }
       };
@@ -1410,6 +1470,9 @@ export class GrokBotServiceAdapter {
         Promise.resolve(tm.runLifecycle.drainExclusiveRuns(agentId)).catch(() => {}),
         sleepMs(500),
       ]);
+    }
+    if (tracker) {
+      await Promise.race([tracker.donePromise, sleepMs(1500)]);
     }
 
     const cachedRunner = tm.runnerRegistry?.runners?.get?.(agentId);
@@ -1806,9 +1869,6 @@ export class GrokBotServiceAdapter {
     registerUnary("aiserver.v1.GrokBotService", "SetGrokBotMainAgent", async (req) => {
       const agentId = String(req?.agentId ?? "").trim();
       this.state.mainAgentId = agentId;
-      if (agentId && !this.state.pinnedAgentIds.includes(agentId)) {
-        this.state.pinnedAgentIds.unshift(agentId);
-      }
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
@@ -1853,9 +1913,6 @@ export class GrokBotServiceAdapter {
       );
       const newId = String(created.agent.id);
       this.state.mainAgentId = newId;
-      if (!this.state.pinnedAgentIds.includes(newId)) {
-        this.state.pinnedAgentIds.push(newId);
-      }
       this.saveState();
 
       const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
@@ -2366,6 +2423,9 @@ export class GrokBotServiceAdapter {
           sleepMs(500),
         ]);
       }
+      if (trackerBefore) {
+        await Promise.race([trackerBefore.donePromise, sleepMs(1500)]);
+      }
 
       // Guarantee `isRunning: false` settlement even if the run was external or exited prior to runTurn wrapper
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -2417,6 +2477,20 @@ export class GrokBotServiceAdapter {
         }
         const ctx = tm.sessionStore.ctx;
         await session.agentStore?.resetFromDb?.(ctx);
+
+        const freshLiveSessions = new Set<any>();
+        if (tm.sessions?.activeSession?.id === agentId) {
+          freshLiveSessions.add(tm.sessions.activeSession);
+        }
+        const freshMappedLive = tm.sessions?.liveSessions?.get?.(agentId);
+        if (freshMappedLive) {
+          freshLiveSessions.add(freshMappedLive);
+        }
+        for (const liveSession of freshLiveSessions) {
+          if (liveSession && liveSession !== session) {
+            await liveSession.agentStore?.resetFromDb?.(ctx);
+          }
+        }
 
         const agentDir: string =
           typeof tm.sessionStore.getAgentDir === "function"
@@ -2532,66 +2606,153 @@ export class GrokBotServiceAdapter {
           if (remainingUserEntries.length === 0) {
             session.db.set("latestRootBlobId", new Uint8Array());
             await session.agentStore?.resetFromDb?.(ctx);
+            await session.agentStore?.getBlobStore?.()?.flush?.(ctx);
             if (workerPool && typeof workerPool.clearBlobs === "function") {
               await workerPool.clearBlobs(agentId, blobDbPath, dbPath);
             }
           } else if (session.agentStore) {
+            await session.agentStore.resetFromDb?.(ctx);
+            const blobStore = session.agentStore.getBlobStore?.();
             const rawStructure = session.agentStore.getConversationStateStructure?.();
             const structure = typeof rawStructure?.clone === "function" ? rawStructure.clone() : undefined;
-            if (structure && Array.isArray(structure.turns) && structure.turns.length > 0) {
-              let cutIdx = -1;
-              // Match exact rolled-back user turn by `messageId` or steered prompt text from the tail
-              for (let i = structure.turns.length - 1; i >= 0; i--) {
-                try {
-                  const singleProbe = structure.clone();
-                  singleProbe.turns = [structure.turns[i]];
-                  const deserialized = await session.agentStore.deserializeConversationStateStructure(
-                    ctx,
-                    singleProbe,
-                  );
-                  const ct = deserialized?.turns?.[0];
-                  if (ct?.turn?.case === "agentConversationTurn") {
-                    const um = ct.turn.value?.userMessage;
-                    const umId = typeof um?.messageId === "string" ? um.messageId : "";
-                    const umText = typeof um?.text === "string" ? um.text.trim() : "";
-                    if (
-                      (rolledBackUserEntry?.id && umId === rolledBackUserEntry.id) ||
-                      (um?.turnSteer === true &&
-                        typeof rolledBackUserEntry?.content === "string" &&
-                        umText === rolledBackUserEntry.content.trim())
-                    ) {
-                      cutIdx = i;
-                      break;
+            if (structure) {
+              const targetEntryId = typeof rolledBackUserEntry?.id === "string" ? rolledBackUserEntry.id : "";
+              const targetText =
+                typeof rolledBackUserEntry?.content === "string" ? rolledBackUserEntry.content.trim() : "";
+              let mutated = false;
+
+              if (Array.isArray(structure.turns) && structure.turns.length > 0) {
+                let cutIdx = -1;
+                // Match exact rolled-back user turn by `messageId` or user prompt text from the tail
+                for (let i = structure.turns.length - 1; i >= 0; i--) {
+                  try {
+                    const singleProbe = structure.clone();
+                    singleProbe.turns = [structure.turns[i]];
+                    const deserialized = await session.agentStore.deserializeConversationStateStructure(
+                      ctx,
+                      singleProbe,
+                    );
+                    const ct = deserialized?.turns?.[0];
+                    if (ct?.turn?.case === "agentConversationTurn") {
+                      const um = ct.turn.value?.userMessage;
+                      const umId = typeof um?.messageId === "string" ? um.messageId : "";
+                      const umText = typeof um?.text === "string" ? um.text.trim() : "";
+                      if (
+                        (targetEntryId && umId === targetEntryId) ||
+                        (targetText.length > 0 && umText === targetText)
+                      ) {
+                        cutIdx = i;
+                        break;
+                      }
                     }
+                  } catch {
+                    // Fallback to user-turn count below
                   }
-                } catch {
-                  // Fallback to user-turn count below
+                }
+
+                if (cutIdx < 0) {
+                  cutIdx = Math.min(remainingUserEntries.length, structure.turns.length - 1);
+                }
+
+                structure.turns = structure.turns.slice(0, cutIdx);
+                if (Array.isArray(structure.turnTimings) && structure.turnTimings.length > cutIdx) {
+                  structure.turnTimings = structure.turnTimings.slice(0, cutIdx);
+                }
+                mutated = true;
+              }
+
+              // Rewind `rootPromptMessagesJson` (which `ConversationStateHandle.fromStructure` hydrates into LLM prompt state)
+              if (
+                blobStore &&
+                typeof blobStore.getBlob === "function" &&
+                Array.isArray(structure.rootPromptMessagesJson) &&
+                structure.rootPromptMessagesJson.length > 0
+              ) {
+                let msgCutIdx = -1;
+                let lastUserMsgIdx = -1;
+                for (let k = structure.rootPromptMessagesJson.length - 1; k >= 0; k--) {
+                  try {
+                    const msgBytes = await blobStore.getBlob(ctx, structure.rootPromptMessagesJson[k]);
+                    if (!msgBytes) continue;
+                    const msgJsonText = Buffer.from(msgBytes).toString("utf8");
+                    const parsedMsg = JSON.parse(msgJsonText) as { role?: string; content?: unknown };
+                    if (parsedMsg?.role === "user") {
+                      if (lastUserMsgIdx < 0) {
+                        lastUserMsgIdx = k;
+                      }
+                      if (
+                        (targetEntryId && msgJsonText.includes(`[${targetEntryId}]`)) ||
+                        (targetText.length > 0 && msgJsonText.includes(targetText))
+                      ) {
+                        msgCutIdx = k;
+                        break;
+                      }
+                    }
+                  } catch {
+                    // Continue scanning remaining root prompt message blobs
+                  }
+                }
+
+                if (msgCutIdx < 0 && lastUserMsgIdx >= 0) {
+                  msgCutIdx = lastUserMsgIdx;
+                }
+                if (msgCutIdx >= 0) {
+                  structure.rootPromptMessagesJson = structure.rootPromptMessagesJson.slice(0, msgCutIdx);
+                  if (
+                    typeof structure.messageCountAtLastCompaction === "number" &&
+                    structure.messageCountAtLastCompaction > structure.rootPromptMessagesJson.length
+                  ) {
+                    structure.messageCountAtLastCompaction = undefined;
+                  }
+                  mutated = true;
                 }
               }
 
-              if (cutIdx < 0) {
-                cutIdx = Math.min(remainingUserEntries.length, structure.turns.length - 1);
+              if (Array.isArray(structure.pendingToolCalls) && structure.pendingToolCalls.length > 0) {
+                structure.pendingToolCalls = [];
+                mutated = true;
+              }
+              if (targetEntryId && Array.isArray(structure.recentUserMessageIds)) {
+                structure.recentUserMessageIds = structure.recentUserMessageIds.filter(
+                  (id: unknown) => id !== targetEntryId,
+                );
               }
 
-              structure.turns = structure.turns.slice(0, cutIdx);
-              await session.agentStore.handleCheckpoint(ctx, structure);
+              if (mutated) {
+                await session.agentStore.handleCheckpoint(ctx, structure);
+                await blobStore?.flush?.(ctx);
 
-              const liveRoot = session.db.get("latestRootBlobId") as Uint8Array | undefined;
-              if (
-                liveRoot &&
-                liveRoot.length > 0 &&
-                workerPool &&
-                typeof workerPool.clearStaleCheckpointRoots === "function"
-              ) {
-                await workerPool
-                  .clearStaleCheckpointRoots(
-                    agentId,
-                    blobDbPath,
-                    Buffer.from(liveRoot).toString("hex"),
-                    dbPath,
-                  )
-                  .catch(() => {});
+                const liveRoot = session.db.get("latestRootBlobId") as Uint8Array | undefined;
+                if (
+                  liveRoot &&
+                  liveRoot.length > 0 &&
+                  workerPool &&
+                  typeof workerPool.clearStaleCheckpointRoots === "function"
+                ) {
+                  await workerPool
+                    .clearStaleCheckpointRoots(
+                      agentId,
+                      blobDbPath,
+                      Buffer.from(liveRoot).toString("hex"),
+                      dbPath,
+                    )
+                    .catch(() => {});
+                }
               }
+            }
+          }
+
+          const liveSessionsToSync = new Set<any>();
+          if (tm.sessions?.activeSession?.id === agentId) {
+            liveSessionsToSync.add(tm.sessions.activeSession);
+          }
+          const mappedLive = tm.sessions?.liveSessions?.get?.(agentId);
+          if (mappedLive) {
+            liveSessionsToSync.add(mappedLive);
+          }
+          for (const liveSession of liveSessionsToSync) {
+            if (liveSession && liveSession !== session) {
+              await liveSession.agentStore?.resetFromDb?.(ctx);
             }
           }
 

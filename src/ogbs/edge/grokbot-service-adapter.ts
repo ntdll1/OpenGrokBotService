@@ -60,6 +60,10 @@ import {
 } from "../transcript-watch/server-transcript-ledger-db.ts";
 import type { ServerTranscriptLedgerDb } from "../transcript-watch/server-transcript-ledger-db.ts";
 import type { WatchGrokBotTranscriptsHub } from "../transcript-watch/watch-transcripts-hub.ts";
+import {
+  GroupRoomsController,
+  isRoomRawHostAgent,
+} from "./group-rooms-controller.ts";
 import type { AuthenticatedPrincipal, PkceAuthController } from "./pkce-auth-controller.ts";
 
 // Verified enum constants from `aiserver-v1-descriptors.ts`
@@ -115,15 +119,6 @@ const STORE_DB_FILENAME = "store.db";
 const MAX_PERSISTED_SEND_ACCEPTANCES = 512;
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
-
-function isRoomRawHostAgent(raw: any): boolean {
-  return Boolean(
-    raw?.isGroup === true ||
-      raw?.kind === "room" ||
-      raw?.kind === GROK_BOT_AGENT_KIND_ROOM ||
-      (raw?.isGroup === undefined && Array.isArray(raw?.memberAgentIds) && raw.memberAgentIds.length > 0),
-  );
-}
 
 export interface PersistedSendAcceptanceRecord {
   agentId: string;
@@ -419,6 +414,8 @@ export interface GrokBotServiceAdapterDeps {
   readonly fileBox?: IInspectableRemoteFileBox;
   readonly fileBridge?: RemoteFileAndStoreBridge;
   readonly userComputerHeartbeatMs?: number;
+  /** Maximum Bot-to-Bot `@mention` relay hops per room turn (defaults to 3). */
+  readonly maxBotChainHops?: number;
   /** Optional hook for M3 EnsureSandBox / GetSandBoxRunState delegation. */
   readonly ensureSandBoxOverride?: (
     req: AnyMessage,
@@ -453,6 +450,7 @@ function toBigIntMs(ms: number | undefined, fallbackMs: number): bigint {
 export class GrokBotServiceAdapter {
   private readonly deps: GrokBotServiceAdapterDeps;
   public readonly fileBridge: RemoteFileAndStoreBridge | undefined;
+  public readonly groupRooms: GroupRoomsController;
   private readonly stateFilePath: string;
   private state: PersistedUserControlState;
   private readonly userComputerHeartbeatMs: number;
@@ -548,11 +546,37 @@ export class GrokBotServiceAdapter {
     fs.mkdirSync(this.blobsDir, { recursive: true });
     this.blobOwnership = BlobOwnershipStore.forBlobsDir(this.blobsDir);
 
+    this.groupRooms = new GroupRoomsController({
+      host: deps.host,
+      ledgerDb: deps.ledgerDb,
+      watchHub: deps.watchHub,
+      resolveHostAgentDir: (agentId: string, session?: any) => this.resolveHostAgentDir(agentId, session),
+      listRawHostAgents: () => this.listRawHostAgents(),
+      authorizeMemberOwner: (memberAgentId: string, principal: AuthenticatedPrincipal) => {
+        this.ensurePrincipalWorkerForAgent(memberAgentId, principal, {
+          requireRegisteredOrOwned: true,
+        });
+      },
+      flushAgentPublisherDrained: (agentId: string) => this.flushAgentPublisherDrained(agentId),
+      healOpenTurnEntriesInLedger: (agentId: string, sessionId: string) =>
+        this.healOpenTurnEntriesInLedger(agentId, sessionId),
+      syncAgentPreviewClientState: (agentId: string, userId?: number) =>
+        this.syncAgentPreviewClientState(agentId, userId),
+      resolveSessionAlias: (agentId: string) => this.lastSessionAliasByAgent.get(agentId) ?? "",
+      predictNextSendEntryId: (entries: readonly any[]) =>
+        predictNextTranscriptEntryId(entries, "send-message"),
+      isIntentionalAbortError: isIntentionalTurnAbortError,
+      classifyFailureCode: classifyTurnFailureCode,
+      summarizeError: summarizeTurnError,
+      ...(deps.maxBotChainHops !== undefined ? { maxBotChainHops: deps.maxBotChainHops } : {}),
+    });
+
     // 1. Heal any stranded `streaming: true` / `isStreaming: true` / pending `tool-call` entries from prior crashes
     this.recoverStrandedEntriesOnStartup();
 
     // 2. Wire `SandHost` / `TranscriptManager` / `InferencePort` live turn lifecycle & token streaming bridge
     this.installTurnAndStreamingBridge();
+    this.groupRooms.installBridge();
 
     // 3. Wire `RoutingTurnExecutionProvider` live ACP streaming sink & session resolver
     this.installAcpStreamingBridge();
@@ -1949,10 +1973,15 @@ export class GrokBotServiceAdapter {
       tracker.interruptRequested = true;
     }
 
+    const roomPreempt = this.groupRooms.isRoomAgentId(agentId)
+      ? this.groupRooms.preemptActiveRoomTurn(agentId, reason)
+      : { hadActiveRun: false };
+
     const hadViaTm = Boolean(tm.interruptAgentRun?.(agentId));
     const hadViaRegistry = Boolean(tm.runnerRegistry?.interruptRun?.(agentId, reason, "user_interrupt"));
     const settlingDone = this.settlingTurnsByAgent.get(agentId);
-    const hadActiveRun = hadViaTm || hadViaRegistry || Boolean(tracker) || Boolean(settlingDone);
+    const hadActiveRun =
+      roomPreempt.hadActiveRun || hadViaTm || hadViaRegistry || Boolean(tracker) || Boolean(settlingDone);
 
     if (typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
       await Promise.race([
@@ -1960,7 +1989,7 @@ export class GrokBotServiceAdapter {
         sleepMs(500),
       ]);
     }
-    const waitDone = tracker?.donePromise ?? settlingDone;
+    const waitDone = tracker?.donePromise ?? roomPreempt.donePromise ?? settlingDone;
     if (waitDone) {
       await Promise.race([waitDone, sleepMs(1500)]);
     }
@@ -2707,16 +2736,32 @@ export class GrokBotServiceAdapter {
 
     registerUnary("aiserver.v1.GrokBotService", "CreateGrokBotRoom", async (req, principal) => {
       const name = String(req?.name || "Multi-Bot Room").trim() || "Multi-Bot Room";
-      const memberIds = Array.isArray(req?.memberAgentIds)
-        ? req.memberAgentIds.map(String).filter(Boolean)
-        : [];
+      const requestedRoomId =
+        typeof req?.agentId === "string" && req.agentId.trim().length > 0
+          ? req.agentId.trim()
+          : undefined;
+      const memberIds = await this.groupRooms.validateAndAuthorizeRoomMemberIds(
+        requestedRoomId,
+        req?.memberAgentIds,
+        principal,
+      );
       const createdGroup = await (this.deps.host.sandHost.transcript as any).createGroup({
-        ...(req?.agentId ? { id: String(req.agentId) } : {}),
+        ...(requestedRoomId ? { id: requestedRoomId } : {}),
         name,
         description: String(req?.description ?? ""),
         memberIds,
       });
       const roomId = String(createdGroup.agent.id);
+      const avatarPatch: Record<string, unknown> = {};
+      if (typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0) {
+        avatarPatch.avatarShape = req.avatarShape.trim();
+      }
+      if (typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0) {
+        avatarPatch.avatarColor = req.avatarColor.trim();
+      }
+      if (Object.keys(avatarPatch).length > 0) {
+        await this.deps.host.sandHost.transcript.updateAgent(roomId, avatarPatch);
+      }
       this.ensurePrincipalWorkerForAgent(roomId, principal, { isCreate: true });
       const protoRoom = await this.getMappedAgentOrThrow(roomId, principal);
       await this.deps.watchHub.publishRosterChanged({
@@ -2733,10 +2778,8 @@ export class GrokBotServiceAdapter {
       if (!roomId) {
         throw ConnectRpcError.invalidArgument("SetGrokBotRoomMembers requires agentId");
       }
-      const memberIds = Array.isArray(req?.memberAgentIds)
-        ? req.memberAgentIds.map(String).filter(Boolean)
-        : [];
-      await this.deps.host.sandHost.transcript.setGroupMembers(roomId, memberIds);
+      this.ensurePrincipalWorkerForAgent(roomId, principal);
+      await this.groupRooms.setRoomMembers(roomId, req?.memberAgentIds, principal);
       const protoRoom = await this.getMappedAgentOrThrow(roomId, principal);
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_ROOM_MEMBERS_CHANGED,
@@ -2895,10 +2938,16 @@ export class GrokBotServiceAdapter {
             ? Number(BigInt(req.enterEpochMs))
             : undefined;
 
-        // 2. Check if an active 1v1 turn is already running for `agentId` -> route to `runner.steer(...)`!
+        // 2A. Multi-Bot Room Human Preemption: immediately preempt in-flight Bot chains on new human send
+        const isRoomTarget = this.groupRooms.isRoomAgentId(agentId);
+        if (isRoomTarget && this.groupRooms.hasActiveRoomRun(agentId)) {
+          this.groupRooms.preemptActiveRoomTurn(agentId, "human_preemption");
+        }
+
+        // 2B. Check if an active 1v1 turn is already running for `agentId` -> route to `runner.steer(...)`!
         let activeTracker = this.activeTurnsByAgent.get(agentId);
         const isRunningInLifecycle = Boolean(tm.runLifecycle?.runningAgentIds?.()?.has?.(agentId));
-        if ((activeTracker || isRunningInLifecycle) && attachmentPaths.length === 0) {
+        if (!isRoomTarget && (activeTracker || isRunningInLifecycle) && attachmentPaths.length === 0) {
           let steerOutcome:
             | boolean
             | { kind?: string; deliveredAtStepBoundary?: Promise<boolean> }
@@ -3285,15 +3334,20 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "InterruptGrokBotAgentRun", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "InterruptGrokBotAgentRun", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("InterruptGrokBotAgentRun requires agentId");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
       const reason = typeof req?.reason === "string" && req.reason.trim().length > 0
         ? req.reason.trim()
         : "user_interrupt";
       const canonicalSessionId = normalizeGrokBotSessionId(req?.sessionId);
+
+      const roomPreempt = this.groupRooms.isRoomAgentId(agentId)
+        ? this.groupRooms.preemptActiveRoomTurn(agentId, reason)
+        : { hadActiveRun: false };
 
       const trackerBefore = this.activeTurnsByAgent.get(agentId);
       if (trackerBefore) {
@@ -3305,7 +3359,11 @@ export class GrokBotServiceAdapter {
       const hadViaRegistry = Boolean(tm.runnerRegistry?.interruptRun?.(agentId, reason, "user_interrupt"));
       const liveStateBefore = this.deps.watchHub.getAgentLiveState(agentId);
       const hadActiveRun =
-        hadViaTm || hadViaRegistry || Boolean(trackerBefore) || Boolean(liveStateBefore?.isRunning);
+        roomPreempt.hadActiveRun ||
+        hadViaTm ||
+        hadViaRegistry ||
+        Boolean(trackerBefore) ||
+        Boolean(liveStateBefore?.isRunning);
 
       if (hadActiveRun && typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
         await Promise.race([
@@ -3315,6 +3373,9 @@ export class GrokBotServiceAdapter {
       }
       if (trackerBefore) {
         await Promise.race([trackerBefore.donePromise, sleepMs(1500)]);
+      }
+      if (roomPreempt.donePromise) {
+        await Promise.race([roomPreempt.donePromise, sleepMs(1500)]);
       }
 
       // Guarantee `isRunning: false` settlement even if the run was external or exited prior to runTurn wrapper

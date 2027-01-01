@@ -1,0 +1,43 @@
+# Version control & local agent workspace metadata
+.git
+.gitignore
+.openclaw
+
+# Host dependencies & TypeScript build caches
+node_modules
+dist
+build
+*.tsbuildinfo
+
+# Local runtime state, SQLite databases & logs
+data
+*.db
+*.db-shm
+*.db-wal
+logs
+*.log
+
+# Verification artifacts, screenshots & test suites
+artifacts
+test
+
+# Zero proprietary code in build context or image layers:
+# exclude locally extracted e4c9fc7 runtime bundle and companion workers,
+# preserving only tracked TypeScript declaration files (.d.ts / .d.cts).
+src/ported/*
+src/ported/e4c9fc7-core.cjs
+!src/ported/*.d.ts
+!src/ported/*.d.cts
+
+# Local environment secrets & keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# OS & editor metadata
+.DS_Store
+Thumbs.db
+.idea
+.vscode

@@ -858,8 +858,8 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
 
     // Part A: Mid-stream AbortController cancellation
     let serverSocketClosed = false;
-    mockServer.enqueueHandler((_captured, req, res) => {
-      req.on("close", () => {
+    mockServer.enqueueHandler((_captured, _req, res) => {
+      res.on("close", () => {
         serverSocketClosed = true;
       });
       res.writeHead(200, {
@@ -888,22 +888,22 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
     );
 
     let receivedFirstChunk = false;
-    let abortElapsedMs = 0;
+    let tAbortStart = 0;
     await assert.rejects(
       async () => {
         for await (const chunk of abortStream.fullStream) {
           if (chunk.type === "text-delta") {
             receivedFirstChunk = true;
-            const t0 = performance.now();
+            tAbortStart = performance.now();
             abortController.abort(new Error("user_cancelled_mid_stream"));
-            // Next iteration must reject immediately
-            abortElapsedMs = Math.max(1, Math.round(performance.now() - t0));
           }
         }
       },
       (err: unknown) => err instanceof Error && err.message.includes("user_cancelled_mid_stream"),
     );
+    const abortElapsedMs = Math.max(1, Math.round(performance.now() - tAbortStart));
     assert.equal(receivedFirstChunk, true);
+    assert.ok(abortElapsedMs < 500, `Abort cancellation took too long: ${abortElapsedMs}ms`);
     await assert.rejects(abortStream.response, /user_cancelled_mid_stream/);
     await waitForCondition(() => serverSocketClosed, 2000);
 
@@ -1168,6 +1168,17 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
           setRequestId: () => {},
           finalize: () => {},
         });
+      }
+      const localToolPerm = booted.extensions.api(core.HostExtensions.LocalToolPermission);
+      if (localToolPerm && typeof localToolPerm === "object") {
+        localToolPerm.beginTurn ??= () => {};
+        localToolPerm.directionEpoch ??= () => 0;
+      }
+      const diskReminder = booted.extensions.api(core.HostExtensions.ForeverBox)?.diskPressureReminder;
+      if (diskReminder && typeof diskReminder === "object") {
+        diskReminder.claim ??= () => null;
+        diskReminder.commit ??= () => {};
+        diskReminder.release ??= () => {};
       }
 
       const turnExecution = booted.extensions.api(core.HostExtensions.TurnExecution);

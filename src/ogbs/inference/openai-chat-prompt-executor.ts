@@ -116,6 +116,15 @@ function preventUnhandledRejection(promise: Promise<unknown>): void {
   void promise.catch(() => {});
 }
 
+function guardStreamReturnPromises(ret: SandPromptStreamReturn): SandPromptStreamReturn {
+  preventUnhandledRejection(ret.response);
+  preventUnhandledRejection(ret.usage);
+  preventUnhandledRejection(ret.extendedUsage);
+  preventUnhandledRejection(ret.providerMetadata);
+  preventUnhandledRejection(ret.invocationId);
+  return ret;
+}
+
 function isProprietaryThinkingPart(part: PromptContentPart | Record<string, unknown>): boolean {
   const partType = typeof part.type === "string" ? part.type : "";
   if (PROPRIETARY_THINKING_PART_TYPES.has(partType)) {
@@ -1395,14 +1404,14 @@ export class OpenAIChatPromptExecutor extends BasePromptExecutor {
       },
     };
 
-    return {
+    return guardStreamReturnPromises({
       fullStream,
       response: responsePromise,
       usage: usagePromise,
       extendedUsage: extendedUsagePromise,
       providerMetadata: providerMetadataPromise,
       invocationId: invocationIdPromise,
-    };
+    });
   }
 }
 
@@ -1411,9 +1420,19 @@ export function buildWrappedOpenAIExecutor(
   cfg: OpenAIChatExecutorConfig,
 ): BasePromptExecutorType {
   const raw = new OpenAIChatPromptExecutor(new ProtoPromptBuilder(state), cfg);
+  const resized = imageResizingWithContentHashMiddleware(raw);
+  // `ImageResizingPromptExecutor.stream` creates outer async IIFE promises around `response`, `usage`,
+  // `extendedUsage`, and `providerMetadata`; attach noop `.catch()` handlers so `fullStream`-only consumers
+  // never trigger unhandled rejections on abort/HTTP error while preserving full rejection semantics on `await`.
+  const origResizedStream = resized.stream.bind(resized);
+  resized.stream = (
+    ctx: SandContext,
+    invocationId: string,
+    tools?: SandToolSchema[],
+    options?: PromptStreamOptions,
+  ) => guardStreamReturnPromises(origResizedStream(ctx, invocationId, tools, options));
+
   return new TrailingEmptyAssistantRemovalMiddleware(
-    new ContinuationInjectorMiddleware(
-      imageResizingWithContentHashMiddleware(raw),
-    ),
+    new ContinuationInjectorMiddleware(resized),
   );
 }

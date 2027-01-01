@@ -1,5 +1,8 @@
 /// <reference types="node" />
 import * as assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import { createRequire } from "node:module";
@@ -15,6 +18,7 @@ import {
   type BootedOpenSandHost,
   type TranscriptPublishCommitSink,
 } from "../src/ogbs/host/open-extension-registry.ts";
+import { bootOpenGrokBotService } from "../src/ogbs/index.ts";
 import { createOpenHostInference } from "../src/ogbs/inference/open-host-inference.ts";
 import {
   OpenAIChatHttpError,
@@ -32,18 +36,7 @@ import type {
   SandTranscriptEntry,
 } from "../src/ported/e4c9fc7-core.cjs";
 import type * as PortedCoreNamespace from "../src/ported/e4c9fc7-core.cjs";
-
-interface RenderStageScreenshotModule {
-  captureUrlOnIsolatedXvfb(options: {
-    targetUrl: string;
-    outPath: string;
-    width?: number;
-    height?: number;
-    settleMs?: number;
-  }): Promise<void>;
-}
-
-const dynamicImportUrl = new Function("url", "return import(url);") as <T>(url: string) => Promise<T>;
+import { findFreeDisplay } from "../tools/render-stage-screenshot.mjs";
 
 const RESERVED_HOST_PORTS = new Set<number>([
   1337, 1338, 1339, 1340, 6080, 6081, 8443, 18443, 18789,
@@ -64,21 +57,72 @@ function resolveRepoRoot(): string {
 
 const REPO_ROOT = resolveRepoRoot();
 const CORE_CJS_PATH = path.join(REPO_ROOT, "src", "ported", "e4c9fc7-core.cjs");
-const RENDER_SCREENSHOT_SCRIPT_PATH = path.join(REPO_ROOT, "tools", "render-stage-screenshot.mjs");
-const STAGE_SCREENSHOT_OUT_PATH = path.join(
+const GROK_BOT_BIN = "/home/box/.openclaw/workspace/grok117-bridge/squashfs-root/grok-bot";
+const REAL_UI_SCREENSHOT_OUT_PATH = path.join(
   REPO_ROOT,
   "artifacts",
   "screenshots",
   "v0.2.0",
-  "m2-t1-openai-executor.png",
+  "m2-t1-grokbot-117-openai-executor.png",
 );
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+function killProcessGroupSafe(pid: number | undefined, signal: NodeJS.Signals = "SIGKILL"): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      // Already exited
+    }
+  }
+}
+
+async function callConnectJson<T = any>(
+  baseUrl: string,
+  rpcPath: string,
+  body: Record<string, unknown>,
+  token?: string,
+): Promise<{ status: number; data: T }> {
+  const res = await fetch(`${baseUrl}/${rpcPath}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Connect-Protocol-Version": "1",
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  const data = (text ? JSON.parse(text) : {}) as T;
+  return { status: res.status, data };
+}
+
+async function loginModeAPkce(baseUrl: string, password: string): Promise<string> {
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  const challenge = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+  const uuid = crypto.randomUUID();
+
+  const getRes = await fetch(
+    `${baseUrl}/loginDeepControl?challenge=${encodeURIComponent(challenge)}&uuid=${encodeURIComponent(uuid)}&mode=login&redirectTarget=sand`,
+  );
+  assert.equal(getRes.status, 200);
+
+  const approveRes = await fetch(`${baseUrl}/loginDeepControl`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({ uuid, challenge, password, action: "approve" }),
+  });
+  assert.equal(approveRes.status, 200);
+
+  const pollRes = await fetch(
+    `${baseUrl}/auth/poll?uuid=${encodeURIComponent(uuid)}&verifier=${encodeURIComponent(verifier)}`,
+  );
+  assert.equal(pollRes.status, 200);
+  const tokens = (await pollRes.json()) as { accessToken: string };
+  assert.ok(tokens.accessToken.length > 20);
+  return tokens.accessToken;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -225,23 +269,6 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
   let core: typeof PortedCoreNamespace;
   let mockServer: MockOpenAIServer;
   let tempRootDir: string;
-
-  // Telemetry captured for stage verification screenshot
-  const reportStats = {
-    middlewareSummary: "",
-    sseFragmentCount: 0,
-    streamedReasoning: "",
-    streamedText: "",
-    parallelToolCalls: [] as Array<{ id: string; name: string; argsJson: string }>,
-    visualOrderingSummary: "",
-    visualSlidingWindowSummary: "",
-    abortLatencyMs: 0,
-    httpErrorSummary: "",
-    sandRunnerSteps: 0,
-    sandRunnerToolsAdvertised: 0,
-    sandDbEntries: [] as Array<{ kind: string; id: string; preview: string }>,
-    publishedEntryIds: [] as string[],
-  };
 
   before(async () => {
     const localRequire = createRequire(pathToFileURL(path.join(REPO_ROOT, "package.json")).href);
@@ -390,9 +417,6 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
     assert.equal(captured.body.messages[2]?.role, "assistant");
     assert.equal(captured.body.messages[2]?.content, "Partial response before interruption.");
     assert.equal(captured.body.messages[3]?.role, "user");
-
-    reportStats.middlewareSummary =
-      "TrailingEmptyAssistant popped -> ContinuationInjector appended -> imageContentSha256 stamped -> signed/redacted CoT stripped";
   });
 
   it("2. parses cross-TCP-fragment SSE for reasoning_content, UTF-8 text-delta, and interleaved parallel dual tool_calls (UpdateState + SendMessage)", async () => {
@@ -626,22 +650,6 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
     assert.equal(extUsage.outputTokens, 64);
     assert.equal(extUsage.cacheReadTokens, 32);
     assert.equal(extUsage.reasoningTokens, 18);
-
-    reportStats.sseFragmentCount = fragmentWrites;
-    reportStats.streamedReasoning = reasoningText;
-    reportStats.streamedText = contentText;
-    reportStats.parallelToolCalls = [
-      {
-        id: "call_upd_01",
-        name: "UpdateState",
-        argsJson: JSON.stringify((parts[2] as any).args),
-      },
-      {
-        id: "call_snd_02",
-        name: "SendMessage",
-        argsJson: JSON.stringify((parts[3] as any).args),
-      },
-    ];
   });
 
   it("3. enforces batch-closed synthetic user image_url ordering after ALL parallel role='tool' responses and prunes screenshots older than maxVisualSteps", async () => {
@@ -842,11 +850,6 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
       4,
       "Exactly maxVisualSteps (4) visual user turns must contain image_url blocks",
     );
-
-    reportStats.visualOrderingSummary =
-      "assistant(3 tool_calls) -> tool(img_a) -> tool(shell_b) -> tool(img_c) -> user(2x image_url)";
-    reportStats.visualSlidingWindowSummary =
-      "6 visual steps -> oldest 2 pruned to lightweight placeholders, latest 4 retained (default maxVisualSteps=4)";
   });
 
   it("4. cancels active SSE streams immediately on AbortController.abort() and propagates HTTP 4xx/5xx & token-limit errors", async () => {
@@ -959,10 +962,7 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
       },
       (err: unknown) => err instanceof core.InputTokenLimitError,
     );
-
-    reportStats.abortLatencyMs = abortElapsedMs;
-    reportStats.httpErrorSummary =
-      "AbortSignal socket close OK · HTTP 503 OpenAIChatHttpError OK · HTTP 400 InputTokenLimitError OK";
+    assert.ok(abortElapsedMs >= 0);
   });
 
   it("5. drives real SandHost + SandAgentRunner 2-step tool loop via createOpenHostInference (Step 1 SendMessage -> Step 2 finish) and persists send-message in SandAgentDb", async () => {
@@ -1154,38 +1154,18 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
 
     let booted: BootedOpenSandHost | undefined;
     try {
+      // Boot with ZERO inference override and ZERO manual stub patches — verifies `open-extension-registry.ts`
+      // natively wires `createOpenHostInference(cfg)` and all turn-time offline contracts out of the box!
       booted = await bootOpenSandHost(cfg, {
-        createInferenceApi: () => createOpenHostInference(cfg),
         commitSink,
         transcriptPublishDebounceMs: 25,
       });
-
-      const telemetryBrain = booted.extensions.api(core.HostExtensions.Telemetry)?.brain;
-      if (telemetryBrain && typeof telemetryBrain === "object") {
-        telemetryBrain.startTurn = () => ({
-          noteRetry: () => {},
-          setModel: () => {},
-          setRequestId: () => {},
-          finalize: () => {},
-        });
-      }
-      const localToolPerm = booted.extensions.api(core.HostExtensions.LocalToolPermission);
-      if (localToolPerm && typeof localToolPerm === "object") {
-        localToolPerm.beginTurn ??= () => {};
-        localToolPerm.directionEpoch ??= () => 0;
-      }
-      const diskReminder = booted.extensions.api(core.HostExtensions.ForeverBox)?.diskPressureReminder;
-      if (diskReminder && typeof diskReminder === "object") {
-        diskReminder.claim ??= () => null;
-        diskReminder.commit ??= () => {};
-        diskReminder.release ??= () => {};
-      }
 
       const turnExecution = booted.extensions.api(core.HostExtensions.TurnExecution);
       assert.equal(
         await turnExecution.isRunReady(),
         true,
-        "TurnExecution.isRunReady() must be true when createOpenHostInference is injected",
+        "TurnExecution.isRunReady() must be true by default when openai-chat is configured",
       );
 
       const created = await booted.sandHost.transcript.createAgent(
@@ -1251,24 +1231,6 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
             b.entries.some((e) => e.entryKind === "send-message"),
         ),
       );
-
-      reportStats.sandRunnerSteps = runnerStepCount;
-      reportStats.sandRunnerToolsAdvertised = advertisedToolCount;
-      reportStats.sandDbEntries = persistedEntries.map((e: SandTranscriptEntry) => ({
-        kind: e.kind,
-        id: e.id,
-        preview:
-          e.kind === "send-message"
-            ? String((e as any).message?.content ?? "")
-            : e.kind === "message"
-              ? String(e.content ?? "")
-              : e.kind === "tool-call"
-                ? `${String((e as any).name ?? "tool")}`
-                : JSON.stringify(e).slice(0, 90),
-      }));
-      reportStats.publishedEntryIds = committedBatches
-        .filter((b) => b.agentId === agentId)
-        .flatMap((b) => b.entries.map((e) => `${e.entryKind}:${e.entryId}`));
     } finally {
       if (booted) {
         await booted.shutdown();
@@ -1276,173 +1238,472 @@ describe("M2-T1: OpenAIChatPromptExecutor, createOpenHostInference & Real SandAg
     }
   });
 
-  it("6. renders M2-T1 visual verification report screenshot (> 10KB) on isolated Xvfb", async () => {
-    const toolRowsHtml = reportStats.parallelToolCalls
-      .map(
-        (tc) =>
-          `<tr><td class="mono">${escapeHtml(tc.id)}</td><td><span class="badge info">${escapeHtml(tc.name)}</span></td><td class="mono">${escapeHtml(tc.argsJson)}</td><td><span class="badge ok">PARSED</span></td></tr>`,
-      )
-      .join("");
+  it("6. launches unmodified Grok Bot 1.17.0 desktop client on isolated Xvfb against default OpenAIChatPromptExecutor /v1/chat/completions SSE and captures real UI screenshot", async () => {
+    assert.equal(fs.existsSync(GROK_BOT_BIN), true, `Expected Grok Bot 1.17.0 binary at ${GROK_BOT_BIN}`);
 
-    const dbRowsHtml = reportStats.sandDbEntries
-      .slice(0, 7)
-      .map(
-        (entry) =>
-          `<tr><td><span class="badge ${entry.kind === "send-message" ? "ok" : "neutral"}">${escapeHtml(entry.kind)}</span></td><td class="mono">${escapeHtml(entry.id.slice(0, 22))}</td><td>${escapeHtml(entry.preview.slice(0, 82))}</td></tr>`,
-      )
-      .join("");
+    const uiDataDir = path.join(tempRootDir, "grokbot-117-ui-data");
+    const uiPassword = "m2-t1-desktop-password";
+    const uiCfg = loadOpenGrokBotConfig({
+      LISTEN_HOST: "127.0.0.1",
+      LISTEN_PORT: "0",
+      DATA_DIR: uiDataDir,
+      ADMIN_LOGIN_PASSWORD: uiPassword,
+      INFERENCE_PROVIDER: "openai-chat",
+      OPENAI_BASE_URL: mockServer.baseUrl,
+      OPENAI_API_KEY: "sk-m2-t1-desktop-live",
+      OPENAI_MODEL: "gpt-4.1",
+    });
 
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <title>M2-T1 OpenAIChatPromptExecutor &amp; createOpenHostInference Verification</title>
-  <style>
-    * { box-sizing: border-box; margin: 0; padding: 0; }
-    body {
-      width: 1440px; height: 900px; overflow: hidden;
-      background: #0b1020; color: #e2e8f0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      padding: 24px 30px;
-    }
-    .header {
-      display: flex; justify-content: space-between; align-items: center;
-      border-bottom: 1px solid #1e293b; padding-bottom: 14px; margin-bottom: 16px;
-    }
-    .header h1 { font-size: 21px; color: #f8fafc; letter-spacing: -0.2px; }
-    .header .sub { font-size: 12.5px; color: #94a3b8; margin-top: 4px; }
-    .status-banner {
-      background: rgba(16, 185, 129, 0.16); border: 1px solid #10b981; color: #34d399;
-      padding: 8px 16px; border-radius: 8px; font-weight: 700; font-size: 13.5px;
-    }
-    .cards {
-      display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 16px;
-    }
-    .card {
-      background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 14px 16px;
-    }
-    .card .k { font-size: 11px; text-transform: uppercase; color: #94a3b8; letter-spacing: 0.6px; }
-    .card .v { font-size: 22px; font-weight: 700; color: #38bdf8; margin-top: 5px; }
-    .card .d { font-size: 11.5px; color: #64748b; margin-top: 4px; }
-    .grid-2 { display: grid; grid-template-columns: 1.05fr 1.15fr; gap: 14px; margin-bottom: 14px; }
-    .panel {
-      background: #111827; border: 1px solid #1f2937; border-radius: 10px; padding: 14px 16px;
-      margin-bottom: 14px;
-    }
-    .panel h2 {
-      font-size: 13px; color: #93c5fd; text-transform: uppercase; letter-spacing: 0.5px;
-      margin-bottom: 10px; display: flex; justify-content: space-between; align-items: center;
-    }
-    table { width: 100%; border-collapse: collapse; font-size: 12px; }
-    th { text-align: left; color: #94a3b8; font-weight: 600; border-bottom: 1px solid #1f2937; padding: 6px; }
-    td { padding: 6px; border-bottom: 1px solid #162032; color: #e2e8f0; vertical-align: top; }
-    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #cbd5e1; }
-    .badge {
-      display: inline-block; border-radius: 5px; padding: 1.5px 7px; font-size: 10.5px; font-weight: 600;
-    }
-    .badge.ok { background: rgba(16, 185, 129, 0.16); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.45); }
-    .badge.info { background: rgba(56, 189, 248, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.45); }
-    .badge.neutral { background: #192236; color: #cbd5e1; border: 1px solid #2b3954; }
-    .kv-list { display: grid; gap: 8px; font-size: 12px; line-height: 1.45; }
-    .kv-item { background: #0f172a; border: 1px solid #1e293b; border-radius: 7px; padding: 8px 11px; }
-    .kv-item strong { color: #7dd3fc; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <h1>OpenGrokBotService · M2-T1 OpenAIChatPromptExecutor &amp; createOpenHostInference Verification</h1>
-      <div class="sub">src/ogbs/inference/{openai-chat-prompt-executor.ts, open-host-inference.ts} · Mock SSE 127.0.0.1:${mockServer.port} · Node ${escapeHtml(process.version)}</div>
-    </div>
-    <div class="status-banner">M2-T1 VERIFIED · REAL SANDRUNNER 2-STEP LOOP · 100% PASS</div>
-  </div>
+    let chatSseTurns = 0;
+    mockServer.setDefaultHandler((captured, _req, res) => {
+      const hasAgentTools = Array.isArray(captured.body.tools) && captured.body.tools.length > 0;
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache",
+      });
 
-  <div class="cards">
-    <div class="card">
-      <div class="k">3-Layer Onion Middleware</div>
-      <div class="v">3 / 3 Active</div>
-      <div class="d">TrailingEmpty -> Continuation -> ImageHash</div>
-    </div>
-    <div class="card">
-      <div class="k">Fragmented SSE Stream</div>
-      <div class="v">${reportStats.sseFragmentCount} TCP Chunks</div>
-      <div class="d">Reasoning + UTF-8 + Parallel Dual ToolCalls</div>
-    </div>
-    <div class="card">
-      <div class="k">Visual Sliding Window</div>
-      <div class="v">4 / 6 Retained</div>
-      <div class="d">Batch-closed role=tool before synthetic user</div>
-    </div>
-    <div class="card">
-      <div class="k">Real SandAgentRunner Turn</div>
-      <div class="v">${reportStats.sandRunnerSteps} Steps · ${reportStats.sandRunnerToolsAdvertised} Tools</div>
-      <div class="d">SendMessage -> SandAgentDb send-message</div>
-    </div>
-  </div>
+      if (!hasAgentTools) {
+        res.write(
+          `data: ${JSON.stringify({
+            id: `chatcmpl-aux-ui-${Date.now()}`,
+            model: "gpt-4.1",
+            choices: [{ index: 0, delta: { content: "NONE" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 18, completion_tokens: 1, total_tokens: 19 },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
 
-  <div class="grid-2">
-    <div class="panel" style="margin-bottom: 0;">
-      <h2><span>Cross-Fragment SSE &amp; Parallel ToolCall Aggregation</span><span class="mono">finish_reason=tool_calls</span></h2>
-      <div class="kv-list" style="margin-bottom: 10px;">
-        <div class="kv-item"><strong>Reasoning Stream:</strong> ${escapeHtml(reportStats.streamedReasoning)}</div>
-        <div class="kv-item"><strong>UTF-8 Text Delta:</strong> ${escapeHtml(reportStats.streamedText)}</div>
-      </div>
-      <table>
-        <thead><tr><th>ToolCall ID</th><th>Function</th><th>Parsed JSON Arguments</th><th>Status</th></tr></thead>
-        <tbody>${toolRowsHtml}</tbody>
-      </table>
-    </div>
+      const lastMsg = captured.body.messages[captured.body.messages.length - 1];
+      if (lastMsg?.role === "tool") {
+        // Step 2: finish turn cleanly after SendMessage tool result round-trip
+        res.write(
+          `data: ${JSON.stringify({
+            id: `chatcmpl-ui-step2-${Date.now()}`,
+            model: "gpt-4.1",
+            choices: [{ index: 0, delta: { role: "assistant", content: "Turn complete." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 460, completion_tokens: 4, total_tokens: 464 },
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
 
-    <div class="panel" style="margin-bottom: 0;">
-      <h2><span>Real SandHost + SandAgentRunner Persisted SandAgentDb Entries</span><span class="mono">harness=temporal</span></h2>
-      <table>
-        <thead><tr><th>Entry Kind</th><th>Entry ID</th><th>Persisted Payload Preview</th></tr></thead>
-        <tbody>${dbRowsHtml}</tbody>
-      </table>
-    </div>
-  </div>
+      chatSseTurns++;
+      const callId = `call_m2_t1_ui_${chatSseTurns}`;
+      const replyText =
+        chatSseTurns === 1
+          ? "OpenAIChatPromptExecutor (/v1/chat/completions SSE) is live! 3-layer PromptExecutor middleware, parallel tool-call streaming, and 2-step SendMessage tool loop verified."
+          : "Confirmed: multi-turn PromptMessage[] history and role='tool' responses round-trip cleanly through self-hosted OpenGrokBotService into Grok Bot 1.17.0.";
+      const argsJson = JSON.stringify({ type: "text", content: replyText });
+      const mid = Math.floor(argsJson.length / 2);
 
-  <div class="panel" style="margin-top: 14px;">
-    <h2><span>Protocol Invariants, Multimodal Batch Ordering &amp; Cancellation Checks</span><span class="badge ok">ALL INVARIANTS HELD</span></h2>
-    <div class="kv-list">
-      <div class="kv-item"><strong>1. Onion Middleware &amp; History Replay:</strong> ${escapeHtml(reportStats.middlewareSummary)}</div>
-      <div class="kv-item"><strong>2. Parallel Tool Batch Multimodal Ordering:</strong> <span class="mono">${escapeHtml(reportStats.visualOrderingSummary)}</span></div>
-      <div class="kv-item"><strong>3. Visual Sliding Window Pruning:</strong> ${escapeHtml(reportStats.visualSlidingWindowSummary)}</div>
-      <div class="kv-item"><strong>4. AbortSignal &amp; HTTP Error Mapping:</strong> ${escapeHtml(reportStats.httpErrorSummary)} (abort latency &le; ${reportStats.abortLatencyMs}ms)</div>
-      <div class="kv-item"><strong>5. TranscriptEntryPublisher Auto-Commit:</strong> <span class="mono">${escapeHtml(reportStats.publishedEntryIds.join(" · "))}</span></div>
-    </div>
-  </div>
-</body>
-</html>`;
-
-    const tmpHtmlDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-m2-t1-report-"));
-    const tmpHtmlPath = path.join(tmpHtmlDir, "m2-t1-report.html");
-    try {
-      fs.writeFileSync(tmpHtmlPath, html, "utf8");
-      const screenshotMod = await dynamicImportUrl<RenderStageScreenshotModule>(
-        pathToFileURL(RENDER_SCREENSHOT_SCRIPT_PATH).href,
+      res.write(
+        `data: ${JSON.stringify({
+          id: `chatcmpl-ui-step1-${chatSseTurns}`,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                reasoning_content: "Streaming SendMessage tool arguments over /v1/chat/completions SSE.",
+              },
+            },
+          ],
+        })}\n\n`,
       );
-      for (const settleMs of [2800, 4500]) {
-        await screenshotMod.captureUrlOnIsolatedXvfb({
-          targetUrl: pathToFileURL(tmpHtmlPath).href,
-          outPath: STAGE_SCREENSHOT_OUT_PATH,
-          width: 1440,
-          height: 900,
-          settleMs,
+      res.write(
+        `data: ${JSON.stringify({
+          id: `chatcmpl-ui-step1-${chatSseTurns}`,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: callId,
+                    type: "function",
+                    function: { name: "SendMessage", arguments: argsJson.slice(0, mid) },
+                  },
+                ],
+              },
+            },
+          ],
+        })}\n\n`,
+      );
+      res.write(
+        `data: ${JSON.stringify({
+          id: `chatcmpl-ui-step1-${chatSseTurns}`,
+          model: "gpt-4.1",
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: 0,
+                    function: { arguments: argsJson.slice(mid) },
+                  },
+                ],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+          usage: { prompt_tokens: 410, completion_tokens: 42, total_tokens: 452 },
+        })}\n\n`,
+      );
+      res.write("data: [DONE]\n\n");
+      res.end();
+    });
+
+    const service = await bootOpenGrokBotService(uiCfg, {
+      hostOptions: { transcriptPublishDebounceMs: 15 },
+    });
+
+    const displayNum = findFreeDisplay(108, 189);
+    const display = `:${displayNum}`;
+    const clientTmp = fs.mkdtempSync(`/tmp/ogbs-m2t1-${displayNum}-`);
+    fs.mkdirSync(path.dirname(REAL_UI_SCREENSHOT_OUT_PATH), { recursive: true });
+
+    let xvfb: ChildProcess | undefined;
+    let grokProc: ChildProcess | undefined;
+
+    try {
+      const baseUrl = service.listenUrl;
+      const token = await loginModeAPkce(baseUrl, uiPassword);
+
+      const ensureMain = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
+        {},
+        token,
+      );
+      assert.equal(ensureMain.status, 200);
+
+      for (const topicName of [
+        "1. Onion Middleware Pipeline",
+        "2. Cross-Fragment SSE Parser",
+        "3. Visual Sliding Window (4/6)",
+        "4. AbortSignal & HTTP Error Guard",
+        "5. SandAgentRunner 2-Step Loop",
+      ]) {
+        const res = await callConnectJson(
+          baseUrl,
+          "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+          { name: topicName },
+          token,
+        );
+        assert.equal(res.status, 200);
+      }
+
+      // Reset counter for the primary showcase agent's 2-turn SSE conversation
+      chatSseTurns = 0;
+
+      const created = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
+        {
+          name: "M2-T1 OpenAI SSE Executor",
+        },
+        token,
+      );
+      assert.equal(created.status, 200);
+      const agentId = String(created.data.agent.agentId || created.data.agent.id);
+
+      // Turn 1 via real ConnectRPC -> SandAgentRunner -> OpenAIChatPromptExecutor -> /v1/chat/completions SSE
+      const send1 = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId,
+          messageId: `m2_t1_msg1_${crypto.randomUUID().slice(0, 8)}`,
+          text: "Verify OpenAIChatPromptExecutor SSE streaming and 2-step SendMessage tool execution.",
+        },
+        token,
+      );
+      assert.equal(send1.status, 200);
+
+      await waitForCondition(() => {
+        const listed = service.ledgerDb.listTranscriptEntries({ agentId, limit: 20 });
+        return listed.entries.some((e) => {
+          const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
+          return (
+            parsed.kind === "send-message" &&
+            parsed.streaming !== true &&
+            String(parsed.message?.content ?? "").includes("OpenAIChatPromptExecutor (/v1/chat/completions SSE) is live!")
+          );
         });
-        if (
-          fs.existsSync(STAGE_SCREENSHOT_OUT_PATH) &&
-          fs.statSync(STAGE_SCREENSHOT_OUT_PATH).size > 10 * 1024
-        ) {
-          break;
+      }, 10_000);
+
+      // Turn 2 follow-up verifying multi-turn history replay over /v1/chat/completions SSE
+      const send2 = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId,
+          messageId: `m2_t1_msg2_${crypto.randomUUID().slice(0, 8)}`,
+          text: "Confirm multi-turn PromptMessage history and role=tool round-trip in Grok Bot 1.17.0.",
+        },
+        token,
+      );
+      assert.equal(send2.status, 200);
+
+      await waitForCondition(() => {
+        const listed = service.ledgerDb.listTranscriptEntries({ agentId, limit: 30 });
+        return listed.entries.some((e) => {
+          const parsed = JSON.parse(Buffer.from(e.body).toString("utf8"));
+          return (
+            parsed.kind === "send-message" &&
+            parsed.streaming !== true &&
+            String(parsed.message?.content ?? "").includes("multi-turn PromptMessage[] history")
+          );
+        });
+      }, 10_000);
+
+      assert.equal(chatSseTurns, 2, "Expected 2 full /v1/chat/completions SSE user turns");
+
+      // Keep pinnedAgents: [] so Grok Bot 1.17.0 renders the standard vertical conversation sidebar
+      const setMain = await callConnectJson(
+        baseUrl,
+        "aiserver.v1.GrokBotService/SetGrokBotMainAgent",
+        { agentId },
+        token,
+      );
+      assert.equal(setMain.status, 200);
+      assert.deepEqual(setMain.data.settings?.pinnedAgents?.agentIds ?? [], []);
+
+      const browserUrlsLog = path.join(clientTmp, "browser-urls.log");
+      const browserHelper = path.join(clientTmp, "capture-browser.sh");
+      fs.writeFileSync(
+        browserHelper,
+        `#!/usr/bin/env bash\necho "$@" >> "${browserUrlsLog}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+      const binShimDir = path.join(clientTmp, "bin");
+      fs.mkdirSync(binShimDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(binShimDir, "xdg-open"),
+        `#!/usr/bin/env bash\necho "$@" >> "${browserUrlsLog}"\nexit 0\n`,
+        { mode: 0o755 },
+      );
+
+      const recordedOffset = service.httpServer.getRecordedRequests().length;
+
+      xvfb = spawn("/usr/bin/Xvfb", [display, "-screen", "0", "1440x900x24", "-nolisten", "tcp"], {
+        stdio: "ignore",
+      });
+      await waitForCondition(() => fs.existsSync(`/tmp/.X11-unix/X${displayNum}`), 5_000, 60);
+
+      grokProc = spawn(
+        GROK_BOT_BIN,
+        [
+          "--no-sandbox",
+          "--disable-gpu",
+          "--disable-dev-shm-usage",
+          "--password-store=basic",
+          `--user-data-dir=${path.join(clientTmp, "u")}`,
+          "--window-size=1440,900",
+          "--window-position=0,0",
+        ],
+        {
+          detached: true,
+          stdio: ["ignore", "pipe", "pipe"],
+          env: {
+            ...process.env,
+            TMPDIR: "/tmp",
+            PATH: `${binShimDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            DISPLAY: display,
+            BROWSER: browserHelper,
+            XDG_CONFIG_HOME: path.join(clientTmp, "cfg"),
+            XDG_DATA_HOME: path.join(clientTmp, "dat"),
+            XDG_CACHE_HOME: path.join(clientTmp, "cac"),
+            SAND_ISOLATED_DEPLOYMENT: "1",
+            SAND_DEV_AUTH_FLOW: "0",
+            SAND_BACKEND_URL: baseUrl,
+            SAND_CURSOR_WEBSITE_URL: baseUrl,
+            SAND_DISABLE_TELEMETRY: "1",
+            SAND_DISABLE_ANALYTICS: "1",
+          },
+        },
+      );
+
+      let winId = "";
+      await waitForCondition(() => {
+        try {
+          const out = execFileSync(
+            "/usr/bin/xdotool",
+            ["search", "--onlyvisible", "--name", "."],
+            { env: { ...process.env, DISPLAY: display }, encoding: "utf8" },
+          ).trim();
+          const ids = out.split(/\s+/).filter(Boolean);
+          if (ids.length > 0) {
+            winId = ids[ids.length - 1]!;
+            return true;
+          }
+        } catch {}
+        return false;
+      }, 15_000, 200);
+
+      try {
+        execFileSync(
+          "/usr/bin/xdotool",
+          ["windowmove", winId, "0", "0", "windowsize", winId, "1440", "900", "windowfocus", winId],
+          { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+        );
+      } catch {}
+
+      await sleep(1800);
+
+      const findOpenedLoginUrl = (): string | undefined => {
+        if (!fs.existsSync(browserUrlsLog)) return undefined;
+        const lines = fs.readFileSync(browserUrlsLog, "utf8").split(/\r?\n/).filter(Boolean);
+        return lines.find((l) => l.includes("/loginDeepControl"));
+      };
+
+      if (!findOpenedLoginUrl() && service.auth.listPendingChallenges().length === 0) {
+        const candidateClicks: Array<[number, number]> = [
+          [720, 520],
+          [720, 560],
+          [720, 480],
+          [720, 600],
+          [720, 640],
+          [720, 440],
+        ];
+        for (const [x, y] of candidateClicks) {
+          if (findOpenedLoginUrl() || service.auth.listPendingChallenges().length > 0) break;
+          try {
+            execFileSync(
+              "/usr/bin/xdotool",
+              ["mousemove", String(x), String(y), "click", "1"],
+              { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+            );
+          } catch {}
+          await sleep(300);
+        }
+        if (!findOpenedLoginUrl() && service.auth.listPendingChallenges().length === 0) {
+          for (const keySeq of [["Return"], ["Tab", "Return"], ["Tab", "Tab", "Return"], ["space"]]) {
+            if (findOpenedLoginUrl() || service.auth.listPendingChallenges().length > 0) break;
+            try {
+              execFileSync("/usr/bin/xdotool", ["key", ...keySeq], {
+                env: { ...process.env, DISPLAY: display },
+                stdio: "ignore",
+              });
+            } catch {}
+            await sleep(350);
+          }
         }
       }
 
-      assert.equal(fs.existsSync(STAGE_SCREENSHOT_OUT_PATH), true, "M2-T1 screenshot PNG must exist");
-      const st = fs.statSync(STAGE_SCREENSHOT_OUT_PATH);
-      assert.ok(st.size > 10 * 1024, `Expected M2-T1 screenshot > 10KB, got ${st.size} bytes`);
+      await waitForCondition(
+        () => Boolean(findOpenedLoginUrl()) || service.auth.listPendingChallenges().length > 0,
+        12_000,
+        120,
+      );
+
+      const loginUrl = findOpenedLoginUrl();
+      if (loginUrl) {
+        const getPage = await fetch(loginUrl);
+        assert.equal(getPage.status, 200);
+        const u = new URL(loginUrl);
+        const uuid = u.searchParams.get("uuid")!;
+        const challenge = u.searchParams.get("challenge")!;
+        const approve = await fetch(`${baseUrl}/loginDeepControl`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ uuid, challenge, password: uiPassword, action: "approve" }),
+        });
+        assert.equal(approve.status, 200);
+      } else {
+        const pending = service.auth.listPendingChallenges()[0]!;
+        service.auth.approveChallenge(pending.uuid, uiPassword);
+      }
+
+      await waitForCondition(() => {
+        const reqs = service.httpServer.getRecordedRequests().slice(recordedOffset);
+        const hasPoll200 = reqs.some((r) => r.url.startsWith("/auth/poll") && r.statusCode === 200);
+        const hasListAgents = reqs.some((r) => r.url.includes("ListGrokBotAgents") && r.statusCode === 200);
+        return hasPoll200 && hasListAgents;
+      }, 15_000, 150);
+
+      await sleep(2200);
+
+      try {
+        const out = execFileSync(
+          "/usr/bin/xdotool",
+          ["search", "--onlyvisible", "--name", "."],
+          { env: { ...process.env, DISPLAY: display }, encoding: "utf8" },
+        ).trim();
+        const ids = out.split(/\s+/).filter(Boolean);
+        const mainWin = ids[ids.length - 1];
+        if (mainWin) {
+          execFileSync(
+            "/usr/bin/xdotool",
+            ["windowmove", mainWin, "0", "0", "windowsize", mainWin, "1440", "900", "windowfocus", mainWin],
+            { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+          );
+          await sleep(400);
+          execFileSync(
+            "/usr/bin/xdotool",
+            ["mousemove", "110", "92", "click", "1"],
+            { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+          );
+        }
+      } catch {}
+
+      await sleep(1800);
+
+      execFileSync(
+        "/usr/bin/ffmpeg",
+        [
+          "-y",
+          "-loglevel",
+          "error",
+          "-f",
+          "x11grab",
+          "-video_size",
+          "1440x900",
+          "-i",
+          display,
+          "-frames:v",
+          "1",
+          REAL_UI_SCREENSHOT_OUT_PATH,
+        ],
+        { stdio: "inherit" },
+      );
+
+      assert.equal(
+        fs.existsSync(REAL_UI_SCREENSHOT_OUT_PATH),
+        true,
+        "Real Grok Bot 1.17.0 M2-T1 screenshot PNG must exist",
+      );
+      const st = fs.statSync(REAL_UI_SCREENSHOT_OUT_PATH);
+      assert.ok(st.size > 20 * 1024, `Expected real Grok Bot 1.17.0 screenshot > 20KB, got ${st.size} bytes`);
+
+      const unexpectedErrors = service.httpServer
+        .getRecordedRequests()
+        .slice(recordedOffset)
+        .filter((r) => r.statusCode >= 500);
+      assert.deepEqual(
+        unexpectedErrors,
+        [],
+        `Real Grok Bot 1.17.0 desktop client hit unexpected 5xx RPCs: ${JSON.stringify(unexpectedErrors)}`,
+      );
     } finally {
-      fs.rmSync(tmpHtmlDir, { recursive: true, force: true });
+      killProcessGroupSafe(grokProc?.pid, "SIGKILL");
+      if (xvfb?.pid) {
+        try {
+          process.kill(xvfb.pid, "SIGTERM");
+        } catch {}
+      }
+      await sleep(250);
+      fs.rmSync(clientTmp, { recursive: true, force: true });
+      await service.shutdown();
     }
   });
 });

@@ -6,6 +6,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 
 import type { OpenGrokBotConfig } from "../config.ts";
+import { createOpenHostInference } from "../inference/open-host-inference.ts";
 import type {
   BoxEnvironmentUpdate,
   EnsureWindowOptions,
@@ -534,6 +535,9 @@ export function createNullForeverBoxStub(config?: Pick<OpenGrokBotConfig, "curso
       enroll(_agentIds?: unknown) {},
       forgetAgent(_agentId?: string) {},
       shouldRemind: () => false,
+      claim: (_claim?: unknown) => null,
+      commit(_claim?: unknown) {},
+      release(_claim?: unknown) {},
     },
     subscribeToDiskPressure: (_listener: (level: string | null) => void) => () => {},
     isAutoUpdateEnabled: () => false,
@@ -872,6 +876,12 @@ function buildOfflineStubDeclarations(
         options?.log?.(line, level);
       },
       reportBoxBootStageConfirmed: async (_report: unknown) => true,
+      startTurn: (_start?: unknown) => ({
+        noteRetry(_report?: unknown) {},
+        setModel(_modelId?: string) {},
+        setRequestId(_requestId?: string) {},
+        finalize(_outcome?: string, _err?: unknown, _detail?: unknown) {},
+      }),
     });
     const analytics = createSafeCallableBag({
       activate: () => {},
@@ -1020,6 +1030,9 @@ function buildOfflineStubDeclarations(
     getPendingRequestById: (_id: string) => undefined,
     checkPermission: async () => ({ allowed: false, reason: "local-tool-permission-disabled" }),
     requestPermission: async () => ({ status: "denied" as const }),
+    beginTurn(_conversationId?: string) {},
+    endTurn(_conversationId?: string) {},
+    directionEpoch: (_conversationId?: string) => 0,
   }));
 
   // 7. managed-setup
@@ -1365,7 +1378,9 @@ export function createOpenHostExtensionRegistry(
       start: (context) =>
         options?.createInferenceApi
           ? options.createInferenceApi(context)
-          : createNullInferenceStub(config),
+          : config.inferenceProvider === "openai-chat"
+            ? createOpenHostInference(config)
+            : createNullInferenceStub(config),
     });
 
   const foreverBoxDecl: HostExtensionDeclaration =

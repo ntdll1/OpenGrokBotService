@@ -1,10 +1,18 @@
+import { createRequire } from "node:module";
+
 import type { OpenGrokBotConfig } from "../config.ts";
 import type {
   BasePromptExecutor,
   PromptMessage,
   SandToolSchema,
 } from "../../ported/e4c9fc7-core.cjs";
+import type * as PortedCoreNamespace from "../../ported/e4c9fc7-core.cjs";
 import { buildWrappedOpenAIExecutor } from "./openai-chat-prompt-executor.ts";
+
+const localRequire = createRequire(import.meta.url);
+const { MockPromptExecutor } = localRequire(
+  "../../ported/e4c9fc7-core.cjs",
+) as typeof PortedCoreNamespace;
 
 export interface OpenHostInferenceSessionOptions {
   modelOverride?: string;
@@ -63,6 +71,22 @@ export interface OpenHostInferenceExtensionApi {
   };
 }
 
+const DEFAULT_OPENAI_CLOUD_BASE_URL = "https://api.openai.com/v1";
+
+export function isOpenAIInferenceConfigured(
+  config: Pick<OpenGrokBotConfig, "openaiApiKey" | "openaiBaseUrl">,
+  options?: Pick<OpenHostInferenceOptions, "fetchImpl">,
+): boolean {
+  if (config.openaiApiKey.trim().length > 0) {
+    return true;
+  }
+  if (options?.fetchImpl !== undefined) {
+    return true;
+  }
+  const normalizedBaseUrl = config.openaiBaseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  return normalizedBaseUrl.length > 0 && normalizedBaseUrl !== DEFAULT_OPENAI_CLOUD_BASE_URL;
+}
+
 /**
  * Seam 2A (`M2-T1`): OpenAI `/v1/chat/completions` `inference` HostExtension API & `.port` adapter.
  * Satisfies the full `open-extension-registry.ts` `inference` extension surface and `SandAgentRunner` contract.
@@ -74,7 +98,7 @@ export function createOpenHostInference(
   const configuredModelId = config.openaiModel.trim();
 
   return {
-    isReady: async () => true,
+    isReady: async () => isOpenAIInferenceConfigured(config, options),
     createWebSearch: (opts?: unknown) =>
       options?.createWebSearch ? options.createWebSearch(opts) : undefined,
     createWebFetch: (opts?: unknown) =>
@@ -110,6 +134,9 @@ export function createOpenHostInference(
 
         return {
           getExecutor(state?: PromptMessage[]): BasePromptExecutor {
+            if (!isOpenAIInferenceConfigured(config, options)) {
+              return new MockPromptExecutor(() => ({ response: "" }), state);
+            }
             return buildWrappedOpenAIExecutor(state, {
               openaiBaseUrl: config.openaiBaseUrl,
               openaiApiKey: config.openaiApiKey,
@@ -124,7 +151,9 @@ export function createOpenHostInference(
         };
       },
       resolvePrivacyMode: async () =>
-        options?.resolvePrivacyMode ? await options.resolvePrivacyMode() : true,
+        options?.resolvePrivacyMode
+          ? await options.resolvePrivacyMode()
+          : isOpenAIInferenceConfigured(config, options),
       getGeminiVideoAttachedMediaUrlProvider: () => undefined,
       allExternalSendConnectors: () => [] as never[],
       externalSendConnectors: () => [] as never[],

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type {
   ExecutorResourceAccessor,
@@ -15,6 +16,7 @@ import {
   ConnectRpcError,
   type ConnectErrorCode,
 } from "../proto/connect-framing.ts";
+import { createDetachedSandContext } from "./remote-worker-sand-box.ts";
 import type { IRemoteFileBox, WorkerEndpoint } from "./worker-pool-registry.ts";
 
 const localRequire = createRequire(import.meta.url);
@@ -35,6 +37,53 @@ export const DEFAULT_REMOTE_SKILLS_ROOT = "/home/box/.sand/workflows";
 
 /** Canonical mount root for `aiserver.v1.AgentStoreService` inside `sand` containers. */
 export const AGENT_STORE_MOUNT_ROOT = "/cursor/stores";
+
+/** Canonical box data roots recognized by `Grok Bot 1.17.0` (`isBoxAgentMediaPath` / `Tc`). */
+export const SAND_BOX_DATA_ROOT = "/home/box/sand-data";
+export const SAND_BOX_MODEL_VISIBLE_DATA_ROOT = "/home/box/agent-data";
+
+/**
+ * Normalizes a client-supplied attachment path or `file://` URI into a clean local/POSIX path.
+ */
+export function normalizeAttachmentReadPath(rawPath: string): string {
+  const trimmed = rawPath.trim();
+  if (!trimmed.startsWith("file:")) {
+    return trimmed;
+  }
+  try {
+    return fileURLToPath(trimmed);
+  } catch {
+    const stripped = trimmed.replace(/^file:\/+/, "/");
+    try {
+      return decodeURIComponent(stripped);
+    } catch {
+      return stripped;
+    }
+  }
+}
+
+/**
+ * Resolves a normalized attachment path (including `/home/box/agent-data/agents/...` or
+ * `/home/box/sand-data/agents/...` model-visible aliases) to a Host-A local filesystem candidate.
+ */
+export function resolveHostPathForAttachmentRead(
+  normalizedPath: string,
+  cursorScratchDir?: string,
+): string {
+  if (cursorScratchDir) {
+    for (const boxRoot of [SAND_BOX_MODEL_VISIBLE_DATA_ROOT, SAND_BOX_DATA_ROOT]) {
+      const prefix = `${boxRoot}/agents/`;
+      if (normalizedPath.startsWith(prefix)) {
+        const rel = normalizedPath.slice(prefix.length);
+        const segments = rel.split("/").filter(Boolean);
+        if (segments.length > 0 && !segments.some((s) => s === "." || s === "..")) {
+          return path.resolve(cursorScratchDir, "agents", ...segments);
+        }
+      }
+    }
+  }
+  return path.resolve(normalizedPath);
+}
 
 /** Default byte ceiling (64 MiB) for cross-host attachment staging and remote artifact pulls. */
 export const DEFAULT_MAX_BRIDGE_FILE_BYTES = 64 * 1024 * 1024;
@@ -402,7 +451,9 @@ export interface RemoteFileAndStoreBridgeOptions {
   /** Decoupled remote sandbox file transport (`IRemoteFileBox` from `worker-pool-registry.ts`). */
   readonly fileBox: IInspectableRemoteFileBox;
   /** Optional `OpenGrokBotConfig` providing `dataDir`, `publicBaseUrl`, and `jwtSecret` for `/blobs/*`. */
-  readonly config?: Pick<OpenGrokBotConfig, "dataDir" | "publicBaseUrl" | "jwtSecret">;
+  readonly config?: Pick<OpenGrokBotConfig, "dataDir" | "publicBaseUrl" | "jwtSecret"> & {
+    readonly cursorScratchDir?: string;
+  };
   /** Optional explicit Host-A `${DATA_DIR}/blobs` directory (overrides `path.join(config.dataDir, "blobs")`). */
   readonly blobsDir?: string;
   /** Optional custom presigned blob URL signer (e.g. `boxVncGatewayProxy.signBlobPresignedUrl`). */
@@ -1040,7 +1091,9 @@ export class RemoteFileAndStoreBridge {
   public readonly blobsDir: string | undefined;
 
   private readonly config:
-    | Pick<OpenGrokBotConfig, "dataDir" | "publicBaseUrl" | "jwtSecret">
+    | (Pick<OpenGrokBotConfig, "dataDir" | "publicBaseUrl" | "jwtSecret"> & {
+        readonly cursorScratchDir?: string;
+      })
     | undefined;
   private readonly customSignBlobUrl:
     | ((blobKey: string, method: "PUT" | "GET", ttlMs?: number) => string)
@@ -1473,8 +1526,24 @@ export class RemoteFileAndStoreBridge {
     };
 
     this.pulledArtifactsIndex.set(`${safeAgentId}\0${confinedRemotePath}`, record);
+    this.pulledArtifactsIndex.set(`${safeAgentId}\0${safeBasename}`, record);
     if (ingestedPath) {
       this.pulledArtifactsIndex.set(`${safeAgentId}\0${ingestedPath}`, record);
+      const normalizedIngested = ingestedPath.replace(/\\/g, "/");
+      const agentMediaMatch = /\/agents\/([^/]+)\/(attachments|assets)\/([^/]+)$/.exec(
+        normalizedIngested,
+      );
+      if (agentMediaMatch) {
+        const [, mediaAgentId, bucket, mediaFile] = agentMediaMatch;
+        this.pulledArtifactsIndex.set(
+          `${safeAgentId}\0${SAND_BOX_MODEL_VISIBLE_DATA_ROOT}/agents/${mediaAgentId}/${bucket}/${mediaFile}`,
+          record,
+        );
+        this.pulledArtifactsIndex.set(
+          `${safeAgentId}\0${SAND_BOX_DATA_ROOT}/agents/${mediaAgentId}/${bucket}/${mediaFile}`,
+          record,
+        );
+      }
     }
 
     const attachmentRead: GrokBotAttachmentReadDescriptor = {
@@ -1587,7 +1656,13 @@ export class RemoteFileAndStoreBridge {
     const reads: GrokBotAttachmentReadDescriptor[] = [];
 
     for (const rawPath of req.paths ?? []) {
-      const cached = this.pulledArtifactsIndex.get(`${safeAgentId}\0${rawPath}`);
+      const normPath = normalizeAttachmentReadPath(rawPath);
+      const cached =
+        this.pulledArtifactsIndex.get(`${safeAgentId}\0${rawPath}`) ??
+        this.pulledArtifactsIndex.get(`${safeAgentId}\0${normPath}`) ??
+        (!normPath.includes("/") && !normPath.includes("\\")
+          ? this.pulledArtifactsIndex.get(`${safeAgentId}\0${normPath}`)
+          : undefined);
       if (cached && cached.blobKey) {
         const signed = this.signBlobDownloadUrl(cached.blobKey);
         reads.push({
@@ -1602,12 +1677,64 @@ export class RemoteFileAndStoreBridge {
         continue;
       }
 
+      // Check Host-A local attachment storage (including `/home/box/agent-data/agents/...` aliases)
+      const resolvedAgentDir = this.resolveAgentDir?.(safeAgentId);
+      const localCandidate = resolveHostPathForAttachmentRead(
+        normPath,
+        this.config?.cursorScratchDir,
+      );
+      const allowedLocalRoots = [
+        ...(this.config?.dataDir ? [path.resolve(this.config.dataDir)] : []),
+        ...(this.config?.cursorScratchDir ? [path.resolve(this.config.cursorScratchDir)] : []),
+        ...(resolvedAgentDir ? [path.resolve(resolvedAgentDir)] : []),
+      ];
+      const isAllowedLocal =
+        allowedLocalRoots.length > 0 &&
+        allowedLocalRoots.some(
+          (root) => localCandidate === root || localCandidate.startsWith(`${root}${path.sep}`),
+        );
+      if (isAllowedLocal && this.blobsDir && fs.existsSync(localCandidate)) {
+        const st = await fs.promises.stat(localCandidate);
+        if (st.isFile() && st.size > 0) {
+          const bytes = await fs.promises.readFile(localCandidate);
+          const digest = sha256Hex(bytes);
+          const safeBase = sanitizeAttachmentBasename(path.basename(localCandidate));
+          const blobKey = `att-${digest.slice(0, 24)}-${safeBase}`.slice(0, 120);
+          fs.mkdirSync(this.blobsDir, { recursive: true });
+          const dstBlob = path.join(this.blobsDir, blobKey);
+          if (!fs.existsSync(dstBlob)) {
+            await fs.promises.writeFile(dstBlob, bytes);
+          }
+          const mimeType = inferMimeType(safeBase, bytes);
+          const signed = this.signBlobDownloadUrl(blobKey);
+          reads.push({
+            path: rawPath,
+            outcome: signed ? AttachmentReadOutcome.STORE : AttachmentReadOutcome.NO_STORAGE,
+            url: signed?.url ?? "",
+            expiresAtMs: signed?.expiresAtMs ?? 0,
+            contentType: mimeType,
+            sizeBytes: bytes.byteLength,
+            etag: `"${digest}"`,
+          });
+          continue;
+        }
+      }
+
+      const isBoxAgentMediaAlias =
+        normPath.startsWith(`${SAND_BOX_MODEL_VISIBLE_DATA_ROOT}/agents/`) ||
+        normPath.startsWith(`${SAND_BOX_DATA_ROOT}/agents/`);
+
       // If missing on Host-A and box is available, try pulling on demand from remote sandbox
-      if (!fs.existsSync(rawPath) && (await this.fileBox.isAvailable(safeAgentId))) {
+      if (
+        normPath.startsWith("/") &&
+        !isBoxAgentMediaAlias &&
+        !fs.existsSync(localCandidate) &&
+        (await this.fileBox.isAvailable(safeAgentId))
+      ) {
         try {
           const pulled = await this.pullRemoteArtifact(ctx, {
             agentId: safeAgentId,
-            remotePath: rawPath,
+            remotePath: normPath,
           });
           reads.push({
             ...pulled.attachmentRead,
@@ -1973,10 +2100,16 @@ export class RemoteFileAndStoreBridge {
     connection: ReadyBoxConnection | undefined,
     script: string,
   ): Promise<{ exitCode: number; stdout: string; stderr: string } | null> {
-    const accessor = connection?.resourceAccessor;
+    const accessor =
+      (connection as { remoteAccessor?: ExecutorResourceAccessor } | undefined)?.remoteAccessor ??
+      connection?.resourceAccessor;
     if (!accessor || typeof accessor.get !== "function") {
       return null;
     }
+    const effectiveCtx =
+      ctx && typeof (ctx as { withName?: unknown }).withName === "function"
+        ? ctx
+        : createDetachedSandContext("remoteFileAndStoreBridge");
     let shellExec: { execute?: (c: SandContext, a: unknown) => Promise<any> } | undefined;
     try {
       shellExec = accessor.get(getPortedCore().shellExecutorResource);
@@ -1988,7 +2121,7 @@ export class RemoteFileAndStoreBridge {
     }
 
     const command = `bash -lc ${shellSingleQuote(script)}`;
-    const result = await shellExec.execute(ctx, {
+    const result = await shellExec.execute(effectiveCtx, {
       command,
       workingDirectory: "/",
       timeout: 10_000,
@@ -2322,8 +2455,14 @@ export class RemoteFileAndStoreBridge {
     }
 
     // Fallback to `:1337` `lsExecutorResource`
-    const accessor = conn?.resourceAccessor;
+    const accessor =
+      (conn as { remoteAccessor?: ExecutorResourceAccessor } | undefined)?.remoteAccessor ??
+      conn?.resourceAccessor;
     if (accessor && typeof accessor.get === "function") {
+      const effectiveCtx =
+        ctx && typeof (ctx as { withName?: unknown }).withName === "function"
+          ? ctx
+          : createDetachedSandContext("remoteFileAndStoreBridgeLs");
       let lsExec: { execute?: (c: SandContext, a: unknown) => Promise<any> } | undefined;
       try {
         lsExec = accessor.get(getPortedCore().lsExecutorResource);
@@ -2331,7 +2470,7 @@ export class RemoteFileAndStoreBridge {
         lsExec = undefined;
       }
       if (lsExec && typeof lsExec.execute === "function") {
-        const lsRes = await lsExec.execute(ctx, {
+        const lsRes = await lsExec.execute(effectiveCtx, {
           path: targetDir,
           ignore: [],
           toolCallId: `ogbs-store-ls-${this.now()}`,

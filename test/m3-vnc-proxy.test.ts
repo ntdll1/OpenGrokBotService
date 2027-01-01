@@ -608,7 +608,7 @@ describe("M3-T3: BoxVncGatewayProxy Same-Origin VNC, Fork-VNC, Websockify & :134
     }
   });
 
-  it("1. preserves 100% M1/M2 backward compatibility (404 when sandbox disabled, /healthz 0.2.0, /blobs/* presigned URLs)", async () => {
+  it("1. preserves 100% M1/M2 backward compatibility (404 when sandbox disabled, /healthz 0.3.0, /blobs/* presigned URLs)", async () => {
     const cfg = loadOpenGrokBotConfig({
       LISTEN_HOST: "127.0.0.1",
       LISTEN_PORT: "0",
@@ -636,7 +636,7 @@ describe("M3-T3: BoxVncGatewayProxy Same-Origin VNC, Fork-VNC, Websockify & :134
       assert.deepEqual(await healthRes.json(), {
         ok: true,
         service: "open-grokbot-service",
-        version: "0.2.0",
+        version: "0.3.0",
         sandboxEnabled: false,
       });
 

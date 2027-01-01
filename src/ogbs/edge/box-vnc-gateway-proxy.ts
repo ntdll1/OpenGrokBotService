@@ -7,6 +7,10 @@ import path from "node:path";
 import type { Duplex } from "node:stream";
 
 import {
+  inferMimeType,
+  sha256Hex,
+} from "../box/remote-file-and-store-bridge.ts";
+import {
   WorkerAccessError,
   WorkerPoolRegistry,
   formatWorkerHostForUrl,
@@ -90,7 +94,12 @@ export interface RecordedHttpTraceEntry {
 
 export interface BoxVncGatewayProxyHandler {
   handleHttpProxy?(req: IncomingMessage, res: ServerResponse): Promise<boolean> | boolean;
-  handleWebSocketUpgrade?(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<boolean> | boolean;
+  handleWebSocketUpgrade?(
+    req: IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    onUpgradeStatus?: (statusCode: number) => void,
+  ): Promise<boolean> | boolean;
   close?(): Promise<void> | void;
 }
 
@@ -930,6 +939,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
     req: IncomingMessage,
     socket: Duplex,
     head: Buffer,
+    onUpgradeStatus?: (statusCode: number) => void,
   ): Promise<boolean> {
     const rawUrl = req.url ?? "/";
     const { rawPathname, rawQuery } = splitRawUrl(rawUrl);
@@ -944,6 +954,12 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       return false;
     }
 
+    const rejectUpgrade = (statusCode: 400 | 401 | 403 | 404 | 502): true => {
+      onUpgradeStatus?.(statusCode);
+      writeUpgradeErrorAndDestroy(socket, statusCode);
+      return true;
+    };
+
     // Attach defensive error handler and disable Nagle immediately on client upgrade socket
     socket.on("error", () => {
       // Prevent unhandled socket errors on abrupt client close
@@ -952,14 +968,12 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
 
     const pool = this.resolveActiveWorkerPool();
     if (!pool) {
-      writeUpgradeErrorAndDestroy(socket, 404);
-      return true;
+      return rejectUpgrade(404);
     }
 
     const upgradeHeader = String(req.headers.upgrade ?? "").toLowerCase();
     if (upgradeHeader !== "websocket") {
-      writeUpgradeErrorAndDestroy(socket, 400);
-      return true;
+      return rejectUpgrade(400);
     }
 
     const queryParams = new URLSearchParams(rawQuery);
@@ -970,19 +984,16 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
         hasPathTraversalOrUnsafeEncoding(parsedRoute.rawWorkerSegment) ||
         hasPathTraversalOrUnsafeEncoding(parsedRoute.rawSubpath)
       ) {
-        writeUpgradeErrorAndDestroy(socket, 403);
-        return true;
+        return rejectUpgrade(403);
       }
       let decodedWorkerId: string;
       try {
         decodedWorkerId = decodeURIComponent(parsedRoute.rawWorkerSegment);
       } catch {
-        writeUpgradeErrorAndDestroy(socket, 400);
-        return true;
+        return rejectUpgrade(400);
       }
       if (!isValidWorkerId(decodedWorkerId)) {
-        writeUpgradeErrorAndDestroy(socket, 400);
-        return true;
+        return rejectUpgrade(400);
       }
       expectedWorkerId = decodedWorkerId;
     } else {
@@ -990,8 +1001,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       if (explicitQueryWorker !== null && explicitQueryWorker.trim().length > 0) {
         const trimmedWorker = explicitQueryWorker.trim();
         if (!isValidWorkerId(trimmedWorker)) {
-          writeUpgradeErrorAndDestroy(socket, 400);
-          return true;
+          return rejectUpgrade(400);
         }
         expectedWorkerId = trimmedWorker;
       }
@@ -1005,15 +1015,13 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       allowCookieAuth: true,
     });
     if (!authResult.ok) {
-      writeUpgradeErrorAndDestroy(socket, authResult.statusCode);
-      return true;
+      return rejectUpgrade(authResult.statusCode);
     }
 
     const forceForkRoute = parsedRoute?.kind === "fork-vnc";
     const forkTarget = resolveForkDisplayTarget(queryParams, forceForkRoute);
     if (forkTarget.invalidDisplay) {
-      writeUpgradeErrorAndDestroy(socket, 400);
-      return true;
+      return rejectUpgrade(400);
     }
 
     const worker = authResult.worker;
@@ -1045,7 +1053,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       }
     }
 
-    await this.tunnelWebSocketUpgrade({
+    const status = await this.tunnelWebSocketUpgrade({
       clientSocket: socket,
       clientHead: head,
       targetHost: worker.host,
@@ -1053,6 +1061,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       upstreamPath,
       upstreamHeaders,
     });
+    onUpgradeStatus?.(status);
     return true;
   }
 
@@ -1063,7 +1072,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
     targetPort: number;
     upstreamPath: string;
     upstreamHeaders: OutgoingHttpHeaders;
-  }): Promise<void> {
+  }): Promise<number> {
     const {
       clientSocket,
       clientHead,
@@ -1073,14 +1082,14 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       upstreamHeaders,
     } = input;
 
-    await new Promise<void>((resolve) => {
+    return await new Promise<number>((resolve) => {
       let handshakeDone = false;
-      const finishHandshake = () => {
+      const finishHandshake = (statusCode: number) => {
         if (handshakeDone) {
           return;
         }
         handshakeDone = true;
-        resolve();
+        resolve(statusCode);
       };
 
       const upstreamReq = http.request({
@@ -1106,7 +1115,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
         if (!upstreamReq.destroyed) {
           upstreamReq.destroy();
         }
-        finishHandshake();
+        finishHandshake(499);
       };
       clientSocket.once("close", onPreUpgradeClientClose);
 
@@ -1116,13 +1125,14 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
 
         if (clientSocket.destroyed) {
           upstreamSocket.destroy();
-          finishHandshake();
+          finishHandshake(499);
           return;
         }
 
         upstreamSocket.setNoDelay(true);
 
-        let statusAndHeaders = `HTTP/1.1 ${upstreamRes.statusCode ?? 101} ${upstreamRes.statusMessage || "Switching Protocols"}\r\n`;
+        const resolvedStatus = upstreamRes.statusCode ?? 101;
+        let statusAndHeaders = `HTTP/1.1 ${resolvedStatus} ${upstreamRes.statusMessage || "Switching Protocols"}\r\n`;
         const rawHeaders = upstreamRes.rawHeaders;
         for (let i = 0; i + 1 < rawHeaders.length; i += 2) {
           const hName = rawHeaders[i]!.replace(/[\r\n]/g, "");
@@ -1172,7 +1182,7 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
           teardownTunnel();
         }
 
-        finishHandshake();
+        finishHandshake(resolvedStatus);
       });
 
       upstreamReq.once("response", (upstreamRes) => {
@@ -1180,20 +1190,18 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
         clientSocket.off("close", onPreUpgradeClientClose);
         const code = upstreamRes.statusCode;
         upstreamRes.resume();
-        if (code === 400 || code === 401 || code === 403 || code === 404) {
-          writeUpgradeErrorAndDestroy(clientSocket, code);
-        } else {
-          writeUpgradeErrorAndDestroy(clientSocket, 502);
-        }
+        const mappedStatus =
+          code === 400 || code === 401 || code === 403 || code === 404 ? code : 502;
+        writeUpgradeErrorAndDestroy(clientSocket, mappedStatus);
         upstreamReq.destroy();
-        finishHandshake();
+        finishHandshake(mappedStatus);
       });
 
       upstreamReq.once("error", () => {
         clearTimeout(handshakeTimer);
         clientSocket.off("close", onPreUpgradeClientClose);
         writeUpgradeErrorAndDestroy(clientSocket, 502);
-        finishHandshake();
+        finishHandshake(502);
       });
 
       upstreamReq.end();
@@ -1276,7 +1284,7 @@ function applyCorsHeaders(req: IncomingMessage, res: ServerResponse, publicBaseU
   );
   res.setHeader(
     "Access-Control-Expose-Headers",
-    "Connect-Protocol-Version, Connect-Content-Encoding, Content-Encoding",
+    "Connect-Protocol-Version, Connect-Content-Encoding, Content-Encoding, Content-Range, Content-Length, Accept-Ranges, ETag",
   );
 }
 
@@ -1290,6 +1298,10 @@ export class HttpEdgeServer {
   private readonly dispatcher: ConnectRpcDispatcher;
   private readonly boxProxy: BoxVncGatewayProxyHandler;
   private readonly blobsDir: string;
+  private readonly blobMetaCache = new Map<
+    string,
+    { mtimeMs: number; size: number; contentType: string; etag: string }
+  >();
   private readonly server: http.Server;
   private readonly sockets = new Set<Socket>();
   private readonly requestTrace: RecordedHttpTraceEntry[] = [];
@@ -1354,17 +1366,21 @@ export class HttpEdgeServer {
     this.requestTrace.length = 0;
   }
 
-  private recordTrace(req: IncomingMessage, res: ServerResponse): void {
+  private recordRawTrace(method: string, url: string, statusCode: number): void {
     const entry: RecordedHttpTraceEntry = {
-      method: req.method ?? "GET",
-      url: req.url ?? "/",
-      statusCode: res.statusCode,
+      method,
+      url,
+      statusCode,
       timestampMs: Date.now(),
     };
     if (this.requestTrace.length >= this.maxTraceEntries) {
       this.requestTrace.shift();
     }
     this.requestTrace.push(entry);
+  }
+
+  private recordTrace(req: IncomingMessage, res: ServerResponse): void {
+    this.recordRawTrace(req.method ?? "GET", req.url ?? "/", res.statusCode);
   }
 
   public signBlobPresignedUrl(rawKey: string, method: "PUT" | "GET", ttlMs = 900_000): string {
@@ -1437,17 +1453,97 @@ export class HttpEdgeServer {
         }
         chunks.push(b);
       }
-      await fs.promises.writeFile(filePath, Buffer.concat(chunks));
-      res.writeHead(200, { ETag: `"${rawKey}"`, "Content-Length": "0" });
+      const fullBuf = Buffer.concat(chunks);
+      await fs.promises.writeFile(filePath, fullBuf);
+      const st = await fs.promises.stat(filePath);
+      const etag = `"${sha256Hex(fullBuf)}"`;
+      this.blobMetaCache.set(rawKey, {
+        mtimeMs: st.mtimeMs,
+        size: st.size,
+        contentType: inferMimeType(rawKey, fullBuf),
+        etag,
+      });
+      res.writeHead(200, { ETag: etag, "Content-Length": "0" });
       res.end();
       return true;
     }
 
     try {
       const stat = await fs.promises.stat(filePath);
+      let meta = this.blobMetaCache.get(rawKey);
+      if (!meta || meta.mtimeMs !== stat.mtimeMs || meta.size !== stat.size) {
+        const bytes = await fs.promises.readFile(filePath);
+        meta = {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          contentType: inferMimeType(rawKey, bytes),
+          etag: `"${sha256Hex(bytes)}"`,
+        };
+        this.blobMetaCache.set(rawKey, meta);
+      }
+
+      const rangeHeader =
+        typeof req.headers.range === "string" ? req.headers.range.trim() : "";
+      if (rangeHeader.startsWith("bytes=")) {
+        const rangeMatch = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader);
+        let first = -1;
+        let last = -1;
+        if (rangeMatch && stat.size > 0) {
+          const [, startStr = "", endStr = ""] = rangeMatch;
+          if (startStr.length > 0) {
+            first = Number.parseInt(startStr, 10);
+            last =
+              endStr.length > 0
+                ? Math.min(Number.parseInt(endStr, 10), stat.size - 1)
+                : stat.size - 1;
+          } else if (endStr.length > 0) {
+            const suffixLen = Math.min(Number.parseInt(endStr, 10), stat.size);
+            if (suffixLen > 0) {
+              first = stat.size - suffixLen;
+              last = stat.size - 1;
+            }
+          }
+        }
+
+        if (
+          !rangeMatch ||
+          stat.size === 0 ||
+          !Number.isSafeInteger(first) ||
+          !Number.isSafeInteger(last) ||
+          first < 0 ||
+          first >= stat.size ||
+          first > last
+        ) {
+          res.writeHead(416, {
+            "Content-Range": `bytes */${stat.size}`,
+            "Accept-Ranges": "bytes",
+            "Content-Length": "0",
+          });
+          res.end();
+          return true;
+        }
+
+        const chunkLen = last - first + 1;
+        res.writeHead(206, {
+          "Content-Type": meta.contentType,
+          "Content-Length": String(chunkLen),
+          "Content-Range": `bytes ${first}-${last}/${stat.size}`,
+          "Accept-Ranges": "bytes",
+          ETag: meta.etag,
+        });
+        if (req.method === "HEAD") {
+          res.end();
+        } else {
+          fs.createReadStream(filePath, { start: first, end: last }).pipe(res);
+        }
+        return true;
+      }
+
       res.writeHead(200, {
-        "Content-Type": "application/octet-stream",
+        "Content-Type": meta.contentType,
         "Content-Length": String(stat.size),
+        "Accept-Ranges": "bytes",
+        ETag: meta.etag,
       });
       if (req.method === "HEAD") {
         res.end();
@@ -1483,7 +1579,7 @@ export class HttpEdgeServer {
       const body = JSON.stringify({
         ok: true,
         service: "open-grokbot-service",
-        version: "0.2.0",
+        version: "0.3.0",
         sandboxEnabled: this.config.sandboxEnabled,
       });
       res.writeHead(200, {
@@ -1533,13 +1629,26 @@ export class HttpEdgeServer {
   }
 
   private async handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
+    let recorded = false;
+    const recordUpgradeStatus = (statusCode: number) => {
+      if (recorded) return;
+      recorded = true;
+      this.recordRawTrace("UPGRADE", req.url ?? "/", statusCode);
+    };
     try {
-      if (this.boxProxy.handleWebSocketUpgrade && (await this.boxProxy.handleWebSocketUpgrade(req, socket, head))) {
+      if (
+        this.boxProxy.handleWebSocketUpgrade &&
+        (await this.boxProxy.handleWebSocketUpgrade(req, socket, head, recordUpgradeStatus))
+      ) {
+        if (!recorded) {
+          recordUpgradeStatus(101);
+        }
         return;
       }
     } catch {
       // Fall through to socket close
     }
+    recordUpgradeStatus(404);
     socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
     socket.destroy();
   }

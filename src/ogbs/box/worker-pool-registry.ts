@@ -731,7 +731,10 @@ export class WorkerPoolRegistry {
     }
 
     const rawWorkersJson =
-      options?.workersJson ?? (options?.env ?? process.env)?.SANDBOX_WORKERS_JSON;
+      options?.workersJson ??
+      (options?.env !== undefined
+        ? options.env.SANDBOX_WORKERS_JSON
+        : (this.config.sandboxWorkersJson ?? process.env.SANDBOX_WORKERS_JSON));
     if (typeof rawWorkersJson === "string" && rawWorkersJson.trim().length > 0) {
       const parsed = parseSandboxWorkersJson(rawWorkersJson, defaults);
       for (const worker of parsed) {

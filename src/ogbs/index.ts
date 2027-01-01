@@ -1,6 +1,22 @@
 import fs from "node:fs";
+import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import {
+  RemoteFileAndStoreBridge,
+  type HostAttachmentsServiceLike,
+  type IInspectableRemoteFileBox,
+  type RemoteFileAndStoreBridgeOptions,
+} from "./box/remote-file-and-store-bridge.ts";
+import type {
+  OpenForeverBoxOptions,
+  OpenForeverBoxServiceApi,
+  RoutingWorkerSandBox,
+} from "./box/remote-worker-sand-box.ts";
+import {
+  WorkerPoolRegistry,
+  type WorkerPoolRegistryOptions,
+} from "./box/worker-pool-registry.ts";
 import { loadOpenGrokBotConfig } from "./config.ts";
 import type { OpenGrokBotConfig } from "./config.ts";
 import { BoxVncGatewayProxy, HttpEdgeServer } from "./edge/box-vnc-gateway-proxy.ts";
@@ -18,6 +34,12 @@ export interface BootOpenGrokBotServiceOptions {
   readonly authOptions?: PkceAuthControllerOptions;
   readonly watchOptions?: Omit<WatchGrokBotTranscriptsHubOptions, "ledger">;
   readonly hostOptions?: Omit<OpenHostExtensionOptions, "commitSink">;
+  readonly workerPool?: WorkerPoolRegistry;
+  readonly workerPoolOptions?: WorkerPoolRegistryOptions;
+  readonly foreverBoxOptions?: OpenForeverBoxOptions;
+  readonly fileBox?: IInspectableRemoteFileBox;
+  readonly fileBridge?: RemoteFileAndStoreBridge;
+  readonly fileBridgeOptions?: Omit<Partial<RemoteFileAndStoreBridgeOptions>, "fileBox">;
   readonly userComputerHeartbeatMs?: number;
 }
 
@@ -28,6 +50,9 @@ export interface RunningOpenGrokBotService {
   readonly auth: PkceAuthController;
   readonly ledgerDb: ServerTranscriptLedgerDb;
   readonly watchHub: WatchGrokBotTranscriptsHub;
+  readonly workerPool: WorkerPoolRegistry;
+  readonly routingSandBox?: RoutingWorkerSandBox;
+  readonly fileBridge?: RemoteFileAndStoreBridge;
   readonly host: BootedOpenSandHost;
   readonly serviceAdapter: GrokBotServiceAdapter;
   readonly httpServer: HttpEdgeServer;
@@ -38,8 +63,9 @@ export interface RunningOpenGrokBotService {
  * Boots the complete `OpenGrokBotService` control-plane runtime:
  * 1. Enforces `inBox = false` and isolated `${dataDir}/cursor-scratch` storage;
  * 2. Initializes `PkceAuthController` (`auth.db`), `ServerTranscriptLedgerDb` (`transcript-ledger.db`),
- *    and `WatchGrokBotTranscriptsHub` (bound live to ledger mutations);
- * 3. Boots the 55-extension `SandHost` (`e4c9fc7-core.cjs`) wired directly to `ledgerDb.createPublisherSink()`;
+ *    `WatchGrokBotTranscriptsHub` (bound live to ledger mutations), and `WorkerPoolRegistry`;
+ * 3. Boots the 55-extension `SandHost` (`e4c9fc7-core.cjs`) wired directly to `ledgerDb.createPublisherSink()`
+ *    and `createOpenForeverBoxExtension(workerPool)` when sandbox workers are enabled;
  * 4. Binds the northbound `HttpEdgeServer` (`ConnectCodec` + `GrokBotServiceAdapter` + `BoxVncGatewayProxy`).
  */
 export async function bootOpenGrokBotService(
@@ -59,12 +85,19 @@ export async function bootOpenGrokBotService(
     ...options?.watchOptions,
     ledger: ledgerDb,
   });
+  const workerPool =
+    options?.workerPool ?? new WorkerPoolRegistry(runtimeConfig, options?.workerPoolOptions);
+  runtimeConfig.sandboxEnabled = workerPool.isEnabled();
 
   let host: BootedOpenSandHost | undefined;
   let httpServer: HttpEdgeServer | undefined;
+  let boxProxy: BoxVncGatewayProxy | undefined;
+  let routingSandBox: RoutingWorkerSandBox | undefined;
 
   try {
     host = await bootOpenSandHost(runtimeConfig, {
+      workerPool,
+      foreverBoxOptions: options?.foreverBoxOptions,
       ...options?.hostOptions,
       transcriptPublishDebounceMs: options?.hostOptions?.transcriptPublishDebounceMs ?? 15,
       commitSink: {
@@ -73,17 +106,53 @@ export async function bootOpenGrokBotService(
       },
     });
 
+    const foreverBoxApi = host.extensions.api<Partial<OpenForeverBoxServiceApi>>("forever-box");
+    routingSandBox = foreverBoxApi?.routingSandBox;
+    const candidateFileBox: IInspectableRemoteFileBox | undefined =
+      options?.fileBox ?? routingSandBox;
+
+    let fileBridge: RemoteFileAndStoreBridge | undefined = options?.fileBridge;
+    if (!fileBridge && workerPool.isEnabled() && candidateFileBox) {
+      const attachmentsApi = host.extensions.api<HostAttachmentsServiceLike>("attachments");
+      fileBridge = new RemoteFileAndStoreBridge({
+        fileBox: candidateFileBox,
+        config: runtimeConfig,
+        attachmentsService: attachmentsApi,
+        resolveAgentDir: (agentId: string) => {
+          const tm = host?.sandHost.transcript as any;
+          if (typeof tm?.sessionStore?.getAgentDir === "function") {
+            return tm.sessionStore.getAgentDir(agentId);
+          }
+          return path.join(runtimeConfig.cursorScratchDir, "agents", agentId);
+        },
+        resolveSkillStore: (agentId: string) => {
+          const tm = host?.sandHost.transcript as any;
+          const live =
+            tm?.sessions?.liveSessions?.get?.(agentId) ??
+            (tm?.sessions?.activeSession?.id === agentId ? tm.sessions.activeSession : undefined);
+          return live?.skills;
+        },
+        ...options?.fileBridgeOptions,
+      });
+    }
+
     const serviceAdapter = new GrokBotServiceAdapter({
       config: runtimeConfig,
       auth,
       host,
       ledgerDb,
       watchHub,
+      workerPool,
+      fileBox: candidateFileBox,
+      fileBridge,
       userComputerHeartbeatMs: options?.userComputerHeartbeatMs,
     });
 
     const codec = new ConnectCodec();
-    const boxProxy = new BoxVncGatewayProxy(runtimeConfig);
+    boxProxy = new BoxVncGatewayProxy(runtimeConfig, {
+      workerPool,
+      auth,
+    });
     httpServer = new HttpEdgeServer({
       config: runtimeConfig,
       auth,
@@ -106,8 +175,11 @@ export async function bootOpenGrokBotService(
       isShutDown = true;
 
       await httpServer?.close();
+      boxProxy?.close();
       await watchHub.close();
       await host?.shutdown();
+      await routingSandBox?.close();
+      workerPool.close();
       ledgerDb.close();
       auth.close();
     };
@@ -119,6 +191,9 @@ export async function bootOpenGrokBotService(
       auth,
       ledgerDb,
       watchHub,
+      workerPool,
+      ...(routingSandBox ? { routingSandBox } : {}),
+      ...(fileBridge ? { fileBridge } : {}),
       host,
       serviceAdapter,
       httpServer,
@@ -126,8 +201,11 @@ export async function bootOpenGrokBotService(
     };
   } catch (err) {
     try { await httpServer?.close(); } catch {}
+    try { boxProxy?.close(); } catch {}
     try { await watchHub.close(); } catch {}
     try { await host?.shutdown(); } catch {}
+    try { await routingSandBox?.close(); } catch {}
+    try { workerPool.close(); } catch {}
     try { ledgerDb.close(); } catch {}
     try { auth.close(); } catch {}
     throw err;
@@ -141,7 +219,7 @@ export async function shutdownService(service: RunningOpenGrokBotService): Promi
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const running = await bootOpenGrokBotService();
   console.log(
-    `[OpenGrokBotService] v0.2.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
+    `[OpenGrokBotService] v0.3.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
   );
 
   const onSignal = async (sig: string) => {

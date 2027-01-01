@@ -803,74 +803,120 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 
     const connection = await this.ensureReady(effectiveCtx, agentId);
     const remoteAccessor = connection.remoteAccessor as ExecutorResourceAccessor;
-    const readExecutor = remoteAccessor.get(readExecutorResource);
-    const readResult = await readExecutor.execute(effectiveCtx, {
-      path: resolvedPath,
-      toolCallId: `ogbs-download-${Date.now()}`,
-    });
+    const ext = path.posix.extname(resolvedPath).toLowerCase();
+    const bypassTextReadExecutor = new Set<string>([
+      ".pdf",
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".gif",
+      ".webp",
+      ".bmp",
+      ".ico",
+      ".tiff",
+      ".mp4",
+      ".webm",
+      ".mov",
+      ".avi",
+      ".mp3",
+      ".wav",
+      ".ogg",
+      ".flac",
+      ".zip",
+      ".gz",
+      ".tgz",
+      ".tar",
+      ".bz2",
+      ".xz",
+      ".7z",
+      ".rar",
+      ".docx",
+      ".xlsx",
+      ".pptx",
+      ".odt",
+      ".ipynb",
+      ".wasm",
+      ".woff",
+      ".woff2",
+      ".ttf",
+      ".otf",
+      ".eot",
+      ".parquet",
+      ".arrow",
+      ".onnx",
+      ".pt",
+      ".pth",
+      ".safetensors",
+      ".sqlite",
+    ]).has(ext);
 
-    const resultCase: string | undefined = readResult?.result?.case;
+    if (!bypassTextReadExecutor) {
+      const readExecutor = remoteAccessor.get(readExecutorResource);
+      const readResult = await readExecutor.execute(effectiveCtx, {
+        path: resolvedPath,
+        toolCallId: `ogbs-download-${Date.now()}`,
+      });
 
-    if (resultCase === "fileNotFound") {
-      throw await createBoxFileUnreadableError(
-        `download from box ${resolvedPath} failed (file missing)`,
-      );
-    }
+      const resultCase: string | undefined = readResult?.result?.case;
 
-    if (resultCase === "permissionDenied" || resultCase === "rejected") {
-      const detail =
-        readResult?.result?.value?.reason ??
-        readResult?.result?.value?.error ??
-        resultCase;
-      throw await createBoxFileUnreadableError(
-        `download from box ${resolvedPath} refused (${String(detail)})`,
-      );
-    }
-
-    if (resultCase === "error") {
-      const errText = String(readResult?.result?.value?.error ?? "unknown read error");
-      throw await createBoxFileUnreadableError(
-        `download from box ${resolvedPath} failed: ${errText}`,
-      );
-    }
-
-    if (resultCase === "success") {
-      const val = readResult.result.value;
-      const reportedSize = Number(val?.sizeBytes ?? val?.fileSize ?? 0);
-      if (maxBytes !== undefined && Number.isFinite(reportedSize) && reportedSize > maxBytes) {
-        throw await createBoxFileTooLargeError(
-          `download from box ${resolvedPath} refused: ${reportedSize} bytes is over the ${maxBytes}-byte limit`,
+      if (resultCase === "fileNotFound") {
+        throw await createBoxFileUnreadableError(
+          `download from box ${resolvedPath} failed (file missing)`,
         );
       }
 
-      if (val?.truncated !== true) {
-        if (val?.output?.case === "data") {
-          const bytes = Buffer.from(val.output.value as Uint8Array);
-          if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
-            throw await createBoxFileTooLargeError(
-              `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
-            );
-          }
-          return bytes;
+      if (resultCase === "permissionDenied" || resultCase === "rejected") {
+        const detail =
+          readResult?.result?.value?.reason ??
+          readResult?.result?.value?.error ??
+          resultCase;
+        throw await createBoxFileUnreadableError(
+          `download from box ${resolvedPath} refused (${String(detail)})`,
+        );
+      }
+
+      if (resultCase === "success") {
+        const val = readResult.result.value;
+        const reportedSize = Number(val?.sizeBytes ?? val?.fileSize ?? 0);
+        if (maxBytes !== undefined && Number.isFinite(reportedSize) && reportedSize > maxBytes) {
+          throw await createBoxFileTooLargeError(
+            `download from box ${resolvedPath} refused: ${reportedSize} bytes is over the ${maxBytes}-byte limit`,
+          );
         }
 
-        if (val?.output?.case === "content") {
-          const bytes = Buffer.from(String(val.output.value ?? ""), "utf8");
-          if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
-            throw await createBoxFileTooLargeError(
-              `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
-            );
+        if (val?.truncated !== true) {
+          if (val?.output?.case === "data") {
+            const bytes = Buffer.from(val.output.value as Uint8Array);
+            if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+              throw await createBoxFileTooLargeError(
+                `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
+              );
+            }
+            if (!Number.isFinite(reportedSize) || reportedSize <= 0 || bytes.byteLength === reportedSize) {
+              return bytes;
+            }
           }
-          return bytes;
-        }
 
-        if (val?.output?.case === undefined && reportedSize === 0) {
-          return Buffer.alloc(0);
+          if (val?.output?.case === "content") {
+            const bytes = Buffer.from(String(val.output.value ?? ""), "utf8");
+            if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+              throw await createBoxFileTooLargeError(
+                `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
+              );
+            }
+            if (!Number.isFinite(reportedSize) || reportedSize <= 0 || bytes.byteLength === reportedSize) {
+              return bytes;
+            }
+          }
+
+          if (val?.output?.case === undefined && reportedSize === 0) {
+            return Buffer.alloc(0);
+          }
         }
       }
     }
 
-    // Fallback for `invalidFile` (non-UTF8 arbitrary binary) or `truncated === true` (>50KB text):
+    // Fallback for binary/document extensions (e.g. `.pdf`), `invalidFile`/`error`, or `truncated === true`:
     // transfer exact raw bytes over `:1337` shellExecutorResource with pre-transfer byte-size check.
     return await this.downloadRawBytesViaShellFallback(
       effectiveCtx,
@@ -1121,6 +1167,11 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 
     const routerEndpoint = this.forkRouterEndpoint(windowIndex, resolvedOwnerToken);
     await (this as any).waitUntilReady(effectiveCtx, routerEndpoint, this.forkReadyTimeoutMs);
+    await this.ensureForkWindowBrowserCdpReadyBestEffort(
+      effectiveCtx,
+      primaryAccessor,
+      windowIndex,
+    );
 
     const createAccessor = (ep: BoxTransportEndpoint): ExecutorResourceAccessor =>
       (((this as any).createRemoteAccessor?.(ep) ??
@@ -1147,6 +1198,43 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     return (this as any).reportWindowShells
       ? (this as any).reportWindowShells(effectiveCtx, forkWindow)
       : forkWindow;
+  }
+
+  private async ensureForkWindowBrowserCdpReadyBestEffort(
+    ctx: SandContext,
+    primaryAccessor: ExecutorResourceAccessor,
+    windowIndex: number,
+  ): Promise<void> {
+    const cdpPort = 9222 + windowIndex;
+    try {
+      const shell = primaryAccessor.get(shellExecutorResource);
+      if (!shell || typeof shell.execute !== "function") {
+        return;
+      }
+      const script = [
+        "if [ -x /usr/local/bin/box-chrome ] || [ -x /opt/google/chrome/chrome ]; then",
+        `  if ! curl -fsS --max-time 1 http://127.0.0.1:${cdpPort}/json/version >/dev/null 2>&1; then`,
+        "    for w in $(seq 1 30); do [ -x /usr/local/bin/box-chrome ] && break; sleep 0.1; done;",
+        "    if [ -x /usr/local/bin/box-chrome ]; then",
+        `      DISPLAY=:${windowIndex} setsid nohup /usr/local/bin/box-chrome --bwsi --no-first-run --no-default-browser-check about:blank >/tmp/ogbs-box-chrome-${windowIndex}.log 2>&1 </dev/null &`,
+        "    fi;",
+        `    for i in $(seq 1 70); do curl -fsS --max-time 1 http://127.0.0.1:${cdpPort}/json/version >/dev/null 2>&1 && break; sleep 0.1; done;`,
+        "  fi;",
+        "fi",
+      ].join(" ");
+      await shell.execute(
+        ctx,
+        buildShellExecArgs({
+          command: `bash -lc ${shellSingleQuote(script)}`,
+          name: "bash",
+          workingDirectory: "/",
+          toolCallId: `ogbs-ensure-fork-cdp-${windowIndex}`,
+          timeoutMs: 12_000,
+        }),
+      );
+    } catch {
+      // Non-fatal best-effort warmup; mock workers without box-chrome proceed immediately.
+    }
   }
 
   private buildWindowMcpHost(endpoint: BoxTransportEndpoint): Record<string, unknown> {

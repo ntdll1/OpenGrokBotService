@@ -1249,7 +1249,11 @@ export class ServerTranscriptLedgerDb {
    * marks `seq >= targetSeq` (`deleted = 0`) as `deleted = 1` in ascending `seq` order,
    * assigns a strictly increasing authoritative `updated_seq` to each delete, and emits `deletes`.
    */
-  rollBackLastTurn(agentId: string, sessionId?: string | null): RollBackLastTurnResult {
+  rollBackLastTurn(
+    agentId: string,
+    sessionId?: string | null,
+    explicitDeletedEntryIds?: readonly string[],
+  ): RollBackLastTurnResult {
     const canonicalSessionId = normalizeGrokBotSessionId(sessionId);
     const nowMs = this.now();
 
@@ -1257,27 +1261,55 @@ export class ServerTranscriptLedgerDb {
       const stream = this.ensureStreamRow(agentId, canonicalSessionId);
       const generation = stream.current_generation;
 
-      const candidateUserRows = this.db
-        .prepare(
-          `SELECT seq, entry_id, body
-           FROM server_transcript_rows
-           WHERE agent_id = ? AND session_id = ? AND generation = ? AND entry_kind = 'message' AND deleted = 0
-           ORDER BY seq DESC`,
-        )
-        .all(agentId, canonicalSessionId, generation) as unknown as Array<
-        Pick<ServerTranscriptDbRow, "seq" | "entry_id" | "body">
-      >;
-
       let targetSeq: number | undefined;
-      for (const row of candidateUserRows) {
-        try {
-          const parsed: unknown = JSON.parse(textDecoder.decode(row.body));
-          if (parsed && typeof parsed === "object" && (parsed as { role?: unknown }).role === "user") {
-            targetSeq = row.seq;
-            break;
+      if (explicitDeletedEntryIds !== undefined) {
+        if (explicitDeletedEntryIds.length === 0) {
+          return {
+            agentId,
+            sessionId: canonicalSessionId,
+            generation,
+            deletedEntries: [],
+          };
+        }
+        const selectSeqById = this.db.prepare(
+          `SELECT MIN(seq) AS min_seq
+           FROM server_transcript_rows
+           WHERE agent_id = ? AND session_id = ? AND generation = ? AND entry_id = ?`,
+        );
+        for (const entryId of explicitDeletedEntryIds) {
+          if (!entryId) continue;
+          const row = selectSeqById.get(
+            agentId,
+            canonicalSessionId,
+            generation,
+            entryId,
+          ) as { min_seq?: number | null } | undefined;
+          if (typeof row?.min_seq === "number" && Number.isFinite(row.min_seq)) {
+            targetSeq = targetSeq === undefined ? row.min_seq : Math.min(targetSeq, row.min_seq);
           }
-        } catch {
-          // Skip malformed JSON bodies
+        }
+      } else {
+        const candidateUserRows = this.db
+          .prepare(
+            `SELECT seq, entry_id, body
+             FROM server_transcript_rows
+             WHERE agent_id = ? AND session_id = ? AND generation = ? AND entry_kind = 'message' AND deleted = 0
+             ORDER BY seq DESC`,
+          )
+          .all(agentId, canonicalSessionId, generation) as unknown as Array<
+          Pick<ServerTranscriptDbRow, "seq" | "entry_id" | "body">
+        >;
+
+        for (const row of candidateUserRows) {
+          try {
+            const parsed: unknown = JSON.parse(textDecoder.decode(row.body));
+            if (parsed && typeof parsed === "object" && (parsed as { role?: unknown }).role === "user") {
+              targetSeq = row.seq;
+              break;
+            }
+          } catch {
+            // Skip malformed JSON bodies
+          }
         }
       }
 

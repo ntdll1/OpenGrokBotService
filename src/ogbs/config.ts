@@ -37,6 +37,7 @@ export interface OpenGrokBotConfig {
   acpSteeringEnabled: boolean;
   acpUseBwrap: boolean;
   sandboxEnabled: boolean;
+  sandboxWorkersJson?: string;
   defaultWorker: SandboxWorkerConfig;
 }
 
@@ -94,7 +95,11 @@ export function loadOpenGrokBotConfig(env: NodeJS.ProcessEnv = process.env): Ope
     throw new Error(`Unsupported INFERENCE_PROVIDER: ${providerRaw}`);
   }
 
-  const sandboxEnabled = Boolean(env.SANDBOX_EXEC_URL && env.SANDBOX_EXEC_URL.trim().length > 0);
+  const sandboxWorkersJson = env.SANDBOX_WORKERS_JSON?.trim() || undefined;
+  const sandboxEnabled = Boolean(
+    (env.SANDBOX_EXEC_URL && env.SANDBOX_EXEC_URL.trim().length > 0) ||
+      (sandboxWorkersJson && sandboxWorkersJson.length > 0),
+  );
   const execEndpoint = parseUrlPort(env.SANDBOX_EXEC_URL, "127.0.0.1", 1337);
   const routerEndpoint = parseUrlPort(env.SANDBOX_WINDOW_ROUTER_URL, execEndpoint.host, 1339);
   const gatewayEndpoint = parseUrlPort(env.SANDBOX_GATEWAY_URL, execEndpoint.host, 1340);
@@ -121,6 +126,7 @@ export function loadOpenGrokBotConfig(env: NodeJS.ProcessEnv = process.env): Ope
     acpSteeringEnabled: env.ACP_STEERING_ENABLED !== "false" && env.ACP_STEERING_ENABLED !== "0",
     acpUseBwrap: env.ACP_USE_BWRAP === "true" || env.ACP_USE_BWRAP === "1",
     sandboxEnabled,
+    ...(sandboxWorkersJson ? { sandboxWorkersJson } : {}),
     defaultWorker: {
       workerId: env.SANDBOX_WORKER_ID?.trim() || "worker-default",
       host: execEndpoint.host,

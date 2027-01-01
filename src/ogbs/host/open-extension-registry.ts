@@ -4,8 +4,14 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 
 import type { OpenGrokBotConfig } from "../config.ts";
+import {
+  createOpenForeverBoxExtension,
+  type OpenForeverBoxOptions,
+} from "../box/remote-worker-sand-box.ts";
+import type { WorkerPoolRegistry } from "../box/worker-pool-registry.ts";
 import { createOpenHostInference } from "../inference/open-host-inference.ts";
 import type {
   BoxEnvironmentUpdate,
@@ -150,6 +156,8 @@ export interface OpenTranscriptPublishExtensionApi {
 
 export interface OpenHostExtensionOptions {
   commitSink?: TranscriptPublishCommitSink;
+  workerPool?: WorkerPoolRegistry;
+  foreverBoxOptions?: OpenForeverBoxOptions;
   inferenceExtension?: HostExtensionDeclaration<"inference", any>;
   createInferenceApi?: (context: HostExtensionStartContext<any>) => any | Promise<any>;
   foreverBoxExtension?: HostExtensionDeclaration<"forever-box", any>;
@@ -603,6 +611,25 @@ export function createOpenTranscriptPublishExtension(
       fs.mkdirSync(agentsRootDir, { recursive: true });
       fs.mkdirSync(ledgerDir, { recursive: true });
 
+      const agentsRootFileUrlPrefix = `${pathToFileURL(agentsRootDir).href.replace(/\/+$/, "")}/`;
+      const agentsRootPosixPrefix = `${agentsRootDir.replace(/\\/g, "/").replace(/\/+$/, "")}/`;
+      const rewriteAttachmentUrlsToBoxVisible = (bytes: Uint8Array): Uint8Array => {
+        if (!bytes || bytes.byteLength === 0) {
+          return bytes;
+        }
+        const text = Buffer.from(bytes).toString("utf8");
+        if (
+          (!text.includes("/attachments/") && !text.includes("/assets/")) ||
+          (!text.includes(agentsRootFileUrlPrefix) && !text.includes(agentsRootPosixPrefix))
+        ) {
+          return bytes;
+        }
+        const rewritten = text
+          .replaceAll(agentsRootFileUrlPrefix, "file:///home/box/agent-data/agents/")
+          .replaceAll(agentsRootPosixPrefix, "/home/box/agent-data/agents/");
+        return rewritten === text ? bytes : new Uint8Array(Buffer.from(rewritten, "utf8"));
+      };
+
       const publisher = new TranscriptEntryPublisher({
         agentsRootDir,
         ledgerDir,
@@ -610,10 +637,18 @@ export function createOpenTranscriptPublishExtension(
         // (including `"temporal"` agents and group rooms) publish to the authoritative commitSink.
         isTemporalAgent: (_agentId: string) => false,
         putBlob: async (blobHash: string, bytes: Uint8Array) => {
-          await sink.putBlob(blobHash, bytes);
+          await sink.putBlob(blobHash, rewriteAttachmentUrlsToBoxVisible(bytes));
         },
         commit: async (batch: PublisherCommitBatch) => {
-          const result = await sink.commit(batch);
+          const normalizedBatch: PublisherCommitBatch = {
+            ...batch,
+            entries: batch.entries.map((entry) =>
+              entry.body && entry.body.byteLength > 0
+                ? { ...entry, body: rewriteAttachmentUrlsToBoxVisible(entry.body) }
+                : entry,
+            ),
+          };
+          const result = await sink.commit(normalizedBatch);
           return {
             committedCount: result?.committedCount ?? batch.entries.length,
             deletedCount: result?.deletedCount ?? batch.deletes.length,
@@ -1385,14 +1420,19 @@ export function createOpenHostExtensionRegistry(
 
   const foreverBoxDecl: HostExtensionDeclaration =
     options?.foreverBoxExtension ??
-    defineHostExtension({
-      id: HostExtensions.ForeverBox,
-      dependencies: origById.get(HostExtensions.ForeverBox)!.dependencies,
-      start: (context) =>
-        options?.createForeverBoxApi
-          ? options.createForeverBoxApi(context)
-          : createNullForeverBoxStub(config),
-    });
+    (options?.createForeverBoxApi
+      ? defineHostExtension({
+          id: HostExtensions.ForeverBox,
+          dependencies: origById.get(HostExtensions.ForeverBox)!.dependencies,
+          start: (context) => options.createForeverBoxApi!(context),
+        })
+      : options?.workerPool?.isEnabled()
+        ? createOpenForeverBoxExtension(options.workerPool, options.foreverBoxOptions)
+        : defineHostExtension({
+            id: HostExtensions.ForeverBox,
+            dependencies: origById.get(HostExtensions.ForeverBox)!.dependencies,
+            start: () => createNullForeverBoxStub(config),
+          }));
 
   const transcriptPublishDecl: HostExtensionDeclaration =
     options?.transcriptPublishExtension ??

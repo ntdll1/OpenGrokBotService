@@ -2,16 +2,40 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { MethodKind } from "@bufbuild/protobuf";
 import type { AnyMessage, PartialMessage } from "@bufbuild/protobuf";
 
 import type { OpenGrokBotConfig } from "../config.ts";
+import {
+  AttachmentReadOutcome,
+  DEFAULT_MAX_BRIDGE_FILE_BYTES,
+  DEFAULT_PRESIGNED_BLOB_TTL_MS,
+  RemoteFileAndStoreBridge,
+  inferMimeType,
+  normalizeAttachmentReadPath,
+  resolveConfinedAgentStorePath,
+  resolveHostPathForAttachmentRead,
+  sanitizeAttachmentBasename,
+  sha256Hex,
+  type GrokBotAttachmentReadDescriptor,
+  type HostAttachmentsServiceLike,
+  type IInspectableRemoteFileBox,
+  type StageUserAttachmentSource,
+} from "../box/remote-file-and-store-bridge.ts";
+import type { OpenForeverBoxServiceApi } from "../box/remote-worker-sand-box.ts";
+import {
+  WorkerAccessError,
+  type WorkerEndpoint,
+  type WorkerPoolRegistry,
+} from "../box/worker-pool-registry.ts";
 import type { BootedOpenSandHost } from "../host/open-extension-registry.ts";
 import {
   AISERVER_V1_SERVICES_BY_TYPE_NAME,
   lookupMessageType,
 } from "../proto/aiserver-v1-descriptors.ts";
 import {
+  ConnectCode,
   ConnectRpcError,
 } from "../proto/connect-framing.ts";
 import type {
@@ -51,6 +75,14 @@ const GROK_BOT_ROSTER_CHANGE_KIND_ROOM_MEMBERS_CHANGED = 5;
 const GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED = 7;
 
 const SAND_BOX_RUN_STATE_ABSENT = 1;
+const SAND_BOX_RUN_STATE_HIBERNATED = 2;
+const SAND_BOX_RUN_STATE_RUNNING = 3;
+const SAND_BOX_RUN_STATE_STARTING = 4;
+
+const GROK_BOT_ATTACHMENT_UPLOAD_MODE_SINGLE_PUT = 2;
+const GROK_BOT_ATTACHMENT_UPLOAD_MODE_REFUSED = 4;
+const GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_TOO_LARGE = 1;
+const GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_INCOMPLETE = 4;
 
 const GROK_BOT_TEMPORAL_HARNESS_MODE_LIVE = 3;
 const GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_TEMPORAL = 2;
@@ -95,7 +127,7 @@ export interface PersistedSendAcceptanceRecord {
 
 interface StreamingSendBubbleState {
   readonly toolCallId: string;
-  readonly entryId: string;
+  entryId: string;
   readonly timestampMs: number;
   argsBuf: string;
   lastEmittedContent?: string;
@@ -372,6 +404,9 @@ export interface GrokBotServiceAdapterDeps {
   readonly host: BootedOpenSandHost;
   readonly ledgerDb: ServerTranscriptLedgerDb;
   readonly watchHub: WatchGrokBotTranscriptsHub;
+  readonly workerPool?: WorkerPoolRegistry;
+  readonly fileBox?: IInspectableRemoteFileBox;
+  readonly fileBridge?: RemoteFileAndStoreBridge;
   readonly userComputerHeartbeatMs?: number;
   /** Optional hook for M3 EnsureSandBox / GetSandBoxRunState delegation. */
   readonly ensureSandBoxOverride?: (
@@ -406,6 +441,7 @@ function toBigIntMs(ms: number | undefined, fallbackMs: number): bigint {
  */
 export class GrokBotServiceAdapter {
   private readonly deps: GrokBotServiceAdapterDeps;
+  public readonly fileBridge: RemoteFileAndStoreBridge | undefined;
   private readonly stateFilePath: string;
   private state: PersistedUserControlState;
   private readonly userComputerHeartbeatMs: number;
@@ -413,9 +449,30 @@ export class GrokBotServiceAdapter {
   private readonly acceptedSends = new Map<string, PersistedSendAcceptanceRecord>();
   private readonly inFlightAcceptances = new Map<string, Promise<PersistedSendAcceptanceRecord>>();
   private readonly activeTurnsByAgent = new Map<string, ActiveTurnTracker>();
+  private readonly settlingTurnsByAgent = new Map<string, Promise<void>>();
   private readonly lastSessionAliasByAgent = new Map<string, string>();
   private readonly resetEpochByAgent = new Map<string, number>();
   private readonly turnAls = new AsyncLocalStorage<TurnAlsContext>();
+  private readonly pendingAttachmentUploads = new Map<
+    string,
+    {
+      uploadToken: string;
+      blobKey: string;
+      agentId: string;
+      fileName: string;
+      expectedSizeBytes: number;
+      expiresAtMs: number;
+    }
+  >();
+  private readonly completedAttachmentUploads = new Map<
+    string,
+    {
+      blobKey: string;
+      fileName: string;
+      sizeBytes: number;
+      contentType: string;
+    }
+  >();
 
   constructor(deps: GrokBotServiceAdapterDeps) {
     this.deps = deps;
@@ -431,11 +488,154 @@ export class GrokBotServiceAdapter {
       }
     }
 
+    if (deps.fileBridge) {
+      this.fileBridge = deps.fileBridge;
+    } else if (deps.workerPool?.isEnabled()) {
+      const foreverBoxApi = (deps.host.extensions as any)?.api?.("forever-box") as
+        | Partial<OpenForeverBoxServiceApi>
+        | undefined;
+      const candidateFileBox = deps.fileBox ?? foreverBoxApi?.routingSandBox;
+      if (candidateFileBox) {
+        const attachmentsApi = (deps.host.extensions as any)?.api?.("attachments") as
+          | HostAttachmentsServiceLike
+          | undefined;
+        this.fileBridge = new RemoteFileAndStoreBridge({
+          fileBox: candidateFileBox,
+          config: deps.config,
+          attachmentsService: attachmentsApi,
+          resolveAgentDir: (agentId: string) => this.resolveHostAgentDir(agentId),
+          resolveSkillStore: (agentId: string) => {
+            const tm = deps.host.sandHost.transcript as any;
+            const live =
+              tm?.sessions?.liveSessions?.get?.(agentId) ??
+              (tm?.sessions?.activeSession?.id === agentId ? tm.sessions.activeSession : undefined);
+            return live?.skills;
+          },
+        });
+      }
+    }
+
     // 1. Heal any stranded `streaming: true` / `isStreaming: true` / pending `tool-call` entries from prior crashes
     this.recoverStrandedEntriesOnStartup();
 
     // 2. Wire `SandHost` / `TranscriptManager` / `InferencePort` live turn lifecycle & token streaming bridge
     this.installTurnAndStreamingBridge();
+  }
+
+  private resolveHostAgentDir(agentId: string, session?: any): string {
+    const tm = this.deps.host.sandHost.transcript as any;
+    if (typeof tm?.sessionStore?.getAgentDir === "function" && agentId) {
+      return tm.sessionStore.getAgentDir(agentId);
+    }
+    if (session?.dbPath) {
+      return path.dirname(String(session.dbPath));
+    }
+    return path.join(this.deps.config.cursorScratchDir, "agents", agentId || "default");
+  }
+
+  private resolveHostSkillsDir(agentId: string, session?: any): string | undefined {
+    const agentSkills = path.join(this.resolveHostAgentDir(agentId, session), "skills");
+    if (fs.existsSync(agentSkills)) {
+      return agentSkills;
+    }
+    const explicitLoc = session?.skills?.getLocation?.();
+    if (typeof explicitLoc === "string" && explicitLoc.length > 0 && fs.existsSync(explicitLoc)) {
+      return explicitLoc;
+    }
+    const globalSkills = path.join(this.deps.config.cursorScratchDir, "skills");
+    if (fs.existsSync(globalSkills)) {
+      return globalSkills;
+    }
+    return undefined;
+  }
+
+  private signPresignedBlobUrl(
+    blobKey: string,
+    method: "PUT" | "GET",
+    ttlMs = DEFAULT_PRESIGNED_BLOB_TTL_MS,
+  ): { url: string; expiresAtMs: number; ttlMs: number } {
+    const expiresAtMs = Date.now() + ttlMs;
+    const sig = crypto
+      .createHmac("sha256", this.deps.config.jwtSecret)
+      .update(`blob:${method}:${blobKey}:${expiresAtMs}`)
+      .digest("base64url");
+    return {
+      url: `${this.deps.config.publicBaseUrl.replace(/\/+$/, "")}/blobs/${encodeURIComponent(blobKey)}?m=${method}&exp=${expiresAtMs}&sig=${sig}`,
+      expiresAtMs,
+      ttlMs,
+    };
+  }
+
+  private mapWorkerErrorToConnect(err: unknown): never {
+    if (err instanceof ConnectRpcError) {
+      throw err;
+    }
+    if (err instanceof WorkerAccessError) {
+      switch (err.code) {
+        case "NO_WORKER_AVAILABLE":
+          throw ConnectRpcError.unavailable(err.message);
+        case "WORKER_FORBIDDEN":
+        case "WORKER_DISABLED":
+          throw ConnectRpcError.permissionDenied(err.message);
+        case "WORKER_NOT_FOUND":
+          throw ConnectRpcError.notFound(err.message);
+        default:
+          throw ConnectRpcError.invalidArgument(err.message);
+      }
+    }
+    throw err;
+  }
+
+  /**
+   * Enforces tenant ownership on `agentId`, binds `agentId -> principal.userId` in `WorkerPoolRegistry`,
+   * and idempotently assigns an exclusive worker for `principal.userId` when `workerPool.isEnabled()`.
+   */
+  private ensurePrincipalWorkerForAgent(
+    agentId: string | undefined,
+    principal: AuthenticatedPrincipal,
+    options?: { isCreate?: boolean },
+  ): WorkerEndpoint | undefined {
+    const pool = this.deps.workerPool;
+    if (!pool || !pool.isEnabled()) {
+      return undefined;
+    }
+    const trimmedAgentId = typeof agentId === "string" ? agentId.trim() : "";
+    try {
+      if (trimmedAgentId.length > 0) {
+        const existingOwner = pool.getBoundUserForAgent(trimmedAgentId);
+        if (
+          existingOwner !== undefined &&
+          existingOwner !== String(principal.userId) &&
+          !options?.isCreate
+        ) {
+          throw ConnectRpcError.permissionDenied(
+            `Agent "${trimmedAgentId}" is bound to another user`,
+          );
+        }
+        return pool.assignWorkerForUser(principal.userId, trimmedAgentId);
+      }
+      return pool.assignWorkerForUser(principal.userId);
+    } catch (err) {
+      return this.mapWorkerErrorToConnect(err);
+    }
+  }
+
+  /**
+   * Resolves a tenant-bound `agentId` for `AgentStoreService` reads (whose protobuf requests
+   * carry `storeId` rather than `agentId` on `ReadAgentStoreFile` / `ListAgentStoreDirectory`).
+   */
+  private resolveStoreAgentIdForPrincipal(
+    explicitAgentId: unknown,
+    principal: AuthenticatedPrincipal,
+  ): string {
+    if (typeof explicitAgentId === "string" && explicitAgentId.trim().length > 0) {
+      const trimmed = explicitAgentId.trim();
+      this.ensurePrincipalWorkerForAgent(trimmed, principal);
+      return trimmed;
+    }
+    const syntheticId = `store-user-${principal.userId}`;
+    this.ensurePrincipalWorkerForAgent(syntheticId, principal);
+    return syntheticId;
   }
 
   private loadOrInitState(): PersistedUserControlState {
@@ -843,6 +1043,32 @@ export class GrokBotServiceAdapter {
       });
     }
 
+    // 0. Tap `tm.createAttachmentIngestor` so remote sandbox `SendMessage` file artifacts are
+    //    transparently pulled over `:1337` `downloadFile` into Host-A `AttachmentsService` & `/blobs/*`.
+    if (tm && typeof tm.createAttachmentIngestor === "function" && !tm.__ogbsAttachmentIngestorTapped) {
+      const origCreateAttachmentIngestor = tm.createAttachmentIngestor.bind(tm);
+      tm.__ogbsAttachmentIngestorTapped = true;
+      tm.createAttachmentIngestor = (session: any) => {
+        const origIngestor = origCreateAttachmentIngestor(session);
+        const bridge = this.fileBridge;
+        if (!bridge) {
+          return origIngestor;
+        }
+        const agentId = String(session?.id ?? "");
+        if (!agentId) {
+          return origIngestor;
+        }
+        const agentDir = this.resolveHostAgentDir(agentId, session);
+        return bridge.createTranscriptAttachmentIngestor({
+          agentId,
+          agentDir,
+          fallbackLocalIngest: async (_dir, sourcePath) => ({
+            absolutePath: await origIngestor(sourcePath),
+          }),
+        });
+      };
+    }
+
     // 1. Tap `inference.port.createSession` -> `executor.stream` for token-by-token `SendMessage` / `SendToUser` streaming.
     //    Per `SandAgentRunner` protocol, plain assistant `text-delta` (including stop scratchpad text and `extractMemories` "NONE")
     //    is strictly private and must never be written to `ServerTranscriptLedgerDb`.
@@ -897,29 +1123,6 @@ export class GrokBotServiceAdapter {
                         const toolCallId = String(part.toolCallId ?? "");
                         const toolName = String(part.toolName ?? "");
                         activeToolNames.set(toolCallId, toolName);
-                        if (
-                          toolCallId &&
-                          (toolName === "SendMessage" || toolName === "SendToUser") &&
-                          !alsStore.tracker.streamingSendByToolCallId.has(toolCallId)
-                        ) {
-                          const dbEntries =
-                            typeof alsStore.session?.db?.getTranscriptEntries === "function"
-                              ? alsStore.session.db.getTranscriptEntries()
-                              : [];
-                          const predictedId = predictNextTranscriptEntryId(
-                            dbEntries,
-                            "send-message",
-                            alsStore.tracker.reservedEntryIds,
-                          );
-                          alsStore.tracker.reservedEntryIds.add(predictedId);
-                          alsStore.tracker.streamingSendByToolCallId.set(toolCallId, {
-                            toolCallId,
-                            entryId: predictedId,
-                            timestampMs: Date.now(),
-                            argsBuf: "",
-                            finalized: false,
-                          });
-                        }
                       } else if (part?.type === "tool-call-delta") {
                         const toolCallId = String(part.toolCallId ?? "");
                         const toolName = String(part.toolName || activeToolNames.get(toolCallId) || "");
@@ -930,19 +1133,9 @@ export class GrokBotServiceAdapter {
                         ) {
                           let bubble = alsStore.tracker.streamingSendByToolCallId.get(toolCallId);
                           if (!bubble) {
-                            const dbEntries =
-                              typeof alsStore.session?.db?.getTranscriptEntries === "function"
-                                ? alsStore.session.db.getTranscriptEntries()
-                                : [];
-                            const predictedId = predictNextTranscriptEntryId(
-                              dbEntries,
-                              "send-message",
-                              alsStore.tracker.reservedEntryIds,
-                            );
-                            alsStore.tracker.reservedEntryIds.add(predictedId);
                             bubble = {
                               toolCallId,
-                              entryId: predictedId,
+                              entryId: "",
                               timestampMs: Date.now(),
                               argsBuf: "",
                               finalized: false,
@@ -960,6 +1153,19 @@ export class GrokBotServiceAdapter {
                             partialContent.length > 0 &&
                             partialContent !== bubble.lastEmittedContent
                           ) {
+                            if (!bubble.entryId) {
+                              const dbEntries =
+                                typeof alsStore.session?.db?.getTranscriptEntries === "function"
+                                  ? alsStore.session.db.getTranscriptEntries()
+                                  : [];
+                              const predictedId = predictNextTranscriptEntryId(
+                                dbEntries,
+                                "send-message",
+                                alsStore.tracker.reservedEntryIds,
+                              );
+                              alsStore.tracker.reservedEntryIds.add(predictedId);
+                              bubble.entryId = predictedId;
+                            }
                             bubble.lastEmittedContent = partialContent;
                             const rec = adapter.deps.ledgerDb.upsertLiveStreamingEntry({
                               agentId: alsStore.agentId,
@@ -1030,18 +1236,18 @@ export class GrokBotServiceAdapter {
           } catch {
             // Non-fatal
           }
-          if (tracker) {
+          if (tracker && update?.message?.type === "text") {
             tracker.reservedEntryIds.add(sendEntryId);
             let matchedBubble: StreamingSendBubbleState | undefined;
             for (const b of tracker.streamingSendByToolCallId.values()) {
-              if (b.entryId === sendEntryId) {
+              if (!b.finalized && b.entryId && b.entryId === sendEntryId) {
                 matchedBubble = b;
                 break;
               }
             }
             if (!matchedBubble) {
               for (const b of tracker.streamingSendByToolCallId.values()) {
-                if (!b.finalized) {
+                if (!b.finalized && b.lastEmittedContent !== undefined) {
                   matchedBubble = b;
                   break;
                 }
@@ -1051,6 +1257,7 @@ export class GrokBotServiceAdapter {
               matchedBubble.finalized = true;
               if (
                 matchedBubble.seq !== undefined &&
+                matchedBubble.entryId &&
                 matchedBubble.entryId !== sendEntryId &&
                 this.deps.ledgerDb.isOpen
               ) {
@@ -1073,6 +1280,8 @@ export class GrokBotServiceAdapter {
                 }
               }
             }
+          } else if (tracker) {
+            tracker.reservedEntryIds.add(sendEntryId);
           }
           void this.flushAgentPublisherDrained(agentId).catch(() => {});
         } else if (update?.type === "tool-call" && tracker && !tracker.interruptRequested) {
@@ -1110,8 +1319,28 @@ export class GrokBotServiceAdapter {
       };
     }
 
-    // 3. Tap `tm.turnRuntime.runAgentTurn` to bind `AsyncLocalStorage` and capture uncaught model errors
-    //    before `runTurn` swallows them into `trayErrors`
+    // 3. Tap `tm.createAttachmentIngestor` and `tm.turnRuntime.runAgentTurn` so `runnerHooksFor`
+    //    always binds `RemoteFileAndStoreBridge.createTranscriptAttachmentIngestor` (zero shared disk!)
+    //    and pre-turn `syncSkillsForAgent` runs before every agent turn.
+    if (typeof tm?.createAttachmentIngestor === "function" && !tm.__ogbsAttachmentIngestorTapped) {
+      const origCreateAttachmentIngestor = tm.createAttachmentIngestor.bind(tm);
+      tm.__ogbsAttachmentIngestorTapped = true;
+      tm.createAttachmentIngestor = (session: any) => {
+        const baseIngestor = origCreateAttachmentIngestor(session);
+        const agentId = String(session?.id ?? "");
+        if (!this.fileBridge || !agentId) {
+          return baseIngestor;
+        }
+        return this.fileBridge.createTranscriptAttachmentIngestor({
+          agentId,
+          agentDir: this.resolveHostAgentDir(agentId, session),
+          fallbackLocalIngest: async (_dir: string, src: string) => ({
+            absolutePath: await baseIngestor(src),
+          }),
+        });
+      };
+    }
+
     if (turnRuntime && typeof turnRuntime.runAgentTurn === "function" && !turnRuntime.__ogbsRunAgentTurnTapped) {
       const origRunAgentTurn = turnRuntime.runAgentTurn.bind(turnRuntime);
       turnRuntime.__ogbsRunAgentTurnTapped = true;
@@ -1126,6 +1355,27 @@ export class GrokBotServiceAdapter {
         const tracker = this.activeTurnsByAgent.get(agentId);
         const execute = async () => {
           try {
+            if (agentId) {
+              await this.flushAgentPublisherDrained(agentId);
+            }
+            if (this.fileBridge && agentId) {
+              if (
+                typeof runner?.setAttachmentIngestor === "function" &&
+                typeof tm?.createAttachmentIngestor === "function"
+              ) {
+                runner.setAttachmentIngestor(tm.createAttachmentIngestor(session));
+              }
+              if (await this.fileBridge.fileBox.isAvailable(agentId)) {
+                await this.fileBridge.syncSkillsForAgent(
+                  {},
+                  {
+                    agentId,
+                    skillStore: session?.skills,
+                    skillsDir: this.resolveHostSkillsDir(agentId, session),
+                  },
+                );
+              }
+            }
             return await origRunAgentTurn(session, runner, prompt, turnOptions, connectorScope);
           } catch (err) {
             if (tracker && !isIntentionalTurnAbortError(err) && !tracker.interruptRequested) {
@@ -1183,6 +1433,7 @@ export class GrokBotServiceAdapter {
           donePromise,
         };
         this.activeTurnsByAgent.set(agentId, tracker);
+        this.settlingTurnsByAgent.set(agentId, donePromise);
 
         try {
           // Flush durable user echo entry first so its `seq` precedes any live streaming delta rows
@@ -1207,28 +1458,49 @@ export class GrokBotServiceAdapter {
           }
 
           try {
-            // Close any unfinalized in-memory streaming bubbles (e.g. interrupted mid-delta before tool execution)
+            // Close or retract any unfinalized in-memory streaming bubbles
+            const committedDbIds = new Set<string>(
+              typeof session?.db?.getTranscriptEntries === "function"
+                ? (session.db.getTranscriptEntries() as Array<{ id?: string }>).map((e) => String(e?.id ?? ""))
+                : [],
+            );
             for (const bubble of tracker.streamingSendByToolCallId.values()) {
-              if (!bubble.finalized && bubble.lastEmittedContent !== undefined && this.deps.ledgerDb.isOpen) {
+              if (!bubble.finalized && bubble.entryId && bubble.lastEmittedContent !== undefined && this.deps.ledgerDb.isOpen) {
                 bubble.finalized = true;
-                this.deps.ledgerDb.upsertLiveStreamingEntry({
-                  agentId,
-                  sessionId: tracker.sessionId,
-                  ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
-                  entryId: bubble.entryId,
-                  entryKind: "send-message",
-                  body: {
-                    id: bubble.entryId,
-                    kind: "send-message",
-                    timestampMs: bubble.timestampMs,
-                    ...(tracker.turnId ? { requestId: tracker.turnId } : {}),
-                    streaming: false,
-                    message: {
-                      type: "text",
-                      content: bubble.lastEmittedContent,
+                if (tracker.interruptRequested || committedDbIds.has(bubble.entryId)) {
+                  this.deps.ledgerDb.upsertLiveStreamingEntry({
+                    agentId,
+                    sessionId: tracker.sessionId,
+                    ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
+                    entryId: bubble.entryId,
+                    entryKind: "send-message",
+                    body: {
+                      id: bubble.entryId,
+                      kind: "send-message",
+                      timestampMs: bubble.timestampMs,
+                      ...(tracker.turnId ? { requestId: tracker.turnId } : {}),
+                      streaming: false,
+                      message: {
+                        type: "text",
+                        content: bubble.lastEmittedContent,
+                      },
                     },
-                  },
-                });
+                  });
+                } else if (bubble.seq !== undefined) {
+                  this.deps.ledgerDb.commitFromPublisher({
+                    agentId,
+                    sessionId: tracker.sessionId,
+                    generation: this.deps.ledgerDb.getCurrentGeneration(agentId, tracker.sessionId),
+                    entries: [],
+                    deletes: [
+                      {
+                        seq: Number(bubble.seq),
+                        updatedSeq: 0,
+                        entryId: bubble.entryId,
+                      },
+                    ],
+                  });
+                }
               }
             }
 
@@ -1289,6 +1561,9 @@ export class GrokBotServiceAdapter {
           } catch {
             // Ignore if watchHub already closed
           } finally {
+            if (this.settlingTurnsByAgent.get(agentId) === donePromise) {
+              this.settlingTurnsByAgent.delete(agentId);
+            }
             resolveDone();
           }
         }
@@ -1434,16 +1709,18 @@ export class GrokBotServiceAdapter {
 
     const hadViaTm = Boolean(tm.interruptAgentRun?.(agentId));
     const hadViaRegistry = Boolean(tm.runnerRegistry?.interruptRun?.(agentId, reason, "user_interrupt"));
-    const hadActiveRun = hadViaTm || hadViaRegistry || Boolean(tracker);
+    const settlingDone = this.settlingTurnsByAgent.get(agentId);
+    const hadActiveRun = hadViaTm || hadViaRegistry || Boolean(tracker) || Boolean(settlingDone);
 
-    if (hadActiveRun && typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
+    if (typeof tm.runLifecycle?.drainExclusiveRuns === "function") {
       await Promise.race([
         Promise.resolve(tm.runLifecycle.drainExclusiveRuns(agentId)).catch(() => {}),
         sleepMs(500),
       ]);
     }
-    if (tracker) {
-      await Promise.race([tracker.donePromise, sleepMs(1500)]);
+    const waitDone = tracker?.donePromise ?? settlingDone;
+    if (waitDone) {
+      await Promise.race([waitDone, sleepMs(1500)]);
     }
 
     const cachedRunner = tm.runnerRegistry?.runners?.get?.(agentId);
@@ -1807,9 +2084,16 @@ export class GrokBotServiceAdapter {
       canSkipOnboarding: true,
       proAndSuperGrokPlansGrantAccess: true,
       isUnified: true,
-      freeTier: {
-        standing: SAND_FREE_TIER_STANDING_COVERED,
-      },
+      // Note: Grok Bot 1.17.0 treats any response carrying `freeTier` as `paidFeaturesHidden: true`,
+      // hiding `infoPane.ComputerTab` (`ComputerScreenPreview`) & `BoxDesktopModal`. When sandbox
+      // workers are enabled, omit `freeTier` so the live embedded noVNC Computer panel renders natively.
+      ...(this.deps.workerPool?.isEnabled()
+        ? {}
+        : {
+            freeTier: {
+              standing: SAND_FREE_TIER_STANDING_COVERED,
+            },
+          }),
     }));
 
     registerUnary("aiserver.v1.DashboardService", "GetSandUsageStatus", () => ({
@@ -1936,8 +2220,11 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "SetGrokBotMainAgent", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "SetGrokBotMainAgent", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
+      if (agentId) {
+        this.ensurePrincipalWorkerForAgent(agentId, principal);
+      }
       this.state.mainAgentId = agentId;
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
@@ -1954,6 +2241,7 @@ export class GrokBotServiceAdapter {
       const existing = await this.listRawHostAgents();
       const nonRooms = existing.filter((a) => !isRoomRawHostAgent(a));
       if (this.state.mainAgentId && nonRooms.some((a) => String(a.id) === this.state.mainAgentId)) {
+        this.ensurePrincipalWorkerForAgent(this.state.mainAgentId, principal);
         return {
           agentId: this.state.mainAgentId,
           outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
@@ -1963,6 +2251,7 @@ export class GrokBotServiceAdapter {
         const firstId = String(nonRooms[0].id);
         this.state.mainAgentId = firstId;
         this.saveState();
+        this.ensurePrincipalWorkerForAgent(firstId, principal);
         return {
           agentId: firstId,
           outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
@@ -1984,6 +2273,7 @@ export class GrokBotServiceAdapter {
       const newId = String(created.agent.id);
       this.state.mainAgentId = newId;
       this.saveState();
+      this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
 
       const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
       await this.deps.watchHub.publishRosterChanged({
@@ -2033,6 +2323,7 @@ export class GrokBotServiceAdapter {
     // 4. GrokBotService — Roster (Temporal Agents & Multi-Bot Rooms CRUD)
     // -------------------------------------------------------------------------
     registerUnary("aiserver.v1.GrokBotService", "ListGrokBotAgents", async (_req, principal) => {
+      this.ensurePrincipalWorkerForAgent(undefined, principal);
       const all = await this.listRawHostAgents();
       const byId = new Map<string, any>(all.map((a) => [String(a?.id ?? a?.agentId ?? ""), a]));
       const agents = all.map((raw) => this.mapHostAgentToProto(raw, byId, principal));
@@ -2069,6 +2360,7 @@ export class GrokBotServiceAdapter {
         },
       );
       const agentId = String(created.agent.id);
+      this.ensurePrincipalWorkerForAgent(agentId, principal, { isCreate: true });
       let promotedMain = false;
       if (!this.state.mainAgentId) {
         this.state.mainAgentId = agentId;
@@ -2103,6 +2395,7 @@ export class GrokBotServiceAdapter {
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("UpdateGrokBotAgent requires id");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
       const patch: Record<string, unknown> = {};
       if (typeof req?.name === "string" && req.name.length > 0) patch.name = req.name;
       if (typeof req?.description === "string") patch.description = req.description;
@@ -2121,10 +2414,16 @@ export class GrokBotServiceAdapter {
       return { agent: protoAgent };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "DeleteGrokBotAgent", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "DeleteGrokBotAgent", async (req, principal) => {
       const agentId = String(req?.id ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("DeleteGrokBotAgent requires id");
+      }
+      if (this.deps.workerPool?.isEnabled()) {
+        const owner = this.deps.workerPool.getBoundUserForAgent(agentId);
+        if (owner !== undefined && owner !== String(principal.userId)) {
+          throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is bound to another user`);
+        }
       }
       await this.deps.host.sandHost.transcript.deleteAgents([agentId]);
       this.deps.ledgerDb.deleteAgentData(agentId);
@@ -2223,11 +2522,12 @@ export class GrokBotServiceAdapter {
       },
     );
 
-    registerUnary("aiserver.v1.GrokBotService", "ListGrokBotTranscriptEntries", (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "ListGrokBotTranscriptEntries", (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("ListGrokBotTranscriptEntries requires agentId");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
       const sessionId = normalizeGrokBotSessionId(req?.sessionId);
       const result = this.deps.ledgerDb.listTranscriptEntries({
         agentId,
@@ -2267,11 +2567,12 @@ export class GrokBotServiceAdapter {
     // -------------------------------------------------------------------------
     // 5B. GrokBotService — Turn Dispatch, Steering, Interrupt, StartFresh & RollBack (M2-T2)
     // -------------------------------------------------------------------------
-    registerUnary("aiserver.v1.GrokBotService", "SendGrokBotUserMessage", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "SendGrokBotUserMessage", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("SendGrokBotUserMessage requires agentId");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
       const messageId = String(req?.messageId ?? "").trim() || crypto.randomUUID();
       const rawText = typeof req?.text === "string" ? req.text : "";
       const trimmedText = rawText.trim();
@@ -2388,7 +2689,94 @@ export class GrokBotServiceAdapter {
           }
         }
 
-        // 3. Idle agent (or group room) -> dispatch non-blocking turn via `TranscriptManager.sendPrompt(..., { awaitTurn: false })`
+        // 3. Idle agent (or group room) -> stage cross-host attachments (if remote worker active)
+        //    and dispatch non-blocking turn via `TranscriptManager.sendPrompt(..., { awaitTurn: false })`
+        let effectiveAttachmentPaths = attachmentPaths;
+        let effectiveAttachmentNames = attachmentNames;
+
+        if (
+          attachmentPaths.length > 0 &&
+          this.fileBridge &&
+          (await this.fileBridge.fileBox.isAvailable(agentId))
+        ) {
+          const stagingPrefix = `${this.fileBridge.stagingRootDir.replace(/\/+$/, "")}/`;
+          const sourcesToStage: Array<{ index: number; source: StageUserAttachmentSource }> = [];
+
+          for (let i = 0; i < attachmentPaths.length; i++) {
+            const rawAttPath = attachmentPaths[i]!;
+            if (rawAttPath.startsWith(stagingPrefix)) {
+              continue;
+            }
+            const explicitName = attachmentNames[i]?.trim();
+            const fallbackName = explicitName && explicitName.length > 0 ? explicitName : rawAttPath;
+            const completed = this.completedAttachmentUploads.get(rawAttPath);
+
+            if (completed) {
+              sourcesToStage.push({
+                index: i,
+                source: {
+                  fileName: explicitName || completed.fileName,
+                  blobKey: completed.blobKey,
+                },
+              });
+            } else if (rawAttPath.includes("/blobs/")) {
+              const fullBlobUrl =
+                rawAttPath.startsWith("http://") || rawAttPath.startsWith("https://")
+                  ? rawAttPath
+                  : `${this.deps.config.publicBaseUrl.replace(/\/+$/, "")}/${rawAttPath.replace(/^\/+/, "")}`;
+              sourcesToStage.push({
+                index: i,
+                source: {
+                  fileName: fallbackName,
+                  blobUrl: fullBlobUrl,
+                },
+              });
+            } else if (
+              this.fileBridge.blobsDir &&
+              !rawAttPath.includes("/") &&
+              !rawAttPath.includes("\\") &&
+              fs.existsSync(path.join(this.fileBridge.blobsDir, rawAttPath))
+            ) {
+              sourcesToStage.push({
+                index: i,
+                source: {
+                  fileName: fallbackName,
+                  blobKey: rawAttPath,
+                },
+              });
+            } else {
+              sourcesToStage.push({
+                index: i,
+                source: {
+                  fileName: fallbackName,
+                  localPath: rawAttPath,
+                },
+              });
+            }
+          }
+
+          if (sourcesToStage.length > 0) {
+            const stagedBatch = await this.fileBridge.stageUserAttachments(
+              {},
+              {
+                agentId,
+                messageId,
+                attachments: sourcesToStage.map((s) => s.source),
+              },
+            );
+            effectiveAttachmentPaths = [...attachmentPaths];
+            effectiveAttachmentNames = attachmentPaths.map(
+              (p: string, idx: number) => attachmentNames[idx] || path.posix.basename(p),
+            );
+            for (let j = 0; j < sourcesToStage.length; j++) {
+              const slotIdx = sourcesToStage[j]!.index;
+              const stagedItem = stagedBatch[j]!;
+              effectiveAttachmentPaths[slotIdx] = stagedItem.remotePath;
+              effectiveAttachmentNames[slotIdx] = stagedItem.safeBasename;
+            }
+          }
+        }
+
         const acceptedBeforeMs = Date.now();
         await tm.sendPrompt(rawText, {
           agentId,
@@ -2397,8 +2785,8 @@ export class GrokBotServiceAdapter {
           ...(richText ? { richText } : {}),
           ...(replyToId ? { replyToId } : {}),
           ...(req?.isFork === true ? { isFork: true } : {}),
-          ...(attachmentPaths.length > 0 ? { attachmentPaths } : {}),
-          ...(attachmentNames.length > 0 ? { attachmentNames } : {}),
+          ...(effectiveAttachmentPaths.length > 0 ? { attachmentPaths: effectiveAttachmentPaths } : {}),
+          ...(effectiveAttachmentNames.length > 0 ? { attachmentNames: effectiveAttachmentNames } : {}),
           ...(typeof req?.traceparent === "string" && req.traceparent.length > 0
             ? { traceparent: req.traceparent }
             : {}),
@@ -2529,7 +2917,7 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "StartFreshGrokBotConversation", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "StartFreshGrokBotConversation", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("StartFreshGrokBotConversation requires agentId");
@@ -2599,7 +2987,10 @@ export class GrokBotServiceAdapter {
           generation: fresh.newGeneration,
           publishedThroughSeq: 0,
         });
-        this.syncAgentPreviewClientState(agentId);
+        this.syncAgentPreviewClientState(agentId, principal?.userId);
+        if (principal?.userId !== undefined && principal.userId !== 1) {
+          this.syncAgentPreviewClientState(agentId);
+        }
       }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -2618,7 +3009,7 @@ export class GrokBotServiceAdapter {
       return {};
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "RollBackGrokBotConversation", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "RollBackGrokBotConversation", async (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("RollBackGrokBotConversation requires agentId");
@@ -2639,6 +3030,11 @@ export class GrokBotServiceAdapter {
 
       // ② Locate latest user message (`kind === "message" && role === "user"`), delete it and trailing entries
       //    in `SandAgentDb`, and rewind `store.db` + `conversation-blobs.db` checkpoint root
+      const deletedSandDbEntryIds: string[] = [];
+      let remainingMaxSeq = 0;
+      let remainingAnchorSeq: number | undefined;
+      let remainingAnchorId: string | undefined;
+      let didMutateSandDb = false;
       const lease = await tm.sessions.leaseBackgroundSession(agentId);
       try {
         const session = lease.session;
@@ -2653,6 +3049,7 @@ export class GrokBotServiceAdapter {
         }
 
         if (lastUserIdx >= 0) {
+          didMutateSandDb = true;
           const rolledBackUserEntry = allEntries[lastUserIdx];
           const remainingEntries = allEntries.slice(0, lastUserIdx);
           const remainingUserEntries = remainingEntries.filter(
@@ -2662,6 +3059,7 @@ export class GrokBotServiceAdapter {
 
           for (const entry of entriesToDelete) {
             if (entry && typeof entry.id === "string") {
+              deletedSandDbEntryIds.push(entry.id);
               session.db.deleteTranscriptEntry(entry.id);
             }
           }
@@ -2840,24 +3238,35 @@ export class GrokBotServiceAdapter {
             }
           }
 
-          // Sync `TranscriptEntryPublisher` dirty delete set & watermark so it doesn't emit duplicate deletes
+          // Compute exact remaining SQLite `seq` anchor & watermark from `store.db` so `TranscriptEntryPublisher`
+          // neither emits duplicate deletes nor triggers a false anchor-mismatch generation bump
           if (canonicalSessionId === "") {
-            let remainingMaxSeq = 0;
-            let remainingAnchorSeq: number | undefined;
-            let remainingAnchorId: string | undefined;
             try {
-              const postEntries: any[] = session.db.getTranscriptEntries();
-              if (postEntries.length > 0) {
-                const firstId = postEntries[0]?.id;
-                const lastId = postEntries[postEntries.length - 1]?.id;
-                const firstSeq = session.db.statements?.getTranscriptEntrySeq?.get?.(firstId)?.seq;
-                const lastSeq = session.db.statements?.getTranscriptEntrySeq?.get?.(lastId)?.seq;
-                if (typeof firstSeq === "number") {
-                  remainingAnchorSeq = firstSeq;
-                  remainingAnchorId = firstId;
+              const rawInnerDb = (session.db as any)?.db;
+              let seqRows: Array<{ seq?: number; id?: string }> | undefined;
+              if (rawInnerDb && typeof rawInnerDb.prepare === "function") {
+                seqRows = rawInnerDb
+                  .prepare("SELECT seq, id FROM transcript_entries ORDER BY seq ASC")
+                  .all() as Array<{ seq?: number; id?: string }>;
+              } else if (typeof session.dbPath === "string" && fs.existsSync(session.dbPath)) {
+                const roDb = new DatabaseSync(session.dbPath, { readOnly: true });
+                try {
+                  seqRows = roDb
+                    .prepare("SELECT seq, id FROM transcript_entries ORDER BY seq ASC")
+                    .all() as Array<{ seq?: number; id?: string }>;
+                } finally {
+                  roDb.close();
                 }
-                if (typeof lastSeq === "number") {
-                  remainingMaxSeq = lastSeq;
+              }
+              if (seqRows && seqRows.length > 0) {
+                const firstRow = seqRows[0]!;
+                const lastRow = seqRows[seqRows.length - 1]!;
+                if (typeof firstRow.seq === "number" && typeof firstRow.id === "string") {
+                  remainingAnchorSeq = firstRow.seq;
+                  remainingAnchorId = firstRow.id;
+                }
+                if (typeof lastRow.seq === "number") {
+                  remainingMaxSeq = lastRow.seq;
                 }
               }
             } catch {}
@@ -2875,9 +3284,21 @@ export class GrokBotServiceAdapter {
       }
 
       // ③ Emit authoritative monotonic `updated_seq` delete records in `ServerTranscriptLedgerDb` -> `WatchFrame.rows`
-      this.deps.ledgerDb.rollBackLastTurn(agentId, rawSessionId);
+      //    and clear any trailing fs.watch dirty flags raised when `lease` disposed `store.db`
+      this.deps.ledgerDb.rollBackLastTurn(agentId, rawSessionId, deletedSandDbEntryIds);
+      if (canonicalSessionId === "" && didMutateSandDb) {
+        await this.syncPublisherLedgerState(agentId, {
+          generation: this.deps.ledgerDb.getCurrentGeneration(agentId, rawSessionId),
+          publishedThroughSeq: remainingMaxSeq,
+          anchorSeq: remainingAnchorSeq,
+          anchorId: remainingAnchorId,
+        });
+      }
       if (canonicalSessionId === "") {
-        this.syncAgentPreviewClientState(agentId);
+        this.syncAgentPreviewClientState(agentId, principal?.userId);
+        if (principal?.userId !== undefined && principal.userId !== 1) {
+          this.syncAgentPreviewClientState(agentId);
+        }
       }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -2897,25 +3318,396 @@ export class GrokBotServiceAdapter {
     });
 
     // -------------------------------------------------------------------------
-    // 6. GrokBotService — M1/M2 Sandbox Offline Placeholders & Migration Stream
+    // 6. GrokBotService — M3 Sandbox Endpoints (`EnsureSandBox`, `GetSandBoxRunState`)
+    //    & Cross-Host Attachment Bridge (`Begin/Complete/ResolveGrokBotAttachment*`)
     // -------------------------------------------------------------------------
+    registerUnary("aiserver.v1.GrokBotService", "BeginGrokBotAttachmentUpload", async (req, principal) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (agentId) {
+        this.ensurePrincipalWorkerForAgent(agentId, principal);
+      }
+      const maxBytes = this.fileBridge?.maxUploadBytes ?? DEFAULT_MAX_BRIDGE_FILE_BYTES;
+      const requestedSize =
+        req?.sizeBytes !== undefined ? Number(BigInt(req.sizeBytes)) : 0;
+      if (requestedSize > maxBytes) {
+        return {
+          mode: GROK_BOT_ATTACHMENT_UPLOAD_MODE_REFUSED,
+          refusal: GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_TOO_LARGE,
+          limitBytes: BigInt(maxBytes),
+        };
+      }
+      const safeName = sanitizeAttachmentBasename(String(req?.fileName || "attachment.bin"));
+      const rand = crypto.randomBytes(10).toString("hex");
+      const blobKey = `upl-${rand}-${safeName}`.slice(0, 120);
+      const signedPut = this.signPresignedBlobUrl(blobKey, "PUT");
+      this.pendingAttachmentUploads.set(blobKey, {
+        uploadToken: blobKey,
+        blobKey,
+        agentId,
+        fileName: safeName,
+        expectedSizeBytes: requestedSize,
+        expiresAtMs: signedPut.expiresAtMs,
+      });
+      return {
+        mode: GROK_BOT_ATTACHMENT_UPLOAD_MODE_SINGLE_PUT,
+        limitBytes: BigInt(maxBytes),
+        uploadToken: blobKey,
+        sessionExpiresAtMs: BigInt(signedPut.expiresAtMs),
+        sessionTtlMs: BigInt(signedPut.ttlMs),
+        put: {
+          url: signedPut.url,
+          expiresAtMs: BigInt(signedPut.expiresAtMs),
+          expiresInMs: BigInt(signedPut.ttlMs),
+        },
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "CompleteGrokBotAttachmentUpload", async (req) => {
+      const uploadToken = String(req?.uploadToken ?? "").trim();
+      if (!uploadToken) {
+        throw ConnectRpcError.invalidArgument("CompleteGrokBotAttachmentUpload requires uploadToken");
+      }
+      const maxBytes = this.fileBridge?.maxUploadBytes ?? DEFAULT_MAX_BRIDGE_FILE_BYTES;
+      const pending = this.pendingAttachmentUploads.get(uploadToken);
+      const blobKey = pending?.blobKey ?? sanitizeAttachmentBasename(uploadToken);
+      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+      const blobPath = path.resolve(blobsDir, blobKey);
+      if (!blobPath.startsWith(`${path.resolve(blobsDir)}${path.sep}`) || !fs.existsSync(blobPath)) {
+        return {
+          refusal: GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_INCOMPLETE,
+          limitBytes: BigInt(maxBytes),
+        };
+      }
+      const buf = await fs.promises.readFile(blobPath);
+      if (buf.byteLength > maxBytes) {
+        return {
+          refusal: GROK_BOT_ATTACHMENT_UPLOAD_REFUSAL_TOO_LARGE,
+          limitBytes: BigInt(maxBytes),
+        };
+      }
+      const fileName = pending?.fileName ?? sanitizeAttachmentBasename(blobKey);
+      const contentType = inferMimeType(fileName, buf);
+      const alias = `/blobs/${blobKey}`;
+      this.pendingAttachmentUploads.delete(uploadToken);
+      this.completedAttachmentUploads.set(uploadToken, {
+        blobKey,
+        fileName,
+        sizeBytes: buf.byteLength,
+        contentType,
+      });
+      this.completedAttachmentUploads.set(alias, {
+        blobKey,
+        fileName,
+        sizeBytes: buf.byteLength,
+        contentType,
+      });
+      return {
+        limitBytes: BigInt(maxBytes),
+        alias,
+        fileName,
+        sizeBytes: BigInt(buf.byteLength),
+        contentType,
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "AbortGrokBotAttachmentUpload", async (req) => {
+      const uploadToken = String(req?.uploadToken ?? "").trim();
+      const pending = this.pendingAttachmentUploads.get(uploadToken);
+      if (pending) {
+        this.pendingAttachmentUploads.delete(uploadToken);
+        const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+        const blobPath = path.resolve(blobsDir, pending.blobKey);
+        if (blobPath.startsWith(`${path.resolve(blobsDir)}${path.sep}`)) {
+          await fs.promises.rm(blobPath, { force: true }).catch(() => {});
+        }
+      }
+      return {};
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "UploadGrokBotAgentAttachmentChunk", async (req, principal) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (agentId) {
+        this.ensurePrincipalWorkerForAgent(agentId, principal);
+      }
+      const safeName = sanitizeAttachmentBasename(String(req?.fileName || "chunk.bin"));
+      const uploadId = sanitizeAttachmentBasename(String(req?.uploadId || crypto.randomBytes(8).toString("hex")));
+      const blobKey = `chk-${uploadId}-${safeName}`.slice(0, 120);
+      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+      fs.mkdirSync(blobsDir, { recursive: true });
+      const blobPath = path.join(blobsDir, blobKey);
+
+      const offset = req?.offset !== undefined ? Number(BigInt(req.offset)) : 0;
+      const chunkBytes: Buffer =
+        req?.data instanceof Uint8Array
+          ? Buffer.from(req.data.buffer, req.data.byteOffset, req.data.byteLength)
+          : typeof req?.data === "string"
+            ? Buffer.from(req.data, "base64")
+            : Buffer.alloc(0);
+
+      const maxBytes = this.fileBridge?.maxUploadBytes ?? DEFAULT_MAX_BRIDGE_FILE_BYTES;
+      if (offset < 0 || offset + chunkBytes.byteLength > maxBytes) {
+        throw ConnectRpcError.invalidArgument("Attachment chunk exceeds maximum allowed upload size");
+      }
+
+      const fh = await fs.promises.open(blobPath, offset === 0 ? "w" : "r+");
+      try {
+        await fh.write(chunkBytes, 0, chunkBytes.byteLength, offset);
+      } finally {
+        await fh.close();
+      }
+      const stat = await fs.promises.stat(blobPath);
+      const alias = `/blobs/${blobKey}`;
+      this.completedAttachmentUploads.set(alias, {
+        blobKey,
+        fileName: safeName,
+        sizeBytes: stat.size,
+        contentType: inferMimeType(safeName),
+      });
+      return {
+        receivedBytes: BigInt(stat.size),
+        path: alias,
+        joinsOnTeamMachine: false,
+      };
+    });
+
+    registerUnary("aiserver.v1.GrokBotService", "ResolveGrokBotAttachmentReads", async (req, principal) => {
+      const agentId = String(req?.agentId ?? "").trim();
+      if (!agentId) {
+        throw ConnectRpcError.invalidArgument("ResolveGrokBotAttachmentReads requires agentId");
+      }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
+      const rawPaths = Array.isArray(req?.paths)
+        ? req.paths.filter((p: unknown): p is string => typeof p === "string" && p.length > 0)
+        : [];
+
+      let descriptors: GrokBotAttachmentReadDescriptor[] = [];
+      if (this.fileBridge) {
+        const resolved = await this.fileBridge.resolveAttachmentReads({
+          agentId,
+          sessionId: typeof req?.sessionId === "string" ? req.sessionId : undefined,
+          paths: rawPaths,
+        });
+        descriptors = resolved.reads;
+      } else {
+        descriptors = rawPaths.map((p: string) => ({
+          path: p,
+          outcome: AttachmentReadOutcome.NOT_IN_STORE,
+          url: "",
+          expiresAtMs: 0,
+          contentType: "",
+          sizeBytes: 0,
+          etag: "",
+        }));
+      }
+
+      // Fallback for Host-A local ingested attachment files inside `${dataDir}` or `${cursorScratchDir}`
+      const blobsDir = this.fileBridge?.blobsDir ?? path.join(this.deps.config.dataDir, "blobs");
+      const allowedLocalRoots = [
+        path.resolve(this.deps.config.dataDir),
+        path.resolve(this.deps.config.cursorScratchDir),
+      ];
+      for (let i = 0; i < descriptors.length; i++) {
+        const d = descriptors[i]!;
+        if (d.outcome !== AttachmentReadOutcome.NOT_IN_STORE) {
+          continue;
+        }
+        const normalizedReqPath = normalizeAttachmentReadPath(d.path);
+        const candidateLocal = resolveHostPathForAttachmentRead(
+          normalizedReqPath,
+          this.deps.config.cursorScratchDir,
+        );
+        const isAllowedLocal = allowedLocalRoots.some(
+          (root) => candidateLocal.startsWith(`${root}${path.sep}`),
+        );
+        if (isAllowedLocal && fs.existsSync(candidateLocal)) {
+          const st = await fs.promises.stat(candidateLocal);
+          if (st.isFile() && st.size > 0) {
+            const bytes = await fs.promises.readFile(candidateLocal);
+            const digest = sha256Hex(bytes);
+            const safeBase = sanitizeAttachmentBasename(path.basename(candidateLocal));
+            const blobKey = `att-${digest.slice(0, 24)}-${safeBase}`.slice(0, 120);
+            fs.mkdirSync(blobsDir, { recursive: true });
+            const dstBlob = path.join(blobsDir, blobKey);
+            if (!fs.existsSync(dstBlob)) {
+              await fs.promises.writeFile(dstBlob, bytes);
+            }
+            const signedGet = this.signPresignedBlobUrl(blobKey, "GET");
+            descriptors[i] = {
+              path: d.path,
+              outcome: AttachmentReadOutcome.STORE,
+              url: signedGet.url,
+              expiresAtMs: signedGet.expiresAtMs,
+              contentType: inferMimeType(safeBase, bytes),
+              sizeBytes: bytes.byteLength,
+              etag: `"${digest}"`,
+            };
+          }
+        }
+      }
+
+      return {
+        reads: descriptors.map((r) => ({
+          path: r.path,
+          outcome: r.outcome,
+          url: r.url,
+          expiresAtMs: toBigIntMs(r.expiresAtMs, 0),
+          contentType: r.contentType,
+          sizeBytes: toBigIntMs(r.sizeBytes, 0),
+          etag: r.etag,
+        })),
+      };
+    });
+
+    registerUnary(
+      "aiserver.v1.GrokBotService",
+      "ReadGrokBotAgentAttachmentChunk",
+      async (req, principal) => {
+        const rawPath = String(req?.path ?? "").trim();
+        if (!rawPath) {
+          throw ConnectRpcError.invalidArgument("ReadGrokBotAgentAttachmentChunk requires path");
+        }
+        const normalizedReqPath = normalizeAttachmentReadPath(rawPath);
+        const agentMatch = /\/agents\/([^/]+)\/(?:attachments|assets)\//.exec(
+          normalizedReqPath.replace(/\\/g, "/"),
+        );
+        if (agentMatch?.[1]) {
+          this.ensurePrincipalWorkerForAgent(agentMatch[1], principal);
+        }
+        const candidateLocal = resolveHostPathForAttachmentRead(
+          normalizedReqPath,
+          this.deps.config.cursorScratchDir,
+        );
+        const allowedLocalRoots = [
+          path.resolve(this.deps.config.dataDir),
+          path.resolve(this.deps.config.cursorScratchDir),
+        ];
+        const isAllowedLocal = allowedLocalRoots.some(
+          (root) => candidateLocal.startsWith(`${root}${path.sep}`),
+        );
+        if (!isAllowedLocal || !fs.existsSync(candidateLocal)) {
+          throw ConnectRpcError.notFound(`attachment not found: ${rawPath}`);
+        }
+        const st = await fs.promises.stat(candidateLocal);
+        if (!st.isFile()) {
+          throw ConnectRpcError.notFound(`attachment not a file: ${rawPath}`);
+        }
+        const offset = Math.max(
+          0,
+          req?.offset !== undefined ? Number(BigInt(req.offset)) : 0,
+        );
+        const maxChunk = 4 * 1024 * 1024;
+        const requestedLength =
+          typeof req?.length === "number" && Number.isFinite(req.length) && req.length >= 0
+            ? Math.min(Math.trunc(req.length), maxChunk)
+            : maxChunk;
+        const sliceLen = Math.max(0, Math.min(requestedLength, st.size - offset));
+        let data = Buffer.alloc(0);
+        if (sliceLen > 0) {
+          const fh = await fs.promises.open(candidateLocal, "r");
+          try {
+            const buf = Buffer.alloc(sliceLen);
+            const { bytesRead } = await fh.read(buf, 0, sliceLen, offset);
+            data = bytesRead === sliceLen ? buf : buf.subarray(0, bytesRead);
+          } finally {
+            await fh.close();
+          }
+        }
+        return {
+          data,
+          totalSize: BigInt(st.size),
+        };
+      },
+    );
+
     registerUnary("aiserver.v1.GrokBotService", "EnsureSandBox", async (req, principal, ctx) => {
       if (this.deps.ensureSandBoxOverride) {
         return await this.deps.ensureSandBoxOverride(req, principal, ctx);
       }
-      return {
-        runState: SAND_BOX_RUN_STATE_ABSENT,
-        vncDisabled: true,
-      };
+      const pool = this.deps.workerPool;
+      if (!pool || !pool.isEnabled()) {
+        return {
+          runState: SAND_BOX_RUN_STATE_ABSENT,
+          vncDisabled: true,
+        };
+      }
+
+      const explicitAgentId =
+        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
+          ? req.teamBotAgentId.trim()
+          : undefined;
+      if (explicitAgentId) {
+        const existingOwner = pool.getBoundUserForAgent(explicitAgentId);
+        if (existingOwner !== undefined && existingOwner !== String(principal.userId)) {
+          throw ConnectRpcError.permissionDenied(
+            `Agent "${explicitAgentId}" is bound to another user`,
+          );
+        }
+      }
+
+      try {
+        const endpoints = pool.buildEnsureSandBoxEndpoints({
+          userId: principal.userId,
+          ...(explicitAgentId ? { agentId: explicitAgentId } : {}),
+          publicBaseUrl: this.deps.config.publicBaseUrl,
+        });
+
+        if (this.state.mainAgentId) {
+          const mainOwner = pool.getBoundUserForAgent(this.state.mainAgentId);
+          if (mainOwner === undefined || mainOwner === String(principal.userId)) {
+            pool.assignWorkerForUser(principal.userId, this.state.mainAgentId);
+          }
+        }
+
+        return {
+          cluster: "ogbs-local",
+          tenantId: `user_${principal.userId}`,
+          podId: endpoints.worker.workerId,
+          networkToken: endpoints.networkToken,
+          vncUrl: endpoints.vncUrl,
+          terminalsFolder: "/tmp/terminals",
+          imageUpdateAvailable: false,
+          gatewayUrl: endpoints.gatewayUrl,
+          gatewayToken: "",
+          forkVncBaseUrl: endpoints.forkVncBaseUrl,
+          runState: SAND_BOX_RUN_STATE_RUNNING,
+          egressTunnelOwnership: false,
+          credentialsRefreshAfterSeconds: endpoints.credentialsRefreshAfterSeconds,
+          vncDisabled: false,
+          vncDisabledByTeam: false,
+        };
+      } catch (err) {
+        return this.mapWorkerErrorToConnect(err);
+      }
     });
 
     registerUnary("aiserver.v1.GrokBotService", "GetSandBoxRunState", async (req, principal, ctx) => {
       if (this.deps.getSandBoxRunStateOverride) {
         return await this.deps.getSandBoxRunStateOverride(req, principal, ctx);
       }
+      const pool = this.deps.workerPool;
+      if (!pool || !pool.isEnabled()) {
+        return {
+          state: SAND_BOX_RUN_STATE_ABSENT,
+          imageUpdateAvailable: false,
+        };
+      }
+      const explicitAgentId =
+        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
+          ? req.teamBotAgentId.trim()
+          : undefined;
+      if (explicitAgentId) {
+        const existingOwner = pool.getBoundUserForAgent(explicitAgentId);
+        if (existingOwner !== undefined && existingOwner !== String(principal.userId)) {
+          throw ConnectRpcError.permissionDenied(
+            `Agent "${explicitAgentId}" is bound to another user`,
+          );
+        }
+      }
+      const worker = pool.assignWorkerForUser(principal.userId, explicitAgentId);
       return {
-        state: SAND_BOX_RUN_STATE_ABSENT,
+        state: worker ? SAND_BOX_RUN_STATE_RUNNING : SAND_BOX_RUN_STATE_ABSENT,
         imageUpdateAvailable: false,
+        egressTunnelOwnership: false,
       };
     });
 
@@ -3017,6 +3809,177 @@ export class GrokBotServiceAdapter {
     registerUnary("aiserver.v1.GrokBotService", "SyncOnePasswordConnections", () => ({
       usesPreviousIntegration: false,
     }));
+
+    // -------------------------------------------------------------------------
+    // 7B. AgentStoreService — Confined `/cursor/stores` Read-Only `:1337` Adapter (M3-T2/T4)
+    //     All 7 RPCs enforce mandatory Bearer JWT (`requireAuth`) and strict `/cursor/stores` confinement.
+    // -------------------------------------------------------------------------
+    const requireActiveFileBridge = (): RemoteFileAndStoreBridge => {
+      if (!this.fileBridge || !this.deps.workerPool?.isEnabled()) {
+        throw new ConnectRpcError(
+          "AgentStoreService requires an enabled sandbox worker pool",
+          ConnectCode.FailedPrecondition,
+        );
+      }
+      return this.fileBridge;
+    };
+
+    registerUnary("aiserver.v1.AgentStoreService", "ReadAgentStoreFile", async (req, principal) => {
+      // Run confinement check first so traversal attempts always fail with PermissionDenied/InvalidArgument
+      resolveConfinedAgentStorePath({
+        storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+        relativePath: typeof req?.relativePath === "string" ? req.relativePath : undefined,
+        allowRoot: false,
+      });
+      const bridge = requireActiveFileBridge();
+      const agentId = this.resolveStoreAgentIdForPrincipal(req?.agentId, principal);
+      const out = await bridge.readAgentStoreFile(
+        {},
+        {
+          agentId,
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          relativePath: typeof req?.relativePath === "string" ? req.relativePath : undefined,
+          shareId: typeof req?.shareId === "string" ? req.shareId : undefined,
+          contentByteLimit:
+            typeof req?.contentByteLimit === "number" && req.contentByteLimit > 0
+              ? req.contentByteLimit
+              : undefined,
+        },
+      );
+      return {
+        content: out.content,
+        documentOwnerView: out.documentOwnerView,
+        contentTruncated: out.contentTruncated,
+      };
+    });
+
+    registerUnary("aiserver.v1.AgentStoreService", "ListAgentStoreDirectory", async (req, principal) => {
+      resolveConfinedAgentStorePath({
+        storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+        relativePath: typeof req?.relativePath === "string" ? req.relativePath : undefined,
+        allowRoot: true,
+      });
+      const bridge = requireActiveFileBridge();
+      const agentId = this.resolveStoreAgentIdForPrincipal(req?.agentId, principal);
+      const out = await bridge.listAgentStoreDirectory(
+        {},
+        {
+          agentId,
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          shareId: typeof req?.shareId === "string" ? req.shareId : undefined,
+          relativePath: typeof req?.relativePath === "string" ? req.relativePath : undefined,
+          pageSize: typeof req?.pageSize === "number" && req.pageSize > 0 ? req.pageSize : undefined,
+          pageToken: typeof req?.pageToken === "string" ? req.pageToken : undefined,
+          preferCompleteFlatStore: Boolean(req?.preferCompleteFlatStore),
+          ifVersionEqual:
+            typeof req?.ifVersionEqual === "string" && req.ifVersionEqual.length > 0
+              ? req.ifVersionEqual
+              : undefined,
+        },
+      );
+      return {
+        files: out.files.map((f) => ({
+          relPath: f.relPath,
+          etag: f.etag,
+          sizeBytes: toBigIntMs(f.sizeBytes, 0),
+          lastModifiedMs: toBigIntMs(f.lastModifiedMs, 0),
+        })),
+        subdirs: out.subdirs,
+        nextPageToken: out.nextPageToken,
+        mode: out.mode,
+        tombstones: (out.tombstones as Array<{ relPath?: string; deletedAtMs?: number }>).map(
+          (t) => ({
+            relPath: t.relPath ?? "",
+            deletedAtMs: toBigIntMs(t.deletedAtMs, 0),
+          }),
+        ),
+        removedSubdirs: out.removedSubdirs,
+        listingComplete: out.listingComplete,
+        tombstoneWatermarkMs: toBigIntMs(out.tombstoneWatermarkMs, 0),
+        tombstoneFloorMs: toBigIntMs(out.tombstoneFloorMs, 0),
+        version: out.version,
+        notModified: out.notModified,
+      };
+    });
+
+    registerUnary("aiserver.v1.AgentStoreService", "PresignAgentStoreReads", async (req, principal) => {
+      const relPaths = Array.isArray(req?.relPaths)
+        ? req.relPaths.filter((p: unknown): p is string => typeof p === "string")
+        : [];
+      for (const relPath of relPaths) {
+        resolveConfinedAgentStorePath({
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          relativePath: relPath,
+          allowRoot: false,
+        });
+      }
+      const bridge = requireActiveFileBridge();
+      const agentId = this.resolveStoreAgentIdForPrincipal(req?.agentId, principal);
+      const out = await bridge.presignAgentStoreReads(
+        {},
+        {
+          agentId,
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          shareId: typeof req?.shareId === "string" ? req.shareId : undefined,
+          relPaths,
+        },
+      );
+      return {
+        instructions: out.instructions.map((ins) => ({
+          relPath: ins.relPath,
+          url: ins.url,
+          expiresAtMs: toBigIntMs(ins.expiresAtMs, 0),
+          ifMatch: ins.ifMatch,
+        })),
+      };
+    });
+
+    registerUnary("aiserver.v1.AgentStoreService", "ListSharedAgentStores", async () => ({
+      listings: [],
+      hasMore: false,
+    }));
+
+    registerUnary("aiserver.v1.AgentStoreService", "PresignAgentStoreWrites", async (req) => {
+      const relPaths = Array.isArray(req?.relPaths) ? req.relPaths : [];
+      for (const relPath of relPaths) {
+        if (typeof relPath === "string") {
+          resolveConfinedAgentStorePath({
+            storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+            relativePath: relPath,
+            allowRoot: false,
+          });
+        }
+      }
+      throw ConnectRpcError.permissionDenied(
+        "AgentStoreService/PresignAgentStoreWrites is disabled: /cursor/stores adapter is read-only",
+      );
+    });
+
+    registerUnary("aiserver.v1.AgentStoreService", "WriteAgentStoreDocument", async (req) => {
+      if (typeof req?.documentId === "string" && req.documentId.length > 0) {
+        resolveConfinedAgentStorePath({
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          relativePath: req.documentId,
+          allowRoot: false,
+        });
+      }
+      throw ConnectRpcError.permissionDenied(
+        "AgentStoreService/WriteAgentStoreDocument is disabled: /cursor/stores adapter is read-only",
+      );
+    });
+
+    registerUnary("aiserver.v1.AgentStoreService", "SetAgentStoreDocumentVisibility", async (req) => {
+      if (typeof req?.documentId === "string" && req.documentId.length > 0) {
+        resolveConfinedAgentStorePath({
+          storeId: typeof req?.storeId === "string" ? req.storeId : undefined,
+          relativePath: req.documentId,
+          allowRoot: false,
+        });
+      }
+      throw ConnectRpcError.permissionDenied(
+        "AgentStoreService/SetAgentStoreDocumentVisibility is disabled: /cursor/stores adapter is read-only",
+      );
+    });
 
     // -------------------------------------------------------------------------
     // 8. Safe Read-Only & Telemetry Empty-Message Fallbacks Across Auxiliary Services

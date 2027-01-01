@@ -2,6 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { AcpProcessSupervisor } from "./acp/acp-process-supervisor.ts";
+import {
+  AcpSandRunner,
+  BaseSandRunnerAdapter,
+  RoutingTurnExecutionProvider,
+  bindAcpSteerDrainToMcpBridge,
+} from "./acp/acp-sand-runner.ts";
+import { AcpSteerCoordinator } from "./acp/acp-steer-coordinator.ts";
+import { InternalMcpToolBridge } from "./acp/internal-mcp-tool-bridge.ts";
 import {
   RemoteFileAndStoreBridge,
   type HostAttachmentsServiceLike,
@@ -43,6 +52,16 @@ export interface BootOpenGrokBotServiceOptions {
   readonly userComputerHeartbeatMs?: number;
 }
 
+export {
+  AcpProcessSupervisor,
+  AcpSandRunner,
+  AcpSteerCoordinator,
+  BaseSandRunnerAdapter,
+  InternalMcpToolBridge,
+  RoutingTurnExecutionProvider,
+  bindAcpSteerDrainToMcpBridge,
+};
+
 export interface RunningOpenGrokBotService {
   readonly config: OpenGrokBotConfig;
   readonly port: number;
@@ -53,6 +72,10 @@ export interface RunningOpenGrokBotService {
   readonly workerPool: WorkerPoolRegistry;
   readonly routingSandBox?: RoutingWorkerSandBox;
   readonly fileBridge?: RemoteFileAndStoreBridge;
+  readonly acpSteerCoordinator: AcpSteerCoordinator;
+  readonly internalMcpBridge: InternalMcpToolBridge;
+  readonly acpSupervisor: AcpProcessSupervisor;
+  readonly routingTurnExecutionProvider: RoutingTurnExecutionProvider;
   readonly host: BootedOpenSandHost;
   readonly serviceAdapter: GrokBotServiceAdapter;
   readonly httpServer: HttpEdgeServer;
@@ -178,6 +201,8 @@ export async function bootOpenGrokBotService(
       await httpServer?.close();
       boxProxy?.close();
       await watchHub.close();
+      await host?.acpSupervisor.closeAll();
+      await host?.internalMcpBridge.close();
       await host?.shutdown();
       await routingSandBox?.close();
       workerPool.close();
@@ -195,6 +220,10 @@ export async function bootOpenGrokBotService(
       workerPool,
       ...(routingSandBox ? { routingSandBox } : {}),
       ...(fileBridge ? { fileBridge } : {}),
+      acpSteerCoordinator: host.acpSteerCoordinator,
+      internalMcpBridge: host.internalMcpBridge,
+      acpSupervisor: host.acpSupervisor,
+      routingTurnExecutionProvider: host.routingTurnExecutionProvider,
       host,
       serviceAdapter,
       httpServer,
@@ -204,6 +233,8 @@ export async function bootOpenGrokBotService(
     try { await httpServer?.close(); } catch {}
     try { boxProxy?.close(); } catch {}
     try { await watchHub.close(); } catch {}
+    try { await host?.acpSupervisor.closeAll(); } catch {}
+    try { await host?.internalMcpBridge.close(); } catch {}
     try { await host?.shutdown(); } catch {}
     try { await routingSandBox?.close(); } catch {}
     try { workerPool.close(); } catch {}
@@ -220,7 +251,7 @@ export async function shutdownService(service: RunningOpenGrokBotService): Promi
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const running = await bootOpenGrokBotService();
   console.log(
-    `[OpenGrokBotService] v0.3.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
+    `[OpenGrokBotService] v0.4.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
   );
 
   const onSignal = async (sig: string) => {

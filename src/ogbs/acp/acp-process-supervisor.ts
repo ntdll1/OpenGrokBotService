@@ -2410,6 +2410,7 @@ export class AcpProcessSupervisor {
           this.sessionsByKey.delete(compositeKey);
         }
         this.sessionsByOgbsId.delete(ogbsSessionId);
+        unlockDirectoryTreePermissions(dirs.rootDir);
       },
     });
 
@@ -2449,7 +2450,18 @@ export class AcpProcessSupervisor {
   async killSession(agentId: string, sessionId?: string): Promise<boolean> {
     const key = buildCompositeKey(agentId, sessionId);
     const existing = this.sessionsByKey.get(key);
+    const fallbackRootDir = path.join(
+      this.sessionsRootDir,
+      buildSafeFilesystemKey(agentId, sessionId),
+    );
     if (!existing) {
+      if (fs.existsSync(fallbackRootDir)) {
+        unlockDirectoryTreePermissions(fallbackRootDir);
+        try {
+          fs.rmSync(fallbackRootDir, { recursive: true, force: true });
+        } catch {}
+        return true;
+      }
       return false;
     }
     this.sessionsByKey.delete(key);
@@ -2463,5 +2475,11 @@ export class AcpProcessSupervisor {
     this.sessionsByKey.clear();
     this.sessionsByOgbsId.clear();
     await Promise.allSettled(active.map((session) => session.terminate()));
+    if (fs.existsSync(this.sessionsRootDir)) {
+      unlockDirectoryTreePermissions(this.sessionsRootDir);
+      try {
+        fs.rmSync(this.sessionsRootDir, { recursive: true, force: true });
+      } catch {}
+    }
   }
 }

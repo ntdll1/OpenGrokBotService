@@ -8,11 +8,33 @@ import { pathToFileURL } from "node:url";
 
 import type { OpenGrokBotConfig } from "../config.ts";
 import {
+  AcpProcessSupervisor,
+  type AcpProcessSupervisorOptions,
+} from "../acp/acp-process-supervisor.ts";
+import {
+  AcpSandRunner,
+  BaseSandRunnerAdapter,
+  RoutingTurnExecutionProvider,
+  bindAcpSteerDrainToMcpBridge,
+  type RoutingTurnExecutionProviderOptions,
+} from "../acp/acp-sand-runner.ts";
+import {
+  AcpSteerCoordinator,
+  type AcpSteerCoordinatorOptions,
+} from "../acp/acp-steer-coordinator.ts";
+import {
+  InternalMcpToolBridge,
+  type InternalMcpToolBridgeOptions,
+} from "../acp/internal-mcp-tool-bridge.ts";
+import {
   createOpenForeverBoxExtension,
   type OpenForeverBoxOptions,
 } from "../box/remote-worker-sand-box.ts";
 import type { WorkerPoolRegistry } from "../box/worker-pool-registry.ts";
-import { createOpenHostInference } from "../inference/open-host-inference.ts";
+import {
+  createOpenHostInference,
+  isOpenAIInferenceConfigured,
+} from "../inference/open-host-inference.ts";
 import type {
   BoxEnvironmentUpdate,
   EnsureWindowOptions,
@@ -167,6 +189,19 @@ export interface OpenHostExtensionOptions {
     defaultProvider: TurnExecutionProvider,
     host: SandHostType,
   ) => TurnExecutionProvider;
+  acpSteerCoordinator?: AcpSteerCoordinator;
+  acpSteerOptions?: AcpSteerCoordinatorOptions;
+  internalMcpBridge?: InternalMcpToolBridge;
+  internalMcpBridgeOptions?: InternalMcpToolBridgeOptions;
+  acpSupervisor?: AcpProcessSupervisor;
+  acpSupervisorOptions?: Omit<
+    Partial<AcpProcessSupervisorOptions>,
+    "cursorScratchDir" | "mcpBridge"
+  >;
+  routingTurnExecutionOptions?: Omit<
+    Partial<RoutingTurnExecutionProviderOptions>,
+    "config" | "defaultProvider" | "supervisor" | "mcpBridge" | "steerCoordinator"
+  >;
   startHooks?: SandHostStartHooks;
   featureGates?: Record<string, boolean>;
   dynamicConfigs?: Record<string, Record<string, unknown>>;
@@ -174,12 +209,23 @@ export interface OpenHostExtensionOptions {
   log?: (message: string, level?: "info" | "warn" | "error" | "debug") => void;
 }
 
+export {
+  AcpSandRunner,
+  BaseSandRunnerAdapter,
+  RoutingTurnExecutionProvider,
+  bindAcpSteerDrainToMcpBridge,
+};
+
 export interface BootedOpenSandHost {
   sandHost: SandHostType;
   extensions: StartedHostPluginRegistry;
   environment: SandHostEnvironment;
   offlineBackendUrl: string;
   interceptedBackendRpcs: readonly string[];
+  acpSteerCoordinator: AcpSteerCoordinator;
+  internalMcpBridge: InternalMcpToolBridge;
+  acpSupervisor: AcpProcessSupervisor;
+  routingTurnExecutionProvider: RoutingTurnExecutionProvider;
   flushTranscriptPublisher(agentId?: string): Promise<void>;
   shutdown(): Promise<void>;
 }
@@ -1413,7 +1459,7 @@ export function createOpenHostExtensionRegistry(
       start: (context) =>
         options?.createInferenceApi
           ? options.createInferenceApi(context)
-          : config.inferenceProvider === "openai-chat"
+          : config.inferenceProvider === "openai-chat" || isOpenAIInferenceConfigured(config)
             ? createOpenHostInference(config)
             : createNullInferenceStub(config),
     });
@@ -1677,21 +1723,61 @@ export async function bootOpenSandHost(
     },
   });
 
-  const previousWrapProvider = globalThis.__ogbsWrapTurnExecutionProvider;
-  if (options?.wrapTurnExecutionProvider) {
-    const customWrap = options.wrapTurnExecutionProvider;
-    globalThis.__ogbsWrapTurnExecutionProvider = (defaultProvider, targetHost) =>
-      targetHost === sandHost
-        ? customWrap(defaultProvider, targetHost)
-        : previousWrapProvider
-          ? previousWrapProvider(defaultProvider, targetHost)
-          : defaultProvider;
+  const acpSteerCoordinator =
+    options?.acpSteerCoordinator ?? new AcpSteerCoordinator(options?.acpSteerOptions);
+  const internalMcpBridge =
+    options?.internalMcpBridge ??
+    new InternalMcpToolBridge({
+      serverVersion: "0.4.0",
+      ...options?.internalMcpBridgeOptions,
+    });
+  if (!internalMcpBridge.getSteerDrainHandler()) {
+    bindAcpSteerDrainToMcpBridge(internalMcpBridge, acpSteerCoordinator);
   }
+  const acpSupervisor =
+    options?.acpSupervisor ??
+    new AcpProcessSupervisor({
+      cursorScratchDir: scratchDir,
+      dataDir: config.dataDir,
+      mcpBridge: internalMcpBridge,
+      acpCommand: config.acpCommand,
+      acpArgs: config.acpArgs,
+      acpSteeringEnabled: config.acpSteeringEnabled,
+      acpUseBwrap: config.acpUseBwrap,
+      ...options?.acpSupervisorOptions,
+    });
+
+  let routingTurnExecutionProvider: RoutingTurnExecutionProvider | undefined;
+  const previousWrapProvider = globalThis.__ogbsWrapTurnExecutionProvider;
+  const customWrap = options?.wrapTurnExecutionProvider;
+  globalThis.__ogbsWrapTurnExecutionProvider = (defaultProvider, targetHost) => {
+    if (targetHost !== sandHost) {
+      return previousWrapProvider ? previousWrapProvider(defaultProvider, targetHost) : defaultProvider;
+    }
+    routingTurnExecutionProvider = new RoutingTurnExecutionProvider({
+      config,
+      defaultProvider,
+      supervisor: acpSupervisor,
+      mcpBridge: internalMcpBridge,
+      steerCoordinator: acpSteerCoordinator,
+      host: targetHost,
+      ...options?.routingTurnExecutionOptions,
+    });
+    return customWrap
+      ? customWrap(routingTurnExecutionProvider, targetHost)
+      : routingTurnExecutionProvider;
+  };
 
   try {
     await sandHost.start(options?.startHooks);
   } catch (err) {
     globalThis.__ogbsWrapTurnExecutionProvider = previousWrapProvider;
+    try {
+      await acpSupervisor.closeAll();
+    } catch {}
+    try {
+      await internalMcpBridge.close();
+    } catch {}
     try {
       await sandHost.dispose();
     } catch {
@@ -1701,9 +1787,22 @@ export async function bootOpenSandHost(
     restoreEnv();
     throw err;
   } finally {
-    if (options?.wrapTurnExecutionProvider) {
-      globalThis.__ogbsWrapTurnExecutionProvider = previousWrapProvider;
-    }
+    globalThis.__ogbsWrapTurnExecutionProvider = previousWrapProvider;
+  }
+
+  if (!routingTurnExecutionProvider) {
+    const fallbackExec = sandHost
+      .requireHostExtensions()
+      .api<TurnExecutionProvider>(HostExtensions.TurnExecution);
+    routingTurnExecutionProvider = new RoutingTurnExecutionProvider({
+      config,
+      defaultProvider: fallbackExec,
+      supervisor: acpSupervisor,
+      mcpBridge: internalMcpBridge,
+      steerCoordinator: acpSteerCoordinator,
+      host: sandHost,
+      ...options?.routingTurnExecutionOptions,
+    });
   }
 
   const extensions = sandHost.requireHostExtensions();
@@ -1730,12 +1829,24 @@ export async function bootOpenSandHost(
     isShutDown = true;
 
     try {
+      await acpSupervisor.closeAll();
+    } catch {
+      // Ignore ACP supervisor teardown error.
+    }
+    try {
+      await internalMcpBridge.close();
+    } catch {
+      // Ignore MCP bridge teardown error.
+    }
+
+    try {
       await flushTranscriptPublisher();
     } catch {
       // Ignore flush error during teardown.
     }
 
-    const sessionStore = extensions.api(HostExtensions.Session)?.store as
+    const sessionStore = (extensions.api(HostExtensions.Session)?.store ??
+      (sandHost.transcript as any)?.sessionStore) as
       | { closeWorkerPool?: () => Promise<void> }
       | undefined;
 
@@ -1760,6 +1871,10 @@ export async function bootOpenSandHost(
     environment,
     offlineBackendUrl: offlineSink.url,
     interceptedBackendRpcs: offlineSink.interceptedRpcs,
+    acpSteerCoordinator,
+    internalMcpBridge,
+    acpSupervisor,
+    routingTurnExecutionProvider,
     flushTranscriptPublisher,
     shutdown,
   };

@@ -29,6 +29,9 @@ import { findFreeDisplay } from "../tools/render-stage-screenshot.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const EXPECTED_PKG_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string }
+).version;
 const GROK_BOT_BIN = "/home/box/.openclaw/workspace/grok117-bridge/squashfs-root/grok-bot";
 
 const SCREENSHOT_STREAMED_CHAT = path.join(
@@ -567,7 +570,7 @@ describe("M2-T3: Full-Stack Default createOpenHostInference E2E Chat, Mid-Turn S
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as { ok: boolean; version: string };
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, "0.3.0");
+    assert.equal(healthJson.version, EXPECTED_PKG_VERSION);
 
     const ensureMain = await callConnectJson(
       baseUrl,

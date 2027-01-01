@@ -35,6 +35,9 @@ import { findFreeDisplay } from "../tools/render-stage-screenshot.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const EXPECTED_PKG_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string }
+).version;
 const GROK_BOT_BIN = "/home/box/.openclaw/workspace/grok117-bridge/squashfs-root/grok-bot";
 const SCREENSHOT_VNC_PROXY = path.join(
   REPO_ROOT,
@@ -636,7 +639,7 @@ describe("M3-T3: BoxVncGatewayProxy Same-Origin VNC, Fork-VNC, Websockify & :134
       assert.deepEqual(await healthRes.json(), {
         ok: true,
         service: "open-grokbot-service",
-        version: "0.3.0",
+        version: EXPECTED_PKG_VERSION,
         sandboxEnabled: false,
       });
 

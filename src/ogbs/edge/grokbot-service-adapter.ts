@@ -7,6 +7,7 @@ import { MethodKind } from "@bufbuild/protobuf";
 import type { AnyMessage, PartialMessage } from "@bufbuild/protobuf";
 
 import type { OpenGrokBotConfig } from "../config.ts";
+import type { AcpLiveStreamingBubbleHandle, AcpLiveStreamingSink } from "../acp/acp-sand-runner.ts";
 import {
   ALLOWED_AGENT_MEDIA_SUBDIRS,
   AttachmentReadOutcome,
@@ -465,6 +466,7 @@ export class GrokBotServiceAdapter {
   private readonly settlingTurnsByAgent = new Map<string, Promise<void>>();
   private readonly lastSessionAliasByAgent = new Map<string, string>();
   private readonly resetEpochByAgent = new Map<string, number>();
+  private readonly standaloneAcpStreamingBubbles = new Map<string, StreamingSendBubbleState>();
   private readonly turnAls = new AsyncLocalStorage<TurnAlsContext>();
   private readonly pendingAttachmentUploads = new Map<
     string,
@@ -551,6 +553,153 @@ export class GrokBotServiceAdapter {
 
     // 2. Wire `SandHost` / `TranscriptManager` / `InferencePort` live turn lifecycle & token streaming bridge
     this.installTurnAndStreamingBridge();
+
+    // 3. Wire `RoutingTurnExecutionProvider` live ACP streaming sink & session resolver
+    this.installAcpStreamingBridge();
+  }
+
+  private installAcpStreamingBridge(): void {
+    const routingProvider = this.deps.host.routingTurnExecutionProvider;
+    if (!routingProvider) {
+      return;
+    }
+    routingProvider.setSessionIdResolver((agentId: string) => this.lastSessionAliasByAgent.get(agentId) ?? "");
+
+    const sink: AcpLiveStreamingSink = {
+      upsertStreamingText: ({
+        agentId,
+        sessionId,
+        streamKey,
+        content,
+        timestampMs,
+        requestId,
+        session,
+      }): AcpLiveStreamingBubbleHandle | undefined => {
+        if (!this.deps.ledgerDb.isOpen || content.length === 0) {
+          return undefined;
+        }
+        const tracker = this.activeTurnsByAgent.get(agentId);
+        if (tracker?.interruptRequested) {
+          return undefined;
+        }
+
+        const effectiveSessionId = tracker ? tracker.sessionId : normalizeGrokBotSessionId(sessionId);
+        const effectiveTurnId = tracker?.turnId || requestId;
+        const bubbleMap = tracker
+          ? tracker.streamingSendByToolCallId
+          : this.standaloneAcpStreamingBubbles;
+        const reservedIds = tracker?.reservedEntryIds ?? new Set<string>();
+
+        let bubble = bubbleMap.get(streamKey);
+        if (!bubble) {
+          bubble = {
+            toolCallId: streamKey,
+            entryId: "",
+            timestampMs,
+            argsBuf: "",
+            finalized: false,
+          };
+          bubbleMap.set(streamKey, bubble);
+        }
+        if (bubble.finalized || content === bubble.lastEmittedContent) {
+          return bubble.entryId ? { entryId: bubble.entryId, seq: bubble.seq } : undefined;
+        }
+
+        if (!bubble.entryId) {
+          const dbEntries =
+            typeof (session as any)?.db?.getTranscriptEntries === "function"
+              ? (session as any).db.getTranscriptEntries()
+              : [];
+          const predictedId = predictNextTranscriptEntryId(
+            dbEntries,
+            "send-message",
+            reservedIds,
+          );
+          reservedIds.add(predictedId);
+          bubble.entryId = predictedId;
+        }
+
+        bubble.lastEmittedContent = content;
+        const rec = this.deps.ledgerDb.upsertLiveStreamingEntry({
+          agentId,
+          sessionId: effectiveSessionId,
+          ...(bubble.seq !== undefined ? { seq: bubble.seq } : {}),
+          entryId: bubble.entryId,
+          entryKind: "send-message",
+          body: {
+            id: bubble.entryId,
+            kind: "send-message",
+            timestampMs: bubble.timestampMs,
+            ...(effectiveTurnId ? { requestId: effectiveTurnId } : {}),
+            streaming: true,
+            message: {
+              type: "text",
+              content,
+            },
+          },
+        });
+        bubble.seq = rec.seq;
+        return {
+          entryId: bubble.entryId,
+          seq: rec.seq,
+        };
+      },
+      retractStreamingText: ({ agentId, sessionId, streamKey, handle }) => {
+        const tracker = this.activeTurnsByAgent.get(agentId);
+        const effectiveSessionId = tracker ? tracker.sessionId : normalizeGrokBotSessionId(sessionId);
+        const bubble =
+          tracker?.streamingSendByToolCallId.get(streamKey) ??
+          this.standaloneAcpStreamingBubbles.get(streamKey);
+        this.standaloneAcpStreamingBubbles.delete(streamKey);
+        if (bubble) {
+          bubble.finalized = true;
+        }
+        const seqToDelete = bubble?.seq ?? handle?.seq;
+        const entryIdToDelete = bubble?.entryId || handle?.entryId;
+        if (seqToDelete !== undefined && entryIdToDelete && this.deps.ledgerDb.isOpen) {
+          try {
+            this.deps.ledgerDb.commitFromPublisher({
+              agentId,
+              sessionId: effectiveSessionId,
+              generation: this.deps.ledgerDb.getCurrentGeneration(agentId, effectiveSessionId),
+              entries: [],
+              deletes: [
+                {
+                  seq: Number(seqToDelete),
+                  updatedSeq: 0,
+                  entryId: entryIdToDelete,
+                },
+              ],
+            });
+          } catch {
+            // Non-fatal preview retraction guard
+          }
+        }
+      },
+      updateLiveStatus: ({ agentId, sessionId, status, detail }) => {
+        const tracker = this.activeTurnsByAgent.get(agentId);
+        if (tracker?.interruptRequested) {
+          return;
+        }
+        const effectiveSessionId = tracker ? tracker.sessionId : normalizeGrokBotSessionId(sessionId);
+        void this.deps.watchHub
+          .updateAgentLiveState({
+            agentId,
+            sessionId: effectiveSessionId,
+            isRunning: true,
+            isComposingMessage: false,
+            activity: {
+              kind: "tool_call",
+              tool: status || "UpdateState",
+              detail: detail ?? "",
+              callId: `state_${Date.now()}`,
+            },
+          })
+          .catch(() => {});
+      },
+    };
+
+    routingProvider.setLiveStreamingSink(sink);
   }
 
   private resolveHostAgentDir(agentId: string, session?: any): string {
@@ -1822,7 +1971,11 @@ export class GrokBotServiceAdapter {
         cachedRunner.interrupt?.(reason);
       } catch {}
       try {
-        cachedRunner.reset?.();
+        if (typeof cachedRunner.resetAsync === "function") {
+          await cachedRunner.resetAsync();
+        } else {
+          cachedRunner.reset?.();
+        }
       } catch {}
       tm.runnerRegistry.runners.delete(agentId);
     }
@@ -1833,10 +1986,18 @@ export class GrokBotServiceAdapter {
         cachedGroupRunner.interrupt?.(reason);
       } catch {}
       try {
-        cachedGroupRunner.reset?.();
+        if (typeof cachedGroupRunner.resetAsync === "function") {
+          await cachedGroupRunner.resetAsync();
+        } else {
+          cachedGroupRunner.reset?.();
+        }
       } catch {}
       tm.runnerRegistry.activeGroupMemberRunners.delete(agentId);
     }
+
+    try {
+      await this.deps.host.routingTurnExecutionProvider?.resetAgentAcpSessions(agentId);
+    } catch {}
 
     return hadActiveRun;
   }
@@ -2525,6 +2686,8 @@ export class GrokBotServiceAdapter {
       ) {
         throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is not owned by current user`);
       }
+      await this.interruptAndEvictRunner(agentId, "delete_agent");
+      this.deps.host.routingTurnExecutionProvider?.clearAgentRoute(agentId);
       await this.deps.host.sandHost.transcript.deleteAgents([agentId]);
       this.deps.ledgerDb.deleteAgentData(agentId);
       this.agentOwners.delete(agentId);
@@ -2736,13 +2899,26 @@ export class GrokBotServiceAdapter {
         let activeTracker = this.activeTurnsByAgent.get(agentId);
         const isRunningInLifecycle = Boolean(tm.runLifecycle?.runningAgentIds?.()?.has?.(agentId));
         if ((activeTracker || isRunningInLifecycle) && attachmentPaths.length === 0) {
-          let steerOutcome: { kind?: string; deliveredAtStepBoundary?: Promise<boolean> } | undefined;
+          let steerOutcome:
+            | boolean
+            | { kind?: string; deliveredAtStepBoundary?: Promise<boolean> }
+            | undefined;
           const deadline = Date.now() + 60;
           while (Date.now() <= deadline) {
             const liveRunner = tm.runnerRegistry?.runners?.get?.(agentId);
             if (liveRunner && typeof liveRunner.steer === "function") {
-              steerOutcome = liveRunner.steer(trimmedText);
-              if (steerOutcome?.kind === "steered") {
+              steerOutcome = liveRunner.steer(trimmedText, { messageId });
+              if (
+                steerOutcome === true ||
+                (typeof steerOutcome === "object" && steerOutcome?.kind === "steered")
+              ) {
+                break;
+              }
+              if (
+                steerOutcome === false &&
+                typeof liveRunner.isSteeringSupported === "function" &&
+                liveRunner.isSteeringSupported() === false
+              ) {
                 break;
               }
             }
@@ -2753,7 +2929,11 @@ export class GrokBotServiceAdapter {
             await sleepMs(3);
           }
 
-          if (steerOutcome?.kind === "steered") {
+          const wasSteered =
+            steerOutcome === true ||
+            (typeof steerOutcome === "object" && steerOutcome?.kind === "steered");
+
+          if (wasSteered) {
             const resetEpochAtSteer = this.resetEpochByAgent.get(agentId) ?? 0;
             if (activeTracker) {
               activeTracker.clientNonces.push(messageId);
@@ -2768,25 +2948,32 @@ export class GrokBotServiceAdapter {
               ...(composedAtMs !== undefined ? { composedAtMs } : {}),
             });
 
-            // If the active turn ended its final step right before consuming `steerInbox`,
-            // follow up cleanly with `appendUserMessage: false` so the steered prompt is never dropped
-            void Promise.resolve(steerOutcome.deliveredAtStepBoundary)
-              .then((delivered) => {
-                if (
-                  !delivered &&
-                  !activeTracker?.interruptRequested &&
-                  (this.resetEpochByAgent.get(agentId) ?? 0) === resetEpochAtSteer
-                ) {
-                  void tm
-                    .sendPrompt(trimmedText, {
-                      agentId,
-                      appendUserMessage: false,
-                      awaitTurn: false,
-                    })
-                    .catch(() => {});
-                }
-              })
-              .catch(() => {});
+            // Path A (`SandSteerInbox`) settles `deliveredAtStepBoundary = false` if the turn exited
+            // its final step before draining `steerInbox`; Path B (`AcpSandRunner`) drains steers in-turn
+            // via CLI lifecycle hooks + post-Stop continuation guard inside `AcpSandRunner.run`.
+            if (
+              typeof steerOutcome === "object" &&
+              steerOutcome !== null &&
+              steerOutcome.deliveredAtStepBoundary !== undefined
+            ) {
+              void Promise.resolve(steerOutcome.deliveredAtStepBoundary)
+                .then((delivered) => {
+                  if (
+                    !delivered &&
+                    !activeTracker?.interruptRequested &&
+                    (this.resetEpochByAgent.get(agentId) ?? 0) === resetEpochAtSteer
+                  ) {
+                    void tm
+                      .sendPrompt(trimmedText, {
+                        agentId,
+                        appendUserMessage: false,
+                        awaitTurn: false,
+                      })
+                      .catch(() => {});
+                  }
+                })
+                .catch(() => {});
+            }
 
             return steeredRecord;
           }

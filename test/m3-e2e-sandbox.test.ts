@@ -30,6 +30,9 @@ import { findFreeDisplay } from "../tools/render-stage-screenshot.mjs";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
+const EXPECTED_PKG_VERSION = (
+  JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")) as { version: string }
+).version;
 
 const SANDBOX_DOCKER_IMAGE =
   "public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-e4c9fc7";
@@ -687,7 +690,7 @@ describe("M3-T4 Full-Stack Real Sand-Box Docker Container + Live Embedded noVNC 
     assert.deepEqual(await healthRes.json(), {
       ok: true,
       service: "open-grokbot-service",
-      version: "0.3.0",
+      version: EXPECTED_PKG_VERSION,
       sandboxEnabled: true,
     });
 

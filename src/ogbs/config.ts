@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 
 export type InferenceProviderKind = "openai-chat" | "acp";
@@ -58,8 +59,32 @@ export function loadOpenGrokBotConfig(env: NodeJS.ProcessEnv = process.env): Ope
   const publicBaseUrl = (env.PUBLIC_BASE_URL?.trim() || `http://127.0.0.1:${listenPort || 8443}`).replace(/\/+$/, "");
   const dataDir = path.resolve(env.DATA_DIR?.trim() || path.join(process.cwd(), "data"));
   const cursorScratchDir = path.join(dataDir, "cursor-scratch");
+  const hasExplicitAdminPassword = Boolean(env.ADMIN_LOGIN_PASSWORD?.trim());
   const adminLoginPassword = env.ADMIN_LOGIN_PASSWORD?.trim() || "admin";
-  const jwtSecret = env.JWT_SECRET?.trim() || crypto.createHash("sha256").update(`ogbs:${dataDir}:${adminLoginPassword}`).digest("hex");
+  const isLoopbackBind =
+    listenHost === "127.0.0.1" || listenHost === "localhost" || listenHost === "::1" || listenHost === "[::1]";
+  if (!isLoopbackBind && !hasExplicitAdminPassword) {
+    console.warn(
+      `[OpenGrokBotService] SECURITY WARNING: LISTEN_HOST=${listenHost} is non-loopback without an explicit ADMIN_LOGIN_PASSWORD.`,
+    );
+  }
+
+  let jwtSecret = env.JWT_SECRET?.trim() || "";
+  if (!jwtSecret) {
+    const secretFile = path.join(dataDir, ".jwt-secret.key");
+    try {
+      if (fs.existsSync(secretFile)) {
+        jwtSecret = fs.readFileSync(secretFile, "utf8").trim();
+      }
+      if (!jwtSecret) {
+        fs.mkdirSync(dataDir, { recursive: true });
+        jwtSecret = crypto.randomBytes(32).toString("hex");
+        fs.writeFileSync(secretFile, `${jwtSecret}\n`, { encoding: "utf8", mode: 0o600 });
+      }
+    } catch {
+      jwtSecret = crypto.randomBytes(32).toString("hex");
+    }
+  }
 
   const oidcJwksMode = env.OIDC_JWKS_MODE === "true" || env.OIDC_JWKS_MODE === "1";
   const oidcTokenRelay = env.OIDC_TOKEN_RELAY === "true" || env.OIDC_TOKEN_RELAY === "1";

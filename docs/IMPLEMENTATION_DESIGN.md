@@ -23,7 +23,7 @@ Because `e4c9fc7` was built during the transition to `harness: "temporal"`, the 
 
 ---
 
-## 2. Repository Layout: Patched Single-Closure Core + 21 Integration Files
+## 2. Repository Layout: Patched Single-Closure Core + 24 Integration Files
 
 ### 2.1 Runtime Dependencies & Single-Closure Extraction (`tools/extract-e4c9fc7.mjs`)
 
@@ -60,11 +60,13 @@ Because `e4c9fc7/host-main.cjs` is an esbuild single-closure bundle where `2,527
   - *6 Demoted Host-A / Cloud-Sync Stubs:* `box-store-sync` (`{ isEnabled: false }`, preventing Host-A `/workspace` & `/home/box` scans), `user-skills-cache`, `feedback`, `action-audit`, `wallpaper`, `box-timezone`.
   - *21 Cloud-Only Contract Stubs (satisfying every dependency edge & `.api(id)` call):* `credential-provider` (`accessForAgentWindow -> empty`), `remote-agent-messaging`, `box-lifecycle`, `codebase-telemetry`, `notify-bus`, `team-admin-policy`, `source-map`, `chrome-cookie-import`, `host-upgrade` (`resolveHostBundleIdentityVersion`, `startSharedUpdateWatch`, `activateAfterHostIdentityReady`), `resume-ownership` (`resumeAtStartup`), `server-agent-proxy` (`bindGatewayEvents`), `teach-recording` (`subscribe`), `cloud-agents` (`isDisabledByTeamAdmin -> true`, `updates.subscribe`), `email` (`isEnabled -> false`), `cycle-usage` (`getCycleUsage -> null`), `bot-template-share`, `credential-fill`, `notifications`, `orbit`, `webauthn-proxy`, `working-state-export`.
 
-### 2.3 Newly Written Integration & Adapter Files (21 Files Total)
+### 2.3 Newly Written Integration & Adapter Files (24 Files Total)
 
 | # | File Path | Exported Classes / Functions | Seam & Responsibility | Stage |
 | :- | :--- | :--- | :--- | :-: |
 | **1** | `tools/extract-e4c9fc7.mjs` | `buildPortedCoreBundle()` | Generates patched `src/ported/e4c9fc7-core.cjs` + `.d.ts` + 7 worker scripts with SHA-256 verification | 1 |
+| **1b** | `tools/extract-117-protos.mjs` | `extract117ProtobufRegistry()` | Extracts and merges self-contained `@bufbuild/protobuf` v1 descriptors from `1.17.0` `proto*.cjs` & coordinator bundles | 1 |
+| **1c** | `tools/render-stage-screenshot.mjs` | `captureUrlOnIsolatedXvfb()` | Captures deterministic stage & UI screenshots on isolated Xvfb displays (`>= :99`) via `ffmpeg -f x11grab` | 1–5 |
 | **2** | `bin/ogbs-steer-hook.mjs` | `runHookCli()`, `checkLocalCliToolAllowlist()`, `drainLoopbackSteer()` | Zero-dep CLI hook script: **always `process.exit(0)`** with per-CLI explicit JSON `deny` (preventing `agy` non-zero fail-open) + Phase-2 steer drain | 4 |
 | **3** | `src/ogbs/index.ts` | `bootOpenGrokBotService()`, `shutdownService()` | Entrypoint: enforces `inBox = false` & isolated `cursorDataDir`, boots `SandHost`, binds `HttpEdgeServer` | 1 |
 | **4** | `src/ogbs/config.ts` | `OpenGrokBotConfig`, `loadOpenGrokBotConfig()` | Validates env config (Mode A/B auth, OpenAI vs. ACP, worker `:1337/:1339/:1340/:6080/:6081` & `SAND_EXEC_PEER_TOKEN`, `bwrap` policy) | 1 |
@@ -83,7 +85,8 @@ Because `e4c9fc7/host-main.cjs` is an esbuild single-closure bundle where `2,527
 | **17** | `src/ogbs/transcript-watch/server-transcript-ledger-db.ts` | `ServerTranscriptLedgerDb`, `normalizeGrokBotSessionId()` | `node:sqlite` server ledger: authoritative monotonic `updated_seq`, in-memory `putBlob` re-inlining (`>1 MiB`), `session_id` normalization, `seq DESC` `ListGrokBotTranscriptEntries` | 1 |
 | **18** | `src/ogbs/transcript-watch/watch-transcripts-hub.ts` | `WatchGrokBotTranscriptsHub` | Multiplexes all 15 `WatchGrokBotTranscripts` frames, `body_omitted` (`blob_hash = undefined`), cursor `session_id` echo, and `GrokBotAgentLiveState` (`120_000ms` relative TTL + 30s renewals) | 1 |
 | **19** | `src/ogbs/edge/pkce-auth-controller.ts` | `PkceAuthController` | Mode A (`/loginDeepControl`, `/auth/poll`, `/oauth/token` 60s grace) + Mode B (`jwks.json`, `/oauth2/token` `"Bearer"`, relay), `/updates/*` `204` | 1 |
-| **20** | `src/ogbs/edge/grokbot-service-adapter.ts` | `GrokBotServiceAdapter`, `AuxiliaryServiceAdapters` | Maps `1.17.0` ConnectRPCs (including `*Automation*` & `*Routine*`, `SandAgentDb`-backed `StartFresh` & `RollBack`, `WatchSandBoxMigration`, `local-exec-daemon` idle stubs, and empty `{}` pruned tabs) | 1–5 |
+| **20** | `src/ogbs/edge/grokbot-service-adapter.ts` | `GrokBotServiceAdapter`, `AuxiliaryServiceAdapters` | Maps `1.17.0` ConnectRPCs (roster/rooms, turns, `SandAgentDb`-backed `StartFresh` & `RollBack`, `WatchSandBoxMigration`, `local-exec-daemon` idle stubs, interactive cards, and empty `{}` pruned tabs) | 1–5 |
+| **20b** | `src/ogbs/edge/sidepanels-routines-ai.ts` | `SidepanelsRoutinesAiHandlers` | Disjoint Wave-1 M5 module for `MemorySynthesisService` Tag-8/RPCs, `SearchIndexService` FTS5, `*Automation*`/`*Routine*` CRUD/cron, and `AiService` STT/TTS | 5 |
 | **21** | `src/ogbs/edge/box-vnc-gateway-proxy.ts` | `BoxVncGatewayProxy`, `HttpEdgeServer` | Main HTTP + WS server: `/box-vnc/*` (`:6080`), `/box-fork-vnc/*` (`:6081`), `/box-gateway/*` (`:1340` 6-route allowlist + header rewrite), root `WS /websockify`, `/blobs/*` | 1 & 3 |
 
 ---

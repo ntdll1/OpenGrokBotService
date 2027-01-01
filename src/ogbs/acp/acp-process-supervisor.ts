@@ -177,6 +177,7 @@ export interface AcpProcessSupervisorOptions {
   nodeExecutable?: string;
   hostEnv?: NodeJS.ProcessEnv;
   hostHomeDir?: string;
+  agyAuthSourceDir?: string;
   mcpTransportType?: "http" | "sse";
   extraAllowedEnvKeys?: readonly string[];
   extraEnv?: Record<string, string | undefined>;
@@ -252,6 +253,7 @@ export const FORBIDDEN_CONTROL_PLANE_ENV_KEYS: ReadonlySet<string> = new Set<str
   "SLACK_CONFIG_TOKEN",
   "DATA_DIR",
   "CURSOR_SCRATCH_DIR",
+  "AGY_AUTH_SOURCE_DIR",
 ]);
 
 const FORBIDDEN_ENV_KEY_PATTERN =
@@ -362,14 +364,23 @@ export function resolveAcpCliLaunchArgs(
   const args = [...configuredArgs];
 
   if (cli === "agy") {
-    if ((base === "agy" || base.includes("antigravity")) && !args.includes("acp")) {
+    const isRealAgyBinary = base === "agy" || base.includes("antigravity");
+    if (isRealAgyBinary && !args.includes("acp")) {
       args.unshift("acp");
     }
-    if (!args.includes("--gemini-dir")) {
+    if (!args.includes("--gemini-dir") && !args.includes("--gemini_dir")) {
       args.push("--gemini-dir", dirs.geminiDir);
     }
-    if (!args.includes("--app-data-dir")) {
-      args.push("--app-data-dir", dirs.appDataDir);
+    if (!args.includes("--app-data-dir") && !args.includes("--app_data_dir")) {
+      // Real `agy` language server requires `--app-data-dir` to be a relative subdirectory
+      // under `--gemini-dir` ("must not be absolute"), whereas mock test scripts inspect full path.
+      args.push("--app-data-dir", isRealAgyBinary ? "antigravity-cli" : dirs.appDataDir);
+    }
+    if (
+      isRealAgyBinary &&
+      !args.some((a) => a.startsWith("--include-default-customizations"))
+    ) {
+      args.push("--include-default-customizations=false");
     }
     return args;
   }
@@ -432,6 +443,8 @@ export function buildSanitizedAcpEnv(options: BuildSanitizedEnvOptions): Record<
   env.XDG_CACHE_HOME = options.dirs.xdgCacheDir;
   env.XDG_DATA_HOME = options.dirs.xdgDataDir;
   env.TMPDIR = options.dirs.tmpDir;
+  env.USER = "ogbs-acp";
+  env.LOGNAME = "ogbs-acp";
   env.LANG = env.LANG || "C.UTF-8";
   env.TERM = env.TERM || "dumb";
 
@@ -511,7 +524,11 @@ function isPathEqualOrInside(childPath: string, parentPath: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-function resolveExecutableOnPath(cmd: string, pathEnv?: string): string | undefined {
+function resolveExecutableOnPath(
+  cmd: string,
+  pathEnv?: string,
+  hostHomeDir?: string,
+): string | undefined {
   if (path.isAbsolute(cmd)) {
     return fs.existsSync(cmd) ? cmd : undefined;
   }
@@ -522,6 +539,22 @@ function resolveExecutableOnPath(cmd: string, pathEnv?: string): string | undefi
   const searchDirs = (pathEnv || process.env.PATH || "/usr/local/bin:/usr/bin:/bin")
     .split(path.delimiter)
     .filter(Boolean);
+  for (const stdDir of ["/usr/local/bin", "/usr/bin", "/bin"]) {
+    if (!searchDirs.includes(stdDir)) {
+      searchDirs.push(stdDir);
+    }
+  }
+  const effectiveHome = hostHomeDir || os.homedir();
+  if (effectiveHome) {
+    for (const userBin of [
+      path.join(effectiveHome, ".local", "bin"),
+      path.join(effectiveHome, "bin"),
+    ]) {
+      if (!searchDirs.includes(userBin)) {
+        searchDirs.push(userBin);
+      }
+    }
+  }
   for (const dir of searchDirs) {
     const candidate = path.join(dir, cmd);
     if (fs.existsSync(candidate)) {
@@ -656,7 +689,11 @@ export function buildBwrapSpawnSpec(options: BuildBwrapSpawnSpecOptions): BwrapS
     });
   }
 
-  const resolvedCmdPath = resolveExecutableOnPath(options.targetCommand);
+  const resolvedCmdPath = resolveExecutableOnPath(
+    options.targetCommand,
+    undefined,
+    options.hostHomeDir,
+  );
   if (resolvedCmdPath) {
     bindSafeExecutableOrFile(resolvedCmdPath, {
       requireRegularFile: true,
@@ -732,7 +769,8 @@ export function buildBwrapSpawnSpec(options: BuildBwrapSpawnSpecOptions): BwrapS
     addOverlayRoBindIfNotCovered(locked);
   }
 
-  args.push("--chdir", path.resolve(dirs.cwdDir), "--", options.targetCommand, ...options.targetArgs);
+  const effectiveTargetCommand = resolvedCmdPath ?? options.targetCommand;
+  args.push("--chdir", path.resolve(dirs.cwdDir), "--", effectiveTargetCommand, ...options.targetArgs);
 
   return {
     command: bwrapBin,
@@ -840,6 +878,32 @@ export function evaluateAcpToolPermissionAllowlist(
         };
       }
     }
+    if (rawNameCandidate === "read_file") {
+      const rawInput =
+        (toolCall.rawInput && typeof toolCall.rawInput === "object" ? toolCall.rawInput : undefined) ??
+        (toolCall.args && typeof toolCall.args === "object" ? toolCall.args : undefined) ??
+        (params.args && typeof params.args === "object" ? params.args : undefined);
+      const argsObj = (rawInput ?? {}) as Record<string, unknown>;
+      const rawPath =
+        typeof argsObj.Path === "string"
+          ? argsObj.Path
+          : typeof argsObj.path === "string"
+            ? argsObj.path
+            : "";
+      const schemaMatch = /^\/[^\0\r\n]*\/mcp\/ogbs\/([A-Za-z0-9_-]+)\.(?:json|md)$/.exec(
+        rawPath,
+      );
+      if (
+        schemaMatch &&
+        !rawPath.split("/").includes("..") &&
+        (schemaMatch[1] === "instructions" || isRegisteredTool(schemaMatch[1]!))
+      ) {
+        return {
+          allowed: true,
+          reason: `Approved agy lazy ogbs MCP schema inspection (${schemaMatch[1]})`,
+        };
+      }
+    }
     return {
       allowed: false,
       reason: "Local host tools are disabled. Use the ogbs MCP sandbox tools instead.",
@@ -866,19 +930,139 @@ export function evaluateAcpToolPermissionAllowlist(
 // Per-CLI Hook & MCP Configuration File Provisioner + Read-Only Permission Lock
 // ============================================================================
 
-function copyHostAuthReadOnlyIfPresent(srcPath: string, destPath: string): void {
+function copyHostAuthReadOnlyIfPresent(
+  srcPath: string,
+  destPath: string,
+  mode = 0o400,
+): boolean {
   try {
     if (!fs.existsSync(srcPath) || !fs.statSync(srcPath).isFile()) {
-      return;
+      return false;
     }
     fs.mkdirSync(path.dirname(destPath), { recursive: true, mode: 0o700 });
     if (fs.existsSync(destPath)) {
       fs.chmodSync(destPath, 0o600);
     }
     fs.copyFileSync(srcPath, destPath);
-    fs.chmodSync(destPath, 0o400);
+    fs.chmodSync(destPath, mode);
+    return true;
   } catch {
     // Best-effort OAuth credential provisioning when running without host CLI login
+    return false;
+  }
+}
+
+const AGY_SESSION_AUTH_FILENAMES = Object.freeze([
+  "antigravity-oauth-token-unified",
+  "antigravity-oauth-token",
+  "installation_id",
+  "jetski_state.pbtxt",
+  "settings.json",
+  "cache/default_project_id.txt",
+  "cache/onboarding.json",
+  "auth.json",
+  "oauth_creds.json",
+  "google_accounts.json",
+] as const);
+
+function provisionAgySessionAuthFiles(params: {
+  hostHome?: string;
+  agyAuthSourceDir?: string;
+  homeDir: string;
+  xdgConfigDir: string;
+  geminiDir: string;
+  appDataDir: string;
+}): void {
+  const sourceDirs: string[] = [];
+  const pushUniqueDir = (candidate: string | undefined) => {
+    if (!candidate || !candidate.trim()) return;
+    const resolved = path.resolve(candidate.trim());
+    if (!sourceDirs.includes(resolved)) {
+      sourceDirs.push(resolved);
+    }
+  };
+
+  if (params.agyAuthSourceDir) {
+    const baseSrc = path.resolve(params.agyAuthSourceDir);
+    pushUniqueDir(baseSrc);
+    pushUniqueDir(path.join(baseSrc, "antigravity-cli"));
+    pushUniqueDir(path.join(baseSrc, "gemini", "antigravity-cli"));
+    pushUniqueDir(path.join(baseSrc, "gemini"));
+  }
+  if (params.hostHome) {
+    pushUniqueDir(path.join(params.hostHome, ".gemini", "antigravity-cli"));
+    pushUniqueDir(
+      path.join(params.hostHome, ".openclaw", "acpx", "agy-contained", "gemini", "antigravity-cli"),
+    );
+    pushUniqueDir(path.join(params.hostHome, ".gemini"));
+    pushUniqueDir(path.join(params.hostHome, ".config", "antigravity"));
+  }
+
+  if (sourceDirs.length === 0) {
+    return;
+  }
+
+  const geminiAntigravitySubdir = path.join(params.geminiDir, "antigravity-cli");
+  for (const fileName of AGY_SESSION_AUTH_FILENAMES) {
+    for (const srcDir of sourceDirs) {
+      const candidateSrc = path.join(srcDir, fileName);
+      if (copyHostAuthReadOnlyIfPresent(candidateSrc, path.join(params.appDataDir, fileName), 0o600)) {
+        copyHostAuthReadOnlyIfPresent(
+          candidateSrc,
+          path.join(geminiAntigravitySubdir, fileName),
+          0o600,
+        );
+        if (fileName === "oauth_creds.json" || fileName === "google_accounts.json") {
+          copyHostAuthReadOnlyIfPresent(candidateSrc, path.join(params.geminiDir, fileName), 0o600);
+        }
+        break;
+      }
+    }
+  }
+
+  // Headless / `bwrap` isolation runs without exposing the host D-Bus keyring socket; in headless
+  // file-based token mode (`composite_token_storage.go`), `agy` reads `antigravity-oauth-token`
+  // whereas D-Bus desktop logins persist the same token file as `antigravity-oauth-token-unified`.
+  for (const targetDir of [params.appDataDir, geminiAntigravitySubdir]) {
+    const unifiedPath = path.join(targetDir, "antigravity-oauth-token-unified");
+    const legacyFileTokenPath = path.join(targetDir, "antigravity-oauth-token");
+    if (fs.existsSync(unifiedPath) && !fs.existsSync(legacyFileTokenPath)) {
+      copyHostAuthReadOnlyIfPresent(unifiedPath, legacyFileTokenPath, 0o600);
+    }
+  }
+
+  if (params.hostHome) {
+    const unifiedMarkerSrc = path.join(params.hostHome, ".gemini", "antigravity-unified-session");
+    if (fs.existsSync(unifiedMarkerSrc)) {
+      copyHostAuthReadOnlyIfPresent(
+        unifiedMarkerSrc,
+        path.join(params.homeDir, ".gemini", "antigravity-unified-session"),
+        0o600,
+      );
+      copyHostAuthReadOnlyIfPresent(
+        unifiedMarkerSrc,
+        path.join(params.geminiDir, "antigravity-unified-session"),
+        0o600,
+      );
+    }
+    const credScopeSrc = path.join(
+      params.hostHome,
+      ".config",
+      "antigravity",
+      "credential-user-scope",
+    );
+    if (fs.existsSync(credScopeSrc)) {
+      copyHostAuthReadOnlyIfPresent(
+        credScopeSrc,
+        path.join(params.homeDir, ".config", "antigravity", "credential-user-scope"),
+        0o600,
+      );
+      copyHostAuthReadOnlyIfPresent(
+        credScopeSrc,
+        path.join(params.xdgConfigDir, "antigravity", "credential-user-scope"),
+        0o600,
+      );
+    }
   }
 }
 
@@ -952,6 +1136,7 @@ interface ProvisionSessionWorkspaceParams {
   hookScriptPath: string;
   mcpEndpoints: SessionMcpEndpoints;
   hostHomeDir?: string;
+  agyAuthSourceDir?: string;
 }
 
 function buildSteerHookCommand(params: {
@@ -1141,16 +1326,14 @@ function provisionIsolatedSessionWorkspace(
 
     lockedPaths.push(hookConfigPath, mcpConfigPath, codexTomlPath);
   } else if (params.cli === "agy") {
-    if (hostHome) {
-      copyHostAuthReadOnlyIfPresent(
-        path.join(hostHome, ".gemini", "oauth_creds.json"),
-        path.join(geminiDir, "oauth_creds.json"),
-      );
-      copyHostAuthReadOnlyIfPresent(
-        path.join(hostHome, ".config", "antigravity", "auth.json"),
-        path.join(appDataDir, "auth.json"),
-      );
-    }
+    provisionAgySessionAuthFiles({
+      hostHome: hostHome,
+      agyAuthSourceDir: params.agyAuthSourceDir,
+      homeDir,
+      xdgConfigDir,
+      geminiDir,
+      appDataDir,
+    });
 
     const geminiConfigDir = path.join(geminiDir, "config");
     hookConfigPath = path.join(geminiConfigDir, "hooks.json");
@@ -2156,6 +2339,7 @@ export class AcpProcessSupervisor {
   private readonly nodeExecutable: string;
   private readonly hostEnv: NodeJS.ProcessEnv;
   private readonly hostHomeDir?: string;
+  private readonly agyAuthSourceDir?: string;
   private readonly mcpTransportType: "http" | "sse";
   private readonly extraAllowedEnvKeys: readonly string[];
   private readonly extraEnv?: Record<string, string | undefined>;
@@ -2192,6 +2376,10 @@ export class AcpProcessSupervisor {
     this.nodeExecutable = options.nodeExecutable ?? process.execPath;
     this.hostEnv = options.hostEnv ?? process.env;
     this.hostHomeDir = options.hostHomeDir ?? os.homedir();
+    this.agyAuthSourceDir =
+      options.agyAuthSourceDir ??
+      this.hostEnv.AGY_AUTH_SOURCE_DIR ??
+      process.env.AGY_AUTH_SOURCE_DIR;
     this.mcpTransportType = options.mcpTransportType ?? "http";
     this.extraAllowedEnvKeys = options.extraAllowedEnvKeys ? [...options.extraAllowedEnvKeys] : [];
     this.extraEnv = options.extraEnv;
@@ -2339,6 +2527,7 @@ export class AcpProcessSupervisor {
       hookScriptPath: this.hookScriptPath,
       mcpEndpoints,
       hostHomeDir: this.hostHomeDir,
+      agyAuthSourceDir: this.agyAuthSourceDir,
     });
 
     const resolvedCliArgs = resolveAcpCliLaunchArgs(cli, acpCommand, rawArgs, dirs);
@@ -2366,14 +2555,15 @@ export class AcpProcessSupervisor {
       shouldUseBwrap = probeBwrapSupport(this.bwrapBinaryPath).supported;
     }
 
-    let spawnCommand = acpCommand;
+    let spawnCommand =
+      resolveExecutableOnPath(acpCommand, sanitizedEnv.PATH, this.hostHomeDir) ?? acpCommand;
     let spawnArgs = resolvedCliArgs;
     let bwrapSpec: BwrapSpawnSpec | undefined;
 
     if (shouldUseBwrap) {
       bwrapSpec = buildBwrapSpawnSpec({
         bwrapBinaryPath: this.bwrapBinaryPath,
-        targetCommand: acpCommand,
+        targetCommand: spawnCommand,
         targetArgs: resolvedCliArgs,
         dirs,
         dataDir: this.dataDir,

@@ -447,6 +447,37 @@ function validateAndExtractToolCall(cli, inputObj, explicitAllowedTools) {
       }
     }
 
+    // Permit `agy` lazy MCP tool schema introspection strictly inside `<appDataDir>/mcp/ogbs/<ToolName>.json`
+    if (rawToolName === "read_file") {
+      const readArgs =
+        toolCall?.args && typeof toolCall.args === "object" && !Array.isArray(toolCall.args)
+          ? toolCall.args
+          : inputObj.tool_input &&
+              typeof inputObj.tool_input === "object" &&
+              !Array.isArray(inputObj.tool_input)
+            ? inputObj.tool_input
+            : null;
+      const candidatePath =
+        typeof readArgs?.Path === "string"
+          ? readArgs.Path
+          : typeof readArgs?.path === "string"
+            ? readArgs.path
+            : "";
+      const schemaMatch = /^\/[^\0\r\n]*\/mcp\/ogbs\/([A-Za-z0-9_-]+)\.(?:json|md)$/.exec(
+        candidatePath,
+      );
+      if (schemaMatch && !candidatePath.split("/").includes("..")) {
+        const schemaName = schemaMatch[1];
+        if (
+          schemaName === "instructions" ||
+          !explicitAllowedTools ||
+          explicitAllowedTools.has(schemaName)
+        ) {
+          return { allowed: true, bareToolName: undefined, rawToolName };
+        }
+      }
+    }
+
     return { allowed: false, bareToolName: undefined, rawToolName };
   }
 

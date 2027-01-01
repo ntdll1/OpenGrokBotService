@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import type {
   ExecutorResourceAccessor,
@@ -1177,12 +1178,16 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
           }
         }
 
+        const resolvedChannel =
+          event.channel ?? (event.to && !deliverTo ? event.to : undefined);
+
         // Check group / transport rate limit (`GROUP_MAX_MESSAGES_PER_TURN`) if applicable
         if (textBody.trim().length > 0 || (!event.attachments || event.attachments.length === 0)) {
           const candidateMsg: Record<string, unknown> = {
             type: "text",
             content: textBody,
-            ...(event.to && !deliverTo ? { channel: event.to } : {}),
+            ...(event.replyTo ? { reply_to: event.replyTo } : {}),
+            ...(resolvedChannel ? { channel: resolvedChannel } : {}),
           };
           const transportAny = this.hooks.transport as
             | {
@@ -1233,19 +1238,60 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
             if (!rawAttPath || !rawAttPath.trim()) {
               continue;
             }
-            let resolvedUrl = rawAttPath.trim();
-            if (ingestor) {
+            const trimmedAtt = rawAttPath.trim();
+            const isExternalHttpUrl =
+              trimmedAtt.startsWith("http://") || trimmedAtt.startsWith("https://");
+
+            let resolvedUrl = trimmedAtt;
+            let fileName = "";
+
+            if (isExternalHttpUrl) {
               try {
-                resolvedUrl = await ingestor(resolvedUrl);
+                fileName = path.posix.basename(new URL(trimmedAtt).pathname);
               } catch {
-                // Keep original path/url if already ingested or external URL
+                fileName = path.basename(trimmedAtt);
+              }
+            } else {
+              let sourcePath = trimmedAtt;
+              if (trimmedAtt.startsWith("file://")) {
+                try {
+                  sourcePath = fileURLToPath(trimmedAtt);
+                } catch {
+                  sourcePath = trimmedAtt.replace(/^file:\/\//i, "");
+                }
+              }
+              fileName = path.posix.basename(sourcePath.replace(/\\/g, "/"));
+
+              if (ingestor) {
+                try {
+                  const ingested = await ingestor(sourcePath);
+                  if (
+                    ingested.startsWith("file://") ||
+                    ingested.startsWith("http://") ||
+                    ingested.startsWith("https://")
+                  ) {
+                    resolvedUrl = ingested;
+                  } else if (path.isAbsolute(ingested)) {
+                    resolvedUrl = pathToFileURL(ingested).href;
+                  } else {
+                    resolvedUrl = ingested;
+                  }
+                } catch (err) {
+                  const detail = err instanceof Error ? err.message : String(err);
+                  throw new Error(`Could not save attachment "${trimmedAtt}": ${detail}`);
+                }
+              } else if (path.isAbsolute(sourcePath)) {
+                resolvedUrl = pathToFileURL(sourcePath).href;
               }
             }
+
             const attMsg: Record<string, unknown> = {
               type: "attachment",
               url: resolvedUrl,
-              file_name: path.basename(rawAttPath.trim()),
-              ...(event.to && !deliverTo ? { channel: event.to } : {}),
+              ...(fileName ? { file_name: fileName } : {}),
+              ...(event.alt ? { alt: event.alt } : {}),
+              ...(event.replyTo ? { reply_to: event.replyTo } : {}),
+              ...(resolvedChannel ? { channel: resolvedChannel } : {}),
             };
             this.emitTransportUpdate({
               type: "send-message",
@@ -2005,7 +2051,10 @@ export class RoutingTurnExecutionProvider implements TurnExecutionProvider {
               ensureReady(
                 ctx: SandContext,
                 id: string,
-              ): Promise<{ resourceAccessor: ExecutorResourceAccessor }>;
+              ): Promise<{
+                resourceAccessor?: ExecutorResourceAccessor;
+                remoteAccessor?: ExecutorResourceAccessor;
+              }>;
               uploadFile?(
                 ctx: SandContext,
                 id: string,
@@ -2023,7 +2072,10 @@ export class RoutingTurnExecutionProvider implements TurnExecutionProvider {
               ensureReady(
                 ctx: SandContext,
                 id: string,
-              ): Promise<{ resourceAccessor: ExecutorResourceAccessor }>;
+              ): Promise<{
+                resourceAccessor?: ExecutorResourceAccessor;
+                remoteAccessor?: ExecutorResourceAccessor;
+              }>;
             };
           }
         | undefined;

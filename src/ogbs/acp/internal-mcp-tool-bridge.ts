@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
+import path from "node:path";
 
 import type {
   ExecutorResourceAccessor,
@@ -666,13 +667,39 @@ export function normalizeToolOutputToMcpResult(rawOutput: unknown): McpCallToolR
 
   if (typeof rawOutput === "object") {
     // Support `@bufbuild/protobuf` `Message` results returned directly by `e4c9fc7-core.cjs` tools
-    const maybeProto = rawOutput as { toJson?: () => unknown; result?: { case?: string; value?: unknown } };
+    const maybeProto = rawOutput as {
+      toJson?: () => unknown;
+      result?: { case?: string; value?: unknown };
+    };
     let isProtoError = false;
-    if (maybeProto.result && typeof maybeProto.result === "object" && maybeProto.result.case === "error") {
+    if (
+      maybeProto.result &&
+      typeof maybeProto.result === "object" &&
+      typeof maybeProto.result.case === "string" &&
+      maybeProto.result.case !== "success"
+    ) {
       isProtoError = true;
     }
-    const unwrapped =
-      typeof maybeProto.toJson === "function" ? maybeProto.toJson() : rawOutput;
+    let unwrapped: unknown;
+    if (
+      maybeProto.result &&
+      typeof maybeProto.result === "object" &&
+      maybeProto.result.case === "success" &&
+      maybeProto.result.value &&
+      typeof maybeProto.result.value === "object" &&
+      ("stdout" in (maybeProto.result.value as Record<string, unknown>) ||
+        "stderr" in (maybeProto.result.value as Record<string, unknown>) ||
+        "exitCode" in (maybeProto.result.value as Record<string, unknown>))
+    ) {
+      const val = maybeProto.result.value as Record<string, unknown>;
+      unwrapped = {
+        ...(typeof val.exitCode === "number" ? { exitCode: val.exitCode } : {}),
+        ...(typeof val.stdout === "string" ? { stdout: val.stdout } : {}),
+        ...(typeof val.stderr === "string" ? { stderr: val.stderr } : {}),
+      };
+    } else {
+      unwrapped = typeof maybeProto.toJson === "function" ? maybeProto.toJson() : rawOutput;
+    }
 
     if (typeof unwrapped !== "object" || unwrapped === null) {
       return {
@@ -771,7 +798,11 @@ export function normalizeToolOutputToMcpResult(rawOutput: unknown): McpCallToolR
 export interface OgbsSendMessageEvent {
   type: "text" | "attachment" | "card" | string;
   content: string;
+  url?: string;
   attachments?: string[];
+  alt?: string;
+  replyTo?: string;
+  channel?: string;
   to?: string;
   endTurn?: boolean;
   timestampMs: number;
@@ -806,7 +837,13 @@ export interface SandboxAdapterTarget {
   resourceAccessor?: ExecutorResourceAccessor;
   /** `RoutingWorkerSandBox`, `RemoteWorkerSandBox`, or `HostBox` instance. */
   box?: {
-    ensureReady(ctx: SandContext, agentId: string): Promise<{ resourceAccessor: ExecutorResourceAccessor }>;
+    ensureReady(
+      ctx: SandContext,
+      agentId: string,
+    ): Promise<{
+      resourceAccessor?: ExecutorResourceAccessor;
+      remoteAccessor?: ExecutorResourceAccessor;
+    }>;
     uploadFile?(ctx: SandContext, agentId: string, boxPath: string, data: Uint8Array): Promise<void>;
     downloadFile?(
       ctx: SandContext,
@@ -876,10 +913,26 @@ export function createStandardOgbsTurnTools(
         type: "string",
         description: "Alias for content.",
       },
+      url: {
+        type: "string",
+        description: "Attachment file:/// URI or remote sandbox path when type is attachment.",
+      },
       attachments: {
         type: "array",
         items: { type: "string" },
-        description: "Optional sandbox file paths to attach.",
+        description: "Optional sandbox file paths or file:/// URIs to attach.",
+      },
+      alt: {
+        type: "string",
+        description: "Optional accessibility description for media/attachments.",
+      },
+      reply_to: {
+        type: "string",
+        description: "Optional transcript entry id to reply to.",
+      },
+      channel: {
+        type: "string",
+        description: "Optional channel identifier.",
       },
       to: {
         type: "string",
@@ -900,13 +953,46 @@ export function createStandardOgbsTurnTools(
           ? rawArgs.message
           : "";
     const msgType = typeof rawArgs.type === "string" && rawArgs.type.length > 0 ? rawArgs.type : "text";
-    const attachments = Array.isArray(rawArgs.attachments)
-      ? rawArgs.attachments.filter((a): a is string => typeof a === "string")
-      : undefined;
+    const collectedAttachments: string[] = [];
+    for (const singleCandidate of [rawArgs.url, rawArgs.filePath, rawArgs.path]) {
+      if (typeof singleCandidate === "string" && singleCandidate.trim().length > 0) {
+        const trimmed = singleCandidate.trim();
+        if (!collectedAttachments.includes(trimmed)) {
+          collectedAttachments.push(trimmed);
+        }
+      }
+    }
+    if (Array.isArray(rawArgs.attachments)) {
+      for (const item of rawArgs.attachments) {
+        if (typeof item === "string" && item.trim().length > 0) {
+          const trimmed = item.trim();
+          if (!collectedAttachments.includes(trimmed)) {
+            collectedAttachments.push(trimmed);
+          }
+        }
+      }
+    }
+    const attachments = collectedAttachments.length > 0 ? collectedAttachments : undefined;
+    const replyTo =
+      typeof rawArgs.reply_to === "string" && rawArgs.reply_to.trim().length > 0
+        ? rawArgs.reply_to.trim()
+        : typeof rawArgs.replyTo === "string" && rawArgs.replyTo.trim().length > 0
+          ? rawArgs.replyTo.trim()
+          : undefined;
     const event: OgbsSendMessageEvent = {
       type: msgType,
       content,
+      ...(typeof rawArgs.url === "string" && rawArgs.url.trim().length > 0
+        ? { url: rawArgs.url.trim() }
+        : {}),
       ...(attachments ? { attachments } : {}),
+      ...(typeof rawArgs.alt === "string" && rawArgs.alt.trim().length > 0
+        ? { alt: rawArgs.alt.trim() }
+        : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(typeof rawArgs.channel === "string" && rawArgs.channel.trim().length > 0
+        ? { channel: rawArgs.channel.trim() }
+        : {}),
       ...(typeof rawArgs.to === "string" ? { to: rawArgs.to } : {}),
       ...(typeof rawArgs.endTurn === "boolean" ? { endTurn: rawArgs.endTurn } : {}),
       timestampMs: Date.now(),
@@ -1007,7 +1093,10 @@ export function createStandardOgbsTurnTools(
       if (sandbox.box) {
         const targetAgentId = sandbox.agentId ?? ctx.agentId ?? "default";
         const ready = await sandbox.box.ensureReady(ctx.sandContext, targetAgentId);
-        return ready.resourceAccessor;
+        const accessor = ready?.resourceAccessor ?? ready?.remoteAccessor;
+        if (accessor) {
+          return accessor;
+        }
       }
       throw new Error("No sandbox resourceAccessor or box configured for remote :1337 execution");
     };
@@ -1023,8 +1112,22 @@ export function createStandardOgbsTurnTools(
       const shellExec = accessor.get(shellExecutorResource);
       return await shellExec.execute(ctx.sandContext, {
         command: args.command,
-        ...(args.workingDirectory ? { workingDirectory: args.workingDirectory } : {}),
-        ...(typeof args.timeoutMs === "number" ? { timeout: args.timeoutMs } : {}),
+        workingDirectory: args.workingDirectory ?? "/workspace",
+        toolCallId: ctx.toolCallId || `ogbs-shell-${Date.now()}`,
+        timeout: typeof args.timeoutMs === "number" ? args.timeoutMs : 30_000,
+        skipApproval: true,
+        parsingResult: {
+          parsingFailed: false,
+          executableCommands: [
+            {
+              name: "bash",
+              args: [] as string[],
+              fullText: args.command,
+            },
+          ],
+          hasRedirects: false,
+          hasCommandSubstitution: false,
+        },
       });
     };
 
@@ -1034,7 +1137,17 @@ export function createStandardOgbsTurnTools(
         return await sandbox.box.downloadFile(ctx.sandContext, targetAgentId, boxPath);
       }
       const accessor = await resolveAccessor(ctx);
-      const readRes = await accessor.get(readExecutorResource).execute(ctx.sandContext, { path: boxPath });
+      const readRes = await accessor.get(readExecutorResource).execute(ctx.sandContext, {
+        path: boxPath,
+        toolCallId: ctx.toolCallId || `ogbs-read-${Date.now()}`,
+      });
+      const val = readRes?.result?.value;
+      if (val?.output?.case === "data" && val.output.value instanceof Uint8Array) {
+        return Buffer.from(val.output.value);
+      }
+      if (val?.output?.case === "content") {
+        return Buffer.from(String(val.output.value ?? ""), "utf8");
+      }
       const json = typeof readRes?.toJson === "function" ? readRes.toJson() : readRes;
       const content =
         json?.success?.content ??
@@ -1051,13 +1164,45 @@ export function createStandardOgbsTurnTools(
     ): Promise<void> => {
       const targetAgentId = sandbox.agentId ?? ctx.agentId ?? "default";
       if (sandbox.box?.uploadFile) {
-        await sandbox.box.uploadFile(ctx.sandContext, targetAgentId, boxPath, data);
-        return;
+        try {
+          await sandbox.box.uploadFile(ctx.sandContext, targetAgentId, boxPath, data);
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!/permissionDenied/i.test(msg)) {
+            throw err;
+          }
+          // Real `:1337` `writeExecutorResource` confines direct `WriteArgs` to `/workspace` & `/tmp`;
+          // fall back symmetrically to `:1337` `shellExecutorResource` (`box` user) for `/home/box/*`.
+          const quotedPath = shellSingleQuote(boxPath);
+          const parentDir = path.posix.dirname(boxPath);
+          const b64 = Buffer.from(data).toString("base64");
+          const script = `mkdir -p -- ${shellSingleQuote(parentDir)} && printf '%s' '${b64}' | base64 -d > ${quotedPath}`;
+          const fallbackRes = (await runBoxShell(
+            {
+              command: `bash -lc ${shellSingleQuote(script)}`,
+              workingDirectory: "/workspace",
+            },
+            ctx,
+          )) as any;
+          if (fallbackRes?.result && typeof fallbackRes.result === "object") {
+            if (fallbackRes.result.case !== "success" || fallbackRes.result.value?.exitCode !== 0) {
+              const detail = JSON.stringify(
+                typeof fallbackRes.toJson === "function" ? fallbackRes.toJson() : fallbackRes.result,
+              );
+              throw new Error(`Fallback shell write to ${boxPath} failed: ${detail}`);
+            }
+          } else if (typeof fallbackRes?.exitCode === "number" && fallbackRes.exitCode !== 0) {
+            throw err;
+          }
+          return;
+        }
       }
       const accessor = await resolveAccessor(ctx);
       await accessor.get(writeExecutorResource).execute(ctx.sandContext, {
         path: boxPath,
         fileText: Buffer.from(data).toString("utf8"),
+        toolCallId: ctx.toolCallId || `ogbs-write-${Date.now()}`,
       });
     };
 
@@ -1082,6 +1227,7 @@ export function createStandardOgbsTurnTools(
         if (rawArgs.background === true) {
           const shellId = `bg_${crypto.randomUUID().slice(0, 12)}`;
           const pending = runBoxShell({ command, workingDirectory, timeoutMs }, ctx);
+          pending.catch(() => {});
           backgroundShellResults.set(shellId, pending);
           return { shellId, status: "running" };
         }
@@ -1163,13 +1309,21 @@ export function createStandardOgbsTurnTools(
         properties: {
           path: { type: "string" },
           content: { type: "string" },
+          encoding: {
+            type: "string",
+            enum: ["utf8", "base64"],
+            description: "Optional encoding of content (defaults to utf8).",
+          },
         },
         required: ["path", "content"],
       },
       execute: async (rawArgs: Record<string, unknown>, ctx: BridgeToolExecutionContext) => {
         const boxPath = String(rawArgs.path ?? "");
         const content = String(rawArgs.content ?? "");
-        const bytes = Buffer.from(content, "utf8");
+        const bytes =
+          rawArgs.encoding === "base64"
+            ? Buffer.from(content, "base64")
+            : Buffer.from(content, "utf8");
         await writeBoxBytes(boxPath, bytes, ctx);
         return { ok: true, path: boxPath, bytesWritten: bytes.byteLength };
       },

@@ -706,16 +706,50 @@ function addSupplementarySchemas(enums, messages, services) {
     });
   }
 
-  // 3. AiService/ReportAgentFeedback (e4c9fc7 feedback stub parity)
+  // 3. AiService/ReportAgentFeedback (e4c9fc7-core.cjs:53060-53107 authoritative 7-field schema)
+  if (!enums.has("aiserver.v1.ReportAgentFeedbackRequest.Sentiment")) {
+    enums.set("aiserver.v1.ReportAgentFeedbackRequest.Sentiment", {
+      typeName: "aiserver.v1.ReportAgentFeedbackRequest.Sentiment",
+      values: [
+        { no: 0, name: "SENTIMENT_UNSPECIFIED", localName: "UNSPECIFIED" },
+        { no: 1, name: "SENTIMENT_UP", localName: "UP" },
+        { no: 2, name: "SENTIMENT_DOWN", localName: "DOWN" },
+        { no: 3, name: "SENTIMENT_RETRACTED", localName: "RETRACTED" },
+      ],
+    });
+  }
+  if (!enums.has("aiserver.v1.ReportAgentFeedbackRequest.Source")) {
+    enums.set("aiserver.v1.ReportAgentFeedbackRequest.Source", {
+      typeName: "aiserver.v1.ReportAgentFeedbackRequest.Source",
+      values: [
+        { no: 0, name: "SOURCE_UNSPECIFIED", localName: "UNSPECIFIED" },
+        { no: 1, name: "SOURCE_IDE", localName: "IDE" },
+        { no: 2, name: "SOURCE_GLASS", localName: "GLASS" },
+        { no: 3, name: "SOURCE_SAND", localName: "SAND" },
+      ],
+    });
+  }
+  if (!enums.has("aiserver.v1.ReportAgentFeedbackRequest.Variant")) {
+    enums.set("aiserver.v1.ReportAgentFeedbackRequest.Variant", {
+      typeName: "aiserver.v1.ReportAgentFeedbackRequest.Variant",
+      values: [
+        { no: 0, name: "VARIANT_UNSPECIFIED", localName: "UNSPECIFIED" },
+        { no: 1, name: "VARIANT_PROMINENT", localName: "PROMINENT" },
+        { no: 2, name: "VARIANT_INLINE", localName: "INLINE" },
+      ],
+    });
+  }
   if (!messages.has("aiserver.v1.ReportAgentFeedbackRequest")) {
     messages.set("aiserver.v1.ReportAgentFeedbackRequest", {
       typeName: "aiserver.v1.ReportAgentFeedbackRequest",
       fields: [
-        { no: 1, name: "agent_id", kind: "scalar", T: 9, opt: true },
-        { no: 2, name: "entry_id", kind: "scalar", T: 9, opt: true },
-        { no: 3, name: "request_id", kind: "scalar", T: 9, opt: true },
-        { no: 4, name: "rating", kind: "scalar", T: 5, opt: true },
-        { no: 5, name: "comment", kind: "scalar", T: 9, opt: true },
+        { no: 1, name: "request_id", kind: "scalar", T: 9 },
+        { no: 2, name: "sentiment", kind: "enum", T: "aiserver.v1.ReportAgentFeedbackRequest.Sentiment" },
+        { no: 3, name: "categories", kind: "scalar", T: 9, repeated: true },
+        { no: 4, name: "comment", kind: "scalar", T: 9, opt: true },
+        { no: 5, name: "canonical_model_name", kind: "scalar", T: 9, opt: true },
+        { no: 6, name: "source", kind: "enum", T: "aiserver.v1.ReportAgentFeedbackRequest.Source", opt: true },
+        { no: 7, name: "variant", kind: "enum", T: "aiserver.v1.ReportAgentFeedbackRequest.Variant", opt: true },
       ],
     });
   }

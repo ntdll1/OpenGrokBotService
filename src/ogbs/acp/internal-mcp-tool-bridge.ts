@@ -796,12 +796,22 @@ export function normalizeToolOutputToMcpResult(rawOutput: unknown): McpCallToolR
 // Standard Grok Bot & `:1337` Remote Sandbox Turn-Toolset Adapter Factory
 // ============================================================================
 
+export interface OgbsSendMessageImageRef {
+  url: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+}
+
 export interface OgbsSendMessageEvent {
   type: "text" | "attachment" | "card" | string;
   content: string;
   url?: string;
   attachments?: string[];
+  images?: OgbsSendMessageImageRef[];
   alt?: string;
+  width?: number;
+  height?: number;
   replyTo?: string;
   channel?: string;
   to?: string;
@@ -923,9 +933,31 @@ export function createStandardOgbsTurnTools(
         items: { type: "string" },
         description: "Optional sandbox file paths or file:/// URIs to attach.",
       },
+      images: {
+        type: "array",
+        items: {
+          type: "object",
+          properties: {
+            url: { type: "string" },
+            alt: { type: "string" },
+            width: { type: "integer" },
+            height: { type: "integer" },
+          },
+          required: ["url"],
+        },
+        description: "Optional inline images (e.g. desktop CUA .webp/.png screenshots) with dimensions.",
+      },
       alt: {
         type: "string",
         description: "Optional accessibility description for media/attachments.",
+      },
+      width: {
+        type: "integer",
+        description: "Optional image width in pixels.",
+      },
+      height: {
+        type: "integer",
+        description: "Optional image height in pixels.",
       },
       reply_to: {
         type: "string",
@@ -974,6 +1006,35 @@ export function createStandardOgbsTurnTools(
       }
     }
     const attachments = collectedAttachments.length > 0 ? collectedAttachments : undefined;
+    const collectedImages: OgbsSendMessageImageRef[] = [];
+    if (Array.isArray(rawArgs.images)) {
+      for (const item of rawArgs.images) {
+        if (typeof item === "string" && item.trim().length > 0) {
+          collectedImages.push({ url: item.trim() });
+        } else if (item && typeof item === "object" && typeof (item as any).url === "string" && (item as any).url.trim().length > 0) {
+          const rec = item as Record<string, unknown>;
+          collectedImages.push({
+            url: String(rec.url).trim(),
+            ...(typeof rec.alt === "string" && rec.alt.trim().length > 0 ? { alt: rec.alt.trim() } : {}),
+            ...(typeof rec.width === "number" && Number.isFinite(rec.width) && rec.width > 0
+              ? { width: Math.trunc(rec.width) }
+              : {}),
+            ...(typeof rec.height === "number" && Number.isFinite(rec.height) && rec.height > 0
+              ? { height: Math.trunc(rec.height) }
+              : {}),
+          });
+        }
+      }
+    }
+    const images = collectedImages.length > 0 ? collectedImages : undefined;
+    const explicitWidth =
+      typeof rawArgs.width === "number" && Number.isFinite(rawArgs.width) && rawArgs.width > 0
+        ? Math.trunc(rawArgs.width)
+        : undefined;
+    const explicitHeight =
+      typeof rawArgs.height === "number" && Number.isFinite(rawArgs.height) && rawArgs.height > 0
+        ? Math.trunc(rawArgs.height)
+        : undefined;
     const replyTo =
       typeof rawArgs.reply_to === "string" && rawArgs.reply_to.trim().length > 0
         ? rawArgs.reply_to.trim()
@@ -987,9 +1048,12 @@ export function createStandardOgbsTurnTools(
         ? { url: rawArgs.url.trim() }
         : {}),
       ...(attachments ? { attachments } : {}),
+      ...(images ? { images } : {}),
       ...(typeof rawArgs.alt === "string" && rawArgs.alt.trim().length > 0
         ? { alt: rawArgs.alt.trim() }
         : {}),
+      ...(explicitWidth !== undefined ? { width: explicitWidth } : {}),
+      ...(explicitHeight !== undefined ? { height: explicitHeight } : {}),
       ...(replyTo ? { replyTo } : {}),
       ...(typeof rawArgs.channel === "string" && rawArgs.channel.trim().length > 0
         ? { channel: rawArgs.channel.trim() }

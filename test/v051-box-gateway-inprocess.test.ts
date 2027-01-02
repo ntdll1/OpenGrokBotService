@@ -754,7 +754,7 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
       "SSE :echo comment frame delivery",
     );
 
-    // --- Route 4/9: `POST /api/getForeverBoxStatus` (before ensure -> ready primary VNC URL, zero Unreachable!) ---
+    // --- Route 4/9: `POST /api/getForeverBoxStatus` (before ensure -> 1:1 official `absent` / `Asleep`, `vncUrl: null`) ---
     const preEnsureStatusRes = await fetch(`${gatewayUrl}/api/getForeverBoxStatus`, {
       method: "POST",
       headers: gwHeaders,
@@ -765,19 +765,21 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
     const preEnsureStatus = (await preEnsureStatusRes.json()) as {
       agentId: string;
       state: string;
-      vncUrl: string;
-      windows: Array<{ windowIndex: number; vncUrl: string }>;
+      vncUrl: string | null;
+      windows?: Array<{ windowIndex: number; vncUrl: string }>;
       handoff: null;
       imageUpdateAvailable: boolean;
+      hostVersion: string;
+      hostUpdateAvailable: boolean;
     };
     assert.equal(preEnsureStatus.agentId, primaryAgentId);
-    assert.equal(preEnsureStatus.state, "running");
-    assert.ok(
-      preEnsureStatus.vncUrl.startsWith(`${baseUrl}/box-vnc/${WORKER_ID}/vnc.html?`),
-      `Expected same-origin primary VNC URL, got ${preEnsureStatus.vncUrl}`,
-    );
-    assert.ok(preEnsureStatus.vncUrl.includes("network_token="));
+    assert.equal(preEnsureStatus.state, "absent");
+    assert.equal(preEnsureStatus.vncUrl, null);
+    assert.equal(preEnsureStatus.windows, undefined);
     assert.equal(preEnsureStatus.handoff, null);
+    assert.equal(preEnsureStatus.imageUpdateAvailable, false);
+    assert.equal(preEnsureStatus.hostVersion, "1893b61");
+    assert.equal(preEnsureStatus.hostUpdateAvailable, false);
 
     // Also verify `{ args: { id } }` envelope compatibility on `getForeverBoxStatus`
     const wrappedArgsStatusRes = await fetch(`${gatewayUrl}/api/getForeverBoxStatus`, {
@@ -786,7 +788,7 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
       body: JSON.stringify({ args: { id: primaryAgentId } }),
     });
     assert.equal(wrappedArgsStatusRes.status, 200);
-    assert.equal(((await wrappedArgsStatusRes.json()) as any).state, "running");
+    assert.equal(((await wrappedArgsStatusRes.json()) as any).state, "absent");
 
     // --- Route 5/9: `POST /api/ensureForeverBox` (allocates fork display >= 2 via control-plane SharedDesktopSandBox) ---
     const ensureBoxRes = await fetch(`${gatewayUrl}/api/ensureForeverBox`, {
@@ -800,9 +802,17 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
       state: string;
       vncUrl: string;
       windows: Array<{ windowIndex: number; vncUrl: string }>;
+      imageUpdateAvailable: boolean;
+      handoff: null;
+      hostVersion: string;
+      hostUpdateAvailable: boolean;
     };
     assert.equal(ensuredStatus.agentId, primaryAgentId);
     assert.equal(ensuredStatus.state, "running");
+    assert.equal(ensuredStatus.imageUpdateAvailable, false);
+    assert.equal(ensuredStatus.handoff, null);
+    assert.equal(ensuredStatus.hostVersion, "1893b61");
+    assert.equal(ensuredStatus.hostUpdateAvailable, false);
     const assignedWin = service.routingSandBox!.getAgentWindowIndex(primaryAgentId);
     assert.ok(
       typeof assignedWin === "number" && assignedWin >= 2,
@@ -812,9 +822,12 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
       ensuredStatus.vncUrl.startsWith(`${baseUrl}/box-fork-vnc/${WORKER_ID}/vnc.html?`),
       `Expected fork VNC URL for display :${assignedWin}, got ${ensuredStatus.vncUrl}`,
     );
-    assert.ok(
-      ensuredStatus.windows.some((w) => w.windowIndex === 1 && w.vncUrl.includes(`/box-vnc/${WORKER_ID}/vnc.html`)),
+    assert.equal(
+      ensuredStatus.windows.some((w) => w.windowIndex === 1),
+      false,
+      "Forked agent windows array must never leak shared primary windowIndex: 1",
     );
+    assert.equal(ensuredStatus.windows.length, 1);
     assert.ok(
       ensuredStatus.windows.some(
         (w) =>
@@ -823,6 +836,17 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
           decodeURIComponent(w.vncUrl).includes(`token=${assignedWin}`),
       ),
     );
+
+    const postEnsureStatusRes = await fetch(`${gatewayUrl}/api/getForeverBoxStatus`, {
+      method: "POST",
+      headers: gwHeaders,
+      body: JSON.stringify({ id: primaryAgentId }),
+    });
+    assert.equal(postEnsureStatusRes.status, 200);
+    const postEnsureStatus = (await postEnsureStatusRes.json()) as typeof ensuredStatus;
+    assert.equal(postEnsureStatus.state, "running");
+    assert.equal(postEnsureStatus.vncUrl, ensuredStatus.vncUrl);
+    assert.deepEqual(postEnsureStatus.windows, ensuredStatus.windows);
 
     // Live SSE `forever-box` event must also carry rewritten same-origin VNC URLs
     await waitFor(

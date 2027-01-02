@@ -2215,6 +2215,18 @@ interface CachedWorkerBoxEntry {
   sharedBox: InstanceType<typeof SharedDesktopSandBox<RemoteWorkerSandBox>>;
 }
 
+export type RoutingAgentWindowLifecycleEvent =
+  | {
+      readonly kind: "ready";
+      readonly agentId: string;
+      readonly windowIndex: number;
+      readonly connection: ReadyBoxConnection;
+    }
+  | {
+      readonly kind: "released";
+      readonly agentId: string;
+    };
+
 /**
  * Multi-tenant `SandBox` router implementing `IRoutingWorkerSandBox` and `IRemoteFileBox`.
  * Resolves `agentId -> WorkerEndpoint` via `WorkerPoolRegistry.resolveWorkerForAgent(agentId)`
@@ -2224,11 +2236,23 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
   public readonly pool: WorkerPoolRegistry;
   private readonly options: RoutingWorkerSandBoxOptions;
   private readonly workerBoxes = new Map<string, CachedWorkerBoxEntry>();
+  private readonly windowLifecycleListeners = new Set<
+    (event: RoutingAgentWindowLifecycleEvent) => void
+  >();
   private closed = false;
 
   constructor(pool: WorkerPoolRegistry, options?: RoutingWorkerSandBoxOptions) {
     this.pool = pool;
     this.options = options ?? {};
+  }
+
+  public subscribeWindowLifecycle(
+    listener: (event: RoutingAgentWindowLifecycleEvent) => void,
+  ): () => void {
+    this.windowLifecycleListeners.add(listener);
+    return () => {
+      this.windowLifecycleListeners.delete(listener);
+    };
   }
 
   public resolveWorkerForAgent(agentId: string): WorkerEndpoint | undefined {
@@ -2379,7 +2403,24 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
 
   public async ensureReady(ctx: SandContext, agentId: string): Promise<ReadyBoxConnection> {
     const effectiveCtx = ensureSandContext(ctx, "routingEnsureReady");
-    return await this.forAgent(agentId).ensureReady(effectiveCtx, agentId);
+    const prevWin = this.getAgentWindowIndex(agentId);
+    const connection = await this.forAgent(agentId).ensureReady(effectiveCtx, agentId);
+    const nextWin = this.getAgentWindowIndex(agentId);
+    if (typeof nextWin === "number" && nextWin >= FIRST_FORK_WINDOW_INDEX && nextWin !== prevWin) {
+      for (const listener of this.windowLifecycleListeners) {
+        try {
+          listener({
+            kind: "ready",
+            agentId,
+            windowIndex: nextWin,
+            connection,
+          });
+        } catch {
+          // Ignore subscriber exception
+        }
+      }
+    }
+    return connection;
   }
 
   public async runState(ctx: SandContext, agentId: string): Promise<SandBoxRunStateLabel> {
@@ -2434,6 +2475,16 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
       return;
     }
     await entry.sharedBox.releaseWindow(ensureSandContext(ctx, "routingReleaseWindow"), agentId);
+    await (entry.sharedBox as any).awaitPersistedAssignments?.();
+    if (this.getAgentWindowIndex(agentId) === undefined) {
+      for (const listener of this.windowLifecycleListeners) {
+        try {
+          listener({ kind: "released", agentId });
+        } catch {
+          // Ignore subscriber exception
+        }
+      }
+    }
   }
 
   public async uploadFile(
@@ -2730,6 +2781,33 @@ export function createOpenForeverBoxService(
     });
 
   const hostBox = new HostBox(routingSandBox);
+  let disposed = false;
+
+  const unsubscribeWindowLifecycle = routingSandBox.subscribeWindowLifecycle((ev) => {
+    queueMicrotask(() => {
+      if (disposed) {
+        return;
+      }
+      const hb = hostBox as any;
+      if (ev.kind === "ready") {
+        if (!hb.vncUrls?.has?.(ev.agentId)) {
+          hb.recordConnection?.(ev.agentId, ev.connection);
+          const running = hb.runningStatus?.(ev.agentId, ev.connection.vncUrl);
+          if (running) {
+            hb.notify?.(running);
+          }
+        }
+      } else if (ev.kind === "released") {
+        if (hb.vncUrls?.has?.(ev.agentId)) {
+          hb.vncUrls?.delete?.(ev.agentId);
+          hb.forkVncUrls?.delete?.(ev.agentId);
+          hb.connectionEpochs?.delete?.(ev.agentId);
+          hb.notify?.({ agentId: ev.agentId, state: "absent", vncUrl: null });
+          hb.lastReported?.delete?.(ev.agentId);
+        }
+      }
+    });
+  });
 
   const lifecycleClient = {
     fetchImageUpdateAvailable: async (signal?: AbortSignal) =>
@@ -2825,8 +2903,6 @@ export function createOpenForeverBoxService(
     observePressure() {},
   };
 
-  let disposed = false;
-
   return {
     pool,
     routingSandBox,
@@ -2865,6 +2941,7 @@ export function createOpenForeverBoxService(
         return;
       }
       disposed = true;
+      unsubscribeWindowLifecycle();
       service.dispose();
       await routingSandBox.close();
     },

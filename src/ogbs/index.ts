@@ -473,6 +473,7 @@ export async function bootOpenGrokBotService(
     boxProxy = new BoxVncGatewayProxy(runtimeConfig, {
       workerPool,
       auth,
+      host,
     });
     httpServer = new HttpEdgeServer({
       config: runtimeConfig,
@@ -551,7 +552,7 @@ export async function shutdownService(service: RunningOpenGrokBotService): Promi
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const running = await bootOpenGrokBotService();
   console.log(
-    `[OpenGrokBotService] v0.5.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
+    `[OpenGrokBotService] v0.5.1 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
   );
 
   const onSignal = async (sig: string) => {

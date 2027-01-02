@@ -717,7 +717,7 @@ describe("M5-T3B: OpenGrokBotService v0.5.0 Out-of-the-Box Full-System E2E & Rea
   it("1. serves v0.5.0 /healthz, PKCE auth, Multi-Bot @mention Group Room relay, Emoji Reactions & Feedback Voting out of the box", async () => {
     assert.ok(service);
 
-    // 1A. Verify /healthz reports version "0.5.0"
+    // 1A. Verify /healthz reports version "0.5.1"
     const healthRes = await fetch(`${baseUrl}/healthz`);
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as {
@@ -727,7 +727,7 @@ describe("M5-T3B: OpenGrokBotService v0.5.0 Out-of-the-Box Full-System E2E & Rea
     };
     assert.equal(healthJson.ok, true);
     assert.equal(healthJson.service, "open-grokbot-service");
-    assert.equal(healthJson.version, "0.5.0");
+    assert.equal(healthJson.version, "0.5.1");
 
     // 1B. Create 3 Specialist Member Bots + Multi-Bot Room (explicit cool avatarColor palette names so composite room avatar & header have 0 red/amber pixels)
     const archRes = await callConnectJson(

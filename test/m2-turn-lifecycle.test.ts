@@ -662,7 +662,7 @@ describe("M2-T2: GrokBotServiceAdapter Turn Lifecycle, Idempotency, Token Stream
   });
 
   it("1. enforces (agentId, messageId) idempotency, clientNonce echo, non-blocking SendGrokBotUserMessage dispatch, and GetGrokBotSendStatus", async () => {
-    // Verify EnsureGrokBotDefaultMainAgent & SetGrokBotMainAgent do NOT auto-pin into pinnedAgentIds
+    // Verify EnsureGrokBotDefaultMainAgent pins ONLY the initial default Main Bot, while SetGrokBotMainAgent does NOT auto-pin subsequent bots
     const ensureMainRes = await callConnectJson(
       baseUrl,
       "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
@@ -670,6 +670,8 @@ describe("M2-T2: GrokBotServiceAdapter Turn Lifecycle, Idempotency, Token Stream
       token,
     );
     assert.equal(ensureMainRes.status, 200);
+    const defaultMainId = String(ensureMainRes.data.agentId ?? "");
+    assert.ok(defaultMainId.length > 0);
     const createRes = await callConnectJson(
       baseUrl,
       "aiserver.v1.GrokBotService/CreateGrokBotTemporalAgent",
@@ -679,6 +681,14 @@ describe("M2-T2: GrokBotServiceAdapter Turn Lifecycle, Idempotency, Token Stream
     assert.equal(createRes.status, 200);
     const agentId = String(createRes.data.agent.agentId);
     assert.ok(agentId.length > 0);
+
+    const preSetRt = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      token,
+    );
+    assert.deepEqual(preSetRt.data.settings?.pinnedAgents?.agentIds ?? [], [defaultMainId]);
 
     const setMainRes = await callConnectJson(
       baseUrl,
@@ -690,7 +700,7 @@ describe("M2-T2: GrokBotServiceAdapter Turn Lifecycle, Idempotency, Token Stream
     assert.deepEqual(
       setMainRes.data.settings?.pinnedAgents?.agentIds ?? [],
       [],
-      "SetGrokBotMainAgent & EnsureGrokBotDefaultMainAgent must leave pinnedAgentIds empty unless explicitly set via UpdateGrokBotUserRuntimeSettings",
+      "SetGrokBotMainAgent switching away from auto-seeded placeholder Main Bot must not leave stale auto-pin or auto-pin the new bot",
     );
 
     const watch = await openWatchTranscriptsStream(baseUrl, token, {

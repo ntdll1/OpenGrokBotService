@@ -1294,7 +1294,7 @@ function buildOfflineStubDeclarations(
     resolveHostBundleIdentityVersion: async (fallback?: string) => fallback ?? "e4c9fc7",
     startSharedUpdateWatch: (_opts?: unknown) => {},
     activateAfterHostIdentityReady: () => {},
-    getVersionState: () => ({ hostVersion: "e4c9fc7", hostUpdateAvailable: false }),
+    getVersionState: () => ({ hostVersion: "1893b61", hostUpdateAvailable: false }),
     prepareForUpgrade: async () => ({ ready: true }),
     updateHostNow: async () => ({ ok: false, reason: "offline" }),
     readAppliedUpgradeOperation: async () => null,
@@ -1728,7 +1728,7 @@ export async function bootOpenSandHost(
   const internalMcpBridge =
     options?.internalMcpBridge ??
     new InternalMcpToolBridge({
-      serverVersion: "0.5.0",
+      serverVersion: "0.5.1",
       ...options?.internalMcpBridgeOptions,
     });
   if (!internalMcpBridge.getSteerDrainHandler()) {

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -41,6 +42,153 @@ import {
   type OgbsUpdateStateEvent,
   type SandboxAdapterTarget,
 } from "./internal-mcp-tool-bridge.ts";
+
+const IMAGE_FILE_EXT_RE = /\.(?:webp|png|jpe?g|gif)$/i;
+const DEFAULT_CUA_SCREENSHOT_DIMENSIONS = { width: 1920, height: 1200 } as const;
+
+export function parseImageDimensionsFromBytes(
+  rawBytes: Uint8Array,
+): { width: number; height: number } | undefined {
+  const buf = Buffer.isBuffer(rawBytes)
+    ? rawBytes
+    : Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR chunk
+  if (
+    buf.length >= 24 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { width, height };
+    }
+  }
+
+  // WebP: RIFF....WEBP (VP8 / VP8L / VP8X)
+  if (
+    buf.length >= 30 &&
+    buf.toString("ascii", 0, 4) === "RIFF" &&
+    buf.toString("ascii", 8, 12) === "WEBP"
+  ) {
+    const chunkTag = buf.toString("ascii", 12, 16);
+    if (chunkTag === "VP8 " && buf[23] === 0x9d && buf[24] === 0x01 && buf[25] === 0x2a) {
+      const width = buf.readUInt16LE(26) & 0x3fff;
+      const height = buf.readUInt16LE(28) & 0x3fff;
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+    } else if (chunkTag === "VP8L" && buf[20] === 0x2f) {
+      const bits = buf.readUInt32LE(21);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+    } else if (chunkTag === "VP8X") {
+      const width = (buf[24]! | (buf[25]! << 8) | (buf[26]! << 16)) + 1;
+      const height = (buf[27]! | (buf[28]! << 8) | (buf[29]! << 16)) + 1;
+      if (width > 0 && height > 0) {
+        return { width, height };
+      }
+    }
+  }
+
+  // GIF: GIF87a / GIF89a
+  if (
+    buf.length >= 10 &&
+    (buf.toString("ascii", 0, 6) === "GIF87a" || buf.toString("ascii", 0, 6) === "GIF89a")
+  ) {
+    const width = buf.readUInt16LE(6);
+    const height = buf.readUInt16LE(8);
+    if (width > 0 && height > 0) {
+      return { width, height };
+    }
+  }
+
+  // JPEG: FF D8 ... SOFn
+  if (buf.length >= 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let offset = 2;
+    while (offset + 8 < buf.length) {
+      if (buf[offset] !== 0xff) {
+        offset += 1;
+        continue;
+      }
+      while (offset < buf.length && buf[offset] === 0xff) {
+        offset += 1;
+      }
+      if (offset >= buf.length) break;
+      const marker = buf[offset]!;
+      offset += 1;
+      if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+        continue;
+      }
+      if (marker === 0xd9 || marker === 0xda) {
+        break;
+      }
+      if (offset + 2 > buf.length) break;
+      const segLen = buf.readUInt16BE(offset);
+      if (segLen < 2) break;
+      const isSof =
+        (marker >= 0xc0 && marker <= 0xc3) ||
+        (marker >= 0xc5 && marker <= 0xc7) ||
+        (marker >= 0xc9 && marker <= 0xcb) ||
+        (marker >= 0xcd && marker <= 0xcf);
+      if (isSof && offset + 7 <= buf.length) {
+        const height = buf.readUInt16BE(offset + 3);
+        const width = buf.readUInt16BE(offset + 5);
+        if (width > 0 && height > 0) {
+          return { width, height };
+        }
+      }
+      offset += segLen;
+    }
+  }
+
+  return undefined;
+}
+
+function tryReadLocalImageDimensions(
+  candidates: readonly (string | undefined)[],
+): { width: number; height: number } | undefined {
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== "string") continue;
+    let localPath = raw;
+    if (raw.startsWith("file://")) {
+      try {
+        localPath = fileURLToPath(raw);
+      } catch {
+        continue;
+      }
+    } else if (!path.isAbsolute(raw)) {
+      continue;
+    }
+    try {
+      if (!fs.existsSync(localPath)) continue;
+      const fd = fs.openSync(localPath, "r");
+      try {
+        const header = Buffer.alloc(65_536);
+        const bytesRead = fs.readSync(fd, header, 0, header.length, 0);
+        if (bytesRead > 0) {
+          const parsed = parseImageDimensionsFromBytes(header.subarray(0, bytesRead));
+          if (parsed) return parsed;
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch {
+      // Ignore unreadable candidate path
+    }
+  }
+  return undefined;
+}
 
 const localRequire = createRequire(import.meta.url);
 const portedCore = localRequire("../../ported/e4c9fc7-core.cjs") as typeof PortedCoreNamespace;
@@ -1181,11 +1329,109 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
         const resolvedChannel =
           event.channel ?? (event.to && !deliverTo ? event.to : undefined);
 
+        const ingestor =
+          this.attachmentIngestorRef ??
+          (typeof this.hooks.ingestAttachment === "function"
+            ? (this.hooks.ingestAttachment as (src: string) => Promise<string>)
+            : undefined);
+
+        const ingestAndResolveMediaUrl = async (
+          rawMediaRef: string,
+        ): Promise<{ resolvedUrl: string; sourcePath: string; fileName: string }> => {
+          const trimmed = rawMediaRef.trim();
+          const isExternalHttpUrl =
+            trimmed.startsWith("http://") || trimmed.startsWith("https://");
+          if (isExternalHttpUrl) {
+            let fileName = "";
+            try {
+              fileName = path.posix.basename(new URL(trimmed).pathname);
+            } catch {
+              fileName = path.basename(trimmed);
+            }
+            return { resolvedUrl: trimmed, sourcePath: trimmed, fileName };
+          }
+          let sourcePath = trimmed;
+          if (trimmed.startsWith("file://")) {
+            try {
+              sourcePath = fileURLToPath(trimmed);
+            } catch {
+              sourcePath = trimmed.replace(/^file:\/\//i, "");
+            }
+          }
+          const fileName = path.posix.basename(sourcePath.replace(/\\/g, "/"));
+          let resolvedUrl = trimmed;
+          if (ingestor) {
+            try {
+              const ingested = await ingestor(sourcePath);
+              if (
+                ingested.startsWith("file://") ||
+                ingested.startsWith("http://") ||
+                ingested.startsWith("https://")
+              ) {
+                resolvedUrl = ingested;
+              } else if (path.isAbsolute(ingested)) {
+                resolvedUrl = pathToFileURL(ingested).href;
+              } else {
+                resolvedUrl = ingested;
+              }
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              throw new Error(`Could not save attachment "${trimmed}": ${detail}`);
+            }
+          } else if (path.isAbsolute(sourcePath)) {
+            resolvedUrl = pathToFileURL(sourcePath).href;
+          }
+          return { resolvedUrl, sourcePath, fileName };
+        };
+
+        let resolvedInlineImages:
+          | Array<{ url: string; alt?: string; width: number; height: number }>
+          | undefined;
+        if (event.images && event.images.length > 0) {
+          resolvedInlineImages = [];
+          for (const img of event.images) {
+            if (!img?.url || !img.url.trim()) continue;
+            const { resolvedUrl, sourcePath } = await ingestAndResolveMediaUrl(img.url);
+            const explicitDims =
+              typeof img.width === "number" &&
+              img.width > 0 &&
+              typeof img.height === "number" &&
+              img.height > 0
+                ? { width: Math.trunc(img.width), height: Math.trunc(img.height) }
+                : typeof event.width === "number" &&
+                    event.width > 0 &&
+                    typeof event.height === "number" &&
+                    event.height > 0
+                  ? { width: Math.trunc(event.width), height: Math.trunc(event.height) }
+                  : undefined;
+            const dims =
+              explicitDims ??
+              tryReadLocalImageDimensions([resolvedUrl, sourcePath]) ??
+              DEFAULT_CUA_SCREENSHOT_DIMENSIONS;
+            const effectiveAlt = img.alt ?? event.alt;
+            resolvedInlineImages.push({
+              url: resolvedUrl,
+              ...(effectiveAlt ? { alt: effectiveAlt } : {}),
+              width: dims.width,
+              height: dims.height,
+            });
+          }
+          if (resolvedInlineImages.length === 0) {
+            resolvedInlineImages = undefined;
+          }
+        }
+
         // Check group / transport rate limit (`GROUP_MAX_MESSAGES_PER_TURN`) if applicable
-        if (textBody.trim().length > 0 || (!event.attachments || event.attachments.length === 0)) {
+        if (
+          textBody.trim().length > 0 ||
+          resolvedInlineImages !== undefined ||
+          !event.attachments ||
+          event.attachments.length === 0
+        ) {
           const candidateMsg: Record<string, unknown> = {
             type: "text",
             content: textBody,
+            ...(resolvedInlineImages ? { images: resolvedInlineImages } : {}),
             ...(event.replyTo ? { reply_to: event.replyTo } : {}),
             ...(resolvedChannel ? { channel: resolvedChannel } : {}),
           };
@@ -1207,7 +1453,7 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
             };
           }
 
-          if (textBody.trim().length > 0) {
+          if (textBody.trim().length > 0 || resolvedInlineImages !== undefined) {
             this.emitTransportUpdate({
               type: "send-message",
               timestampMs: event.timestampMs,
@@ -1229,67 +1475,33 @@ export class AcpSandRunner extends BaseSandRunnerAdapter {
         }
 
         if (event.attachments && event.attachments.length > 0) {
-          const ingestor =
-            this.attachmentIngestorRef ??
-            (typeof this.hooks.ingestAttachment === "function"
-              ? (this.hooks.ingestAttachment as (src: string) => Promise<string>)
-              : undefined);
           for (const rawAttPath of event.attachments) {
             if (!rawAttPath || !rawAttPath.trim()) {
               continue;
             }
-            const trimmedAtt = rawAttPath.trim();
-            const isExternalHttpUrl =
-              trimmedAtt.startsWith("http://") || trimmedAtt.startsWith("https://");
-
-            let resolvedUrl = trimmedAtt;
-            let fileName = "";
-
-            if (isExternalHttpUrl) {
-              try {
-                fileName = path.posix.basename(new URL(trimmedAtt).pathname);
-              } catch {
-                fileName = path.basename(trimmedAtt);
-              }
-            } else {
-              let sourcePath = trimmedAtt;
-              if (trimmedAtt.startsWith("file://")) {
-                try {
-                  sourcePath = fileURLToPath(trimmedAtt);
-                } catch {
-                  sourcePath = trimmedAtt.replace(/^file:\/\//i, "");
-                }
-              }
-              fileName = path.posix.basename(sourcePath.replace(/\\/g, "/"));
-
-              if (ingestor) {
-                try {
-                  const ingested = await ingestor(sourcePath);
-                  if (
-                    ingested.startsWith("file://") ||
-                    ingested.startsWith("http://") ||
-                    ingested.startsWith("https://")
-                  ) {
-                    resolvedUrl = ingested;
-                  } else if (path.isAbsolute(ingested)) {
-                    resolvedUrl = pathToFileURL(ingested).href;
-                  } else {
-                    resolvedUrl = ingested;
-                  }
-                } catch (err) {
-                  const detail = err instanceof Error ? err.message : String(err);
-                  throw new Error(`Could not save attachment "${trimmedAtt}": ${detail}`);
-                }
-              } else if (path.isAbsolute(sourcePath)) {
-                resolvedUrl = pathToFileURL(sourcePath).href;
-              }
-            }
+            const { resolvedUrl, sourcePath, fileName } = await ingestAndResolveMediaUrl(
+              rawAttPath,
+            );
+            const isImageAtt = IMAGE_FILE_EXT_RE.test(fileName || resolvedUrl);
+            const explicitDims =
+              typeof event.width === "number" &&
+              event.width > 0 &&
+              typeof event.height === "number" &&
+              event.height > 0
+                ? { width: Math.trunc(event.width), height: Math.trunc(event.height) }
+                : undefined;
+            const attDims = isImageAtt
+              ? explicitDims ??
+                tryReadLocalImageDimensions([resolvedUrl, sourcePath]) ??
+                DEFAULT_CUA_SCREENSHOT_DIMENSIONS
+              : undefined;
 
             const attMsg: Record<string, unknown> = {
               type: "attachment",
               url: resolvedUrl,
               ...(fileName ? { file_name: fileName } : {}),
               ...(event.alt ? { alt: event.alt } : {}),
+              ...(attDims ? { width: attDims.width, height: attDims.height } : {}),
               ...(event.replyTo ? { reply_to: event.replyTo } : {}),
               ...(resolvedChannel ? { channel: resolvedChannel } : {}),
             };

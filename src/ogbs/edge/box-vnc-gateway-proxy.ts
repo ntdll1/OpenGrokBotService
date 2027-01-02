@@ -708,20 +708,22 @@ function rewriteAuthoritativeForeverBoxStatus(input: {
     diskPressureLevel,
   } = input;
 
-  if (
-    isPlainRecord(rawStatus?.pull) &&
-    typeof rawStatus.pull.percent === "number" &&
-    Number.isFinite(rawStatus.pull.percent) &&
-    rawStatus?.state !== "running"
-  ) {
-    return {
-      agentId,
-      state: "absent",
-      vncUrl: null,
-      pull: { percent: rawStatus.pull.percent },
-      handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
-    };
-  }
+  const rawHostVersion =
+    typeof versionState?.hostVersion === "string" && versionState.hostVersion.length > 0
+      ? versionState.hostVersion
+      : typeof rawStatus?.hostVersion === "string" && rawStatus.hostVersion.length > 0
+        ? rawStatus.hostVersion
+        : "1893b61";
+  const resolvedHostVersion = rawHostVersion === "e4c9fc7" ? "1893b61" : rawHostVersion;
+  const resolvedHostUpdateAvailable =
+    typeof versionState?.hostUpdateAvailable === "boolean"
+      ? versionState.hostUpdateAvailable
+      : typeof rawStatus?.hostUpdateAvailable === "boolean"
+        ? rawStatus.hostUpdateAvailable
+        : false;
+  const resolvedImageUpdateAvailable =
+    typeof rawStatus?.imageUpdateAvailable === "boolean" ? rawStatus.imageUpdateAvailable : false;
+  const resolvedHandoff = normalizeHandoffInfo(handoff ?? rawStatus?.handoff);
 
   if (rawStatus?.vncDisabled === true) {
     return {
@@ -731,64 +733,84 @@ function rewriteAuthoritativeForeverBoxStatus(input: {
       vncDisabled: true,
       ...(rawStatus.vncDisabledByTeam === true ? { vncDisabledByTeam: true } : {}),
       ...(rawStatus.isTeamHosted === true ? { isTeamHosted: true } : {}),
-      handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
+      imageUpdateAvailable: resolvedImageUpdateAvailable,
+      handoff: resolvedHandoff,
+      hostVersion: resolvedHostVersion,
+      hostUpdateAvailable: resolvedHostUpdateAvailable,
     };
   }
 
-  const primaryVncUrl = buildPrimaryVncUrl(publicBaseUrl, worker.workerId, networkToken);
-  const windowUrls = new Map<number, string>([[1, primaryVncUrl]]);
+  const hasAssignedForkWindow =
+    typeof assignedWindowIndex === "number" &&
+    Number.isInteger(assignedWindowIndex) &&
+    assignedWindowIndex >= 2 &&
+    assignedWindowIndex <= 999;
 
-  if (Array.isArray(rawStatus?.windows)) {
+  const forkWindowUrls = new Map<number, string>();
+
+  if (rawStatus?.state === "running" && Array.isArray(rawStatus.windows)) {
     for (const entry of rawStatus.windows) {
       if (!isPlainRecord(entry) || typeof entry.windowIndex !== "number") {
         continue;
       }
       const winIdx = entry.windowIndex;
-      if (!Number.isInteger(winIdx) || winIdx < 1 || winIdx > 999) {
+      if (!Number.isInteger(winIdx) || winIdx < 2 || winIdx > 999) {
         continue;
       }
-      if (winIdx === 1) {
-        windowUrls.set(1, primaryVncUrl);
-      } else {
-        windowUrls.set(
-          winIdx,
-          buildForkWindowVncUrl(publicBaseUrl, worker.workerId, winIdx, networkToken),
-        );
-      }
+      forkWindowUrls.set(
+        winIdx,
+        buildForkWindowVncUrl(publicBaseUrl, worker.workerId, winIdx, networkToken),
+      );
     }
   }
 
-  const parsedRawWinIdx = parseWindowIndexFromRawVncUrl(rawStatus?.vncUrl, worker);
+  const parsedRawWinIdx =
+    rawStatus?.state === "running"
+      ? parseWindowIndexFromRawVncUrl(rawStatus.vncUrl, worker)
+      : undefined;
   if (parsedRawWinIdx !== undefined && parsedRawWinIdx >= 2) {
-    windowUrls.set(
+    forkWindowUrls.set(
       parsedRawWinIdx,
       buildForkWindowVncUrl(publicBaseUrl, worker.workerId, parsedRawWinIdx, networkToken),
     );
   }
 
-  if (
-    typeof assignedWindowIndex === "number" &&
-    Number.isInteger(assignedWindowIndex) &&
-    assignedWindowIndex >= 2 &&
-    assignedWindowIndex <= 999
-  ) {
-    windowUrls.set(
+  if (hasAssignedForkWindow) {
+    forkWindowUrls.set(
       assignedWindowIndex,
       buildForkWindowVncUrl(publicBaseUrl, worker.workerId, assignedWindowIndex, networkToken),
     );
   }
 
-  const effectiveWindowIndex =
-    typeof assignedWindowIndex === "number" &&
-    Number.isInteger(assignedWindowIndex) &&
-    assignedWindowIndex >= 2
-      ? assignedWindowIndex
-      : parsedRawWinIdx !== undefined && parsedRawWinIdx >= 2
-        ? parsedRawWinIdx
-        : 1;
+  const hasPullProgress =
+    isPlainRecord(rawStatus?.pull) &&
+    typeof rawStatus.pull.percent === "number" &&
+    Number.isFinite(rawStatus.pull.percent) &&
+    rawStatus?.state !== "running";
 
-  const activeVncUrl = windowUrls.get(effectiveWindowIndex) ?? primaryVncUrl;
-  const windows = [...windowUrls.entries()]
+  if (forkWindowUrls.size === 0 || hasPullProgress) {
+    return {
+      agentId,
+      state: "absent",
+      vncUrl: null,
+      ...(hasPullProgress ? { pull: { percent: (rawStatus!.pull as any).percent } } : {}),
+      imageUpdateAvailable: resolvedImageUpdateAvailable,
+      handoff: resolvedHandoff,
+      hostVersion: resolvedHostVersion,
+      hostUpdateAvailable: resolvedHostUpdateAvailable,
+    };
+  }
+
+  const effectiveWindowIndex = hasAssignedForkWindow
+    ? assignedWindowIndex
+    : parsedRawWinIdx !== undefined && parsedRawWinIdx >= 2
+      ? parsedRawWinIdx
+      : [...forkWindowUrls.keys()].sort((a, b) => a - b)[0]!;
+
+  const activeVncUrl =
+    forkWindowUrls.get(effectiveWindowIndex) ??
+    buildForkWindowVncUrl(publicBaseUrl, worker.workerId, effectiveWindowIndex, networkToken);
+  const windows = [...forkWindowUrls.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([windowIndex, vncUrl]) => ({ windowIndex, vncUrl }));
 
@@ -797,24 +819,11 @@ function rewriteAuthoritativeForeverBoxStatus(input: {
     state: "running",
     vncUrl: activeVncUrl,
     windows,
-    handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
-    imageUpdateAvailable:
-      typeof rawStatus?.imageUpdateAvailable === "boolean" || rawStatus?.imageUpdateAvailable === null
-        ? rawStatus.imageUpdateAvailable
-        : false,
+    imageUpdateAvailable: resolvedImageUpdateAvailable,
+    handoff: resolvedHandoff,
+    hostVersion: resolvedHostVersion,
+    hostUpdateAvailable: resolvedHostUpdateAvailable,
   };
-
-  if (typeof versionState?.hostVersion === "string" && versionState.hostVersion.length > 0) {
-    out.hostVersion = versionState.hostVersion;
-  } else if (typeof rawStatus?.hostVersion === "string" && rawStatus.hostVersion.length > 0) {
-    out.hostVersion = rawStatus.hostVersion;
-  }
-
-  if (typeof versionState?.hostUpdateAvailable === "boolean") {
-    out.hostUpdateAvailable = versionState.hostUpdateAvailable;
-  } else if (typeof rawStatus?.hostUpdateAvailable === "boolean") {
-    out.hostUpdateAvailable = rawStatus.hostUpdateAvailable;
-  }
 
   const effectiveDiskPressure =
     diskPressureLevel ??
@@ -1598,22 +1607,41 @@ export function createOpenSandHostGatewayBackend(
       await assertWorkerReachable(ctx);
 
       const pool = resolvePool();
-      if (pool && pool.getBoundUserForAgent(args.id) === String(ctx.userId)) {
-        try {
-          pool.assignWorkerForUser(ctx.userId, args.id);
-        } catch {
-          // Keep existing validated worker lease
+      if (pool) {
+        const boundOwner = pool.getBoundUserForAgent(args.id);
+        if (boundOwner === undefined || boundOwner === String(ctx.userId)) {
+          try {
+            pool.assignWorkerForUser(ctx.userId, args.id);
+          } catch {
+            // Keep existing validated worker lease
+          }
         }
       }
 
       const meta = readVersionAndHandoffMeta(args.id);
       let rawStatus: Record<string, unknown> | undefined;
-      if (typeof meta.foreverBoxApi?.ensure === "function") {
-        try {
+      const runEnsure = async () => {
+        if (typeof meta.foreverBoxApi?.ensure === "function") {
           const res = await meta.foreverBoxApi.ensure({ id: args.id });
           if (isPlainRecord(res)) {
             rawStatus = res;
           }
+        } else if (typeof meta.foreverBoxApi?.routingSandBox?.ensureReady === "function") {
+          const conn = await meta.foreverBoxApi.routingSandBox.ensureReady(
+            undefined as any,
+            args.id,
+          );
+          if (isPlainRecord(conn)) {
+            rawStatus = { state: "running", vncUrl: conn.vncUrl };
+          }
+        }
+      };
+      if (
+        typeof meta.foreverBoxApi?.ensure === "function" ||
+        typeof meta.foreverBoxApi?.routingSandBox?.ensureReady === "function"
+      ) {
+        try {
+          await runEnsure();
         } catch (err) {
           probeCache.delete(ctx.worker.workerId);
           const stillReachable = await probeWorkerReachable(ctx.worker);
@@ -3478,7 +3506,7 @@ export class HttpEdgeServer {
       const body = JSON.stringify({
         ok: true,
         service: "open-grokbot-service",
-        version: "0.5.0",
+        version: "0.5.1",
         sandboxEnabled: this.config.sandboxEnabled,
       });
       res.writeHead(200, {

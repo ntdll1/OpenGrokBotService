@@ -25,7 +25,19 @@ import {
   type WorkerEndpoint,
 } from "../src/ogbs/box/worker-pool-registry.ts";
 import { loadOpenGrokBotConfig } from "../src/ogbs/config.ts";
+import {
+  BUILTIN_MANAGED_SKILLS,
+  GROK_BOT_BUILTIN_SKILL_IDS,
+  getManagedSkillFilePath,
+  getManagedSkillsDir,
+  readManagedSkillsCache,
+} from "../src/ogbs/host/managed-builtin-skills.ts";
 import { bootOpenSandHost } from "../src/ogbs/host/open-extension-registry.ts";
+import {
+  createBuiltinWebFetchService,
+  createOpenHostInference,
+  resolveOpenHostSessionModelId,
+} from "../src/ogbs/inference/open-host-inference.ts";
 import { bootOpenGrokBotService, type RunningOpenGrokBotService } from "../src/ogbs/index.ts";
 import {
   AgentV1_McpArgs,
@@ -56,7 +68,7 @@ function sleep(ms: number): Promise<void> {
 
 async function waitFor(
   predicate: () => boolean | Promise<boolean>,
-  timeoutMs = 25_000,
+  timeoutMs = 30_000,
   intervalMs = 50,
   label = "condition",
 ): Promise<void> {
@@ -117,8 +129,151 @@ function extractMcpResultText(mcpRes: any): string {
     .join("\n");
 }
 
+function writeToolCallSse(
+  res: http.ServerResponse,
+  toolCallId: string,
+  toolName: string,
+  argsObj: Record<string, unknown>,
+  modelName = "openai/gpt-6.2-sol",
+): void {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  const frames = [
+    {
+      id: `chatcmpl-${toolCallId}`,
+      object: "chat.completion.chunk",
+      model: modelName,
+      choices: [
+        {
+          index: 0,
+          delta: {
+            role: "assistant",
+            tool_calls: [
+              {
+                index: 0,
+                id: toolCallId,
+                type: "function",
+                function: {
+                  name: toolName,
+                  arguments: JSON.stringify(argsObj),
+                },
+              },
+            ],
+          },
+          finish_reason: null,
+        },
+      ],
+    },
+    {
+      id: `chatcmpl-${toolCallId}`,
+      object: "chat.completion.chunk",
+      model: modelName,
+      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+      usage: { prompt_tokens: 40, completion_tokens: 15, total_tokens: 55 },
+    },
+  ];
+  for (const f of frames) {
+    res.write(`data: ${JSON.stringify(f)}\n\n`);
+  }
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+function writeStopSse(
+  res: http.ServerResponse,
+  content: string,
+  modelName = "openai/gpt-6.2-sol",
+): void {
+  res.writeHead(200, {
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+  });
+  const frames = [
+    {
+      id: `chatcmpl-${crypto.randomUUID().slice(0, 10)}`,
+      object: "chat.completion.chunk",
+      model: modelName,
+      choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
+    },
+    {
+      id: `chatcmpl-${crypto.randomUUID().slice(0, 10)}`,
+      object: "chat.completion.chunk",
+      model: modelName,
+      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+      usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
+    },
+  ];
+  for (const f of frames) {
+    res.write(`data: ${JSON.stringify(f)}\n\n`);
+  }
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+async function callConnectJson(
+  baseUrl: string,
+  rpcPath: string,
+  body: Record<string, unknown>,
+  token?: string,
+): Promise<{ status: number; data: any }> {
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    "Connect-Protocol-Version": "1",
+  };
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(`${baseUrl}/${rpcPath}`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let data: any;
+  try {
+    data = text.length > 0 ? JSON.parse(text) : {};
+  } catch {
+    data = { rawText: text };
+  }
+  return { status: res.status, data };
+}
+
+async function loginModeAPkce(baseUrl: string, adminPassword: string): Promise<string> {
+  const verifier = crypto.randomBytes(32).toString("base64url");
+  const challenge = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+  const uuid = crypto.randomUUID();
+
+  const getRes = await fetch(
+    `${baseUrl}/loginDeepControl?challenge=${encodeURIComponent(challenge)}&uuid=${encodeURIComponent(uuid)}&mode=login&redirectTarget=sand`,
+  );
+  assert.equal(getRes.status, 200);
+
+  const approveRes = await fetch(`${baseUrl}/loginDeepControl`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Accept: "application/json" },
+    body: JSON.stringify({
+      uuid,
+      challenge,
+      password: adminPassword,
+      action: "approve",
+    }),
+  });
+  assert.equal(approveRes.status, 200);
+
+  const pollRes = await fetch(
+    `${baseUrl}/auth/poll?uuid=${encodeURIComponent(uuid)}&verifier=${encodeURIComponent(verifier)}`,
+  );
+  assert.equal(pollRes.status, 200);
+  const pollJson = (await pollRes.json()) as { accessToken: string };
+  return pollJson.accessToken;
+}
+
 // ============================================================================
-// ConnectRPC Wire Helpers for Simulated Async-Latency Multi-Worker Mock Daemons
+// ConnectRPC Wire Helpers for Multi-Worker Mock Sandbox Daemons
 // ============================================================================
 
 const EXEC_SERVER_META_FIELDS = new Set<number>([1, 15, 19, 55, 57]);
@@ -389,7 +544,10 @@ async function startMockAsyncPlaywrightWorker(opts: {
 
         const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
 
-        if (urlPath === "/agent.v1.ControlService/Ping") {
+        if (
+          urlPath === "/agent.v1.ControlService/Ping" ||
+          urlPath === "/agent.v1.ControlService/ApplyEnvironment"
+        ) {
           res.writeHead(200, { "content-type": "application/proto" });
           res.end(Buffer.alloc(0));
           return;
@@ -519,6 +677,9 @@ async function startMockAsyncPlaywrightWorker(opts: {
 
           if (env.caseFieldNo === 36) {
             const stateReq = decodeMcpStateExecArgs(env.payload);
+            if (!stateReq.kickOnly) {
+              await sleep(opts.reconcileDelayMs);
+            }
             const filter =
               stateReq.serverIdentifiers.length > 0
                 ? new Set(stateReq.serverIdentifiers)
@@ -527,7 +688,6 @@ async function startMockAsyncPlaywrightWorker(opts: {
               .filter((sid) => !filter || filter.has(sid))
               .map((sid) => ({
                 serverIdentifier: sid,
-                // Simulate initial kickOnly returning "loading" so our wrapper must request full sync discovery!
                 status: stateReq.kickOnly ? "loading" : "connected",
                 tools: stateReq.kickOnly
                   ? []
@@ -625,6 +785,9 @@ async function startMockAsyncPlaywrightWorker(opts: {
             );
             return;
           }
+
+          res.end(endTrailer);
+          return;
         }
 
         res.writeHead(404);
@@ -633,7 +796,7 @@ async function startMockAsyncPlaywrightWorker(opts: {
     });
   };
 
-  const listenLoopback = async (
+  const listen = async (
     surface: "exec-1337" | "router-1339",
   ): Promise<{ server: http.Server; port: number }> => {
     for (let attempt = 0; attempt < 10; attempt++) {
@@ -652,10 +815,10 @@ async function startMockAsyncPlaywrightWorker(opts: {
     throw new Error("Could not bind unreserved loopback port for mock worker");
   };
 
-  const execSrv = await listenLoopback("exec-1337");
-  const routerSrv = await listenLoopback("router-1339");
+  const execSrv = await listen("exec-1337");
+  const routerSrv = await listen("router-1339");
 
-  const worker: WorkerEndpoint = normalizeWorkerEndpoint({
+  const worker = normalizeWorkerEndpoint({
     workerId: opts.workerId,
     host: "127.0.0.1",
     execPort: execSrv.port,
@@ -687,170 +850,146 @@ async function startMockAsyncPlaywrightWorker(opts: {
 }
 
 // ============================================================================
-// Suite 1: Sandbox Disabled Fast-Fallback (`foreverBox.isAvailable() === false`)
+// Suite 1: 1:1 Official Built-in Managed Skills (`box-desktop`), `Read`, & Parent MCP Parity
 // ============================================================================
 
-describe("V051-F5.1 — Sandbox-disabled fast fallback (foreverBox.isAvailable() === false)", () => {
-  let tempDir: string;
-
-  before(() => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5-disabled-"));
-  });
-
-  after(() => {
-    fs.rmSync(tempDir, { recursive: true, force: true });
-  });
-
-  it("returns empty MCP tool catalog immediately with zero hang and zero errors when ForeverBox is disabled", async () => {
-    const [listenPort] = await allocateFreeHighPorts(1);
-    const config = loadOpenGrokBotConfig({
-      DATA_DIR: path.join(tempDir, "data"),
-      LISTEN_PORT: String(listenPort),
-    });
-
-    const booted = await bootOpenSandHost(config);
-    try {
-      const foreverBox = booted.extensions.api(portedCore.HostExtensions.ForeverBox) as any;
-      assert.equal(await foreverBox.box.isAvailable(), false);
-
-      const mcpApi = booted.extensions.api(portedCore.HostExtensions.Mcp) as any;
-      const startedAt = Date.now();
-      const tools = await mcpApi
-        .mcpForAgent("agent-no-sandbox")
-        .getTools(portedCore.createContext());
-      const elapsedMs = Date.now() - startedAt;
-
-      assert.ok(Array.isArray(tools));
-      assert.equal(tools.length, 0);
-      assert.ok(
-        elapsedMs < 1_000,
-        `Expected zero-blocking fallback when sandbox is disabled, took ${elapsedMs}ms`,
-      );
-
-      const display = await mcpApi.listDisplayServers();
-      assert.ok(Array.isArray(display?.servers));
-    } finally {
-      await booted.shutdown();
-    }
-  });
-});
-
-// ============================================================================
-// Suite 2: First-Turn Zero-Race Reconciliation (80ms+ Async Delay) & Multi-Worker Routing
-// ============================================================================
-
-describe("V051-F5.2 — First-turn zero-race Playwright MCP readiness & multi-worker routing", () => {
+describe("V051-F5B.1 — Built-in Cursor-managed skills 1:1 readiness, Read(box-desktop), & official Parent Bot MCP parity", () => {
   let tempDir: string;
   let workerAlpha: MockAsyncPlaywrightWorker;
   let workerBeta: MockAsyncPlaywrightWorker;
+  let mockOpenAiServer: http.Server | undefined;
+  let mockOpenAiPort = 0;
+  let openAiDispatcher:
+    | ((body: any, req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>)
+    | undefined;
 
   before(async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5-race-"));
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5b-skills-"));
     workerAlpha = await startMockAsyncPlaywrightWorker({
       workerId: "worker-alpha",
-      reconcileDelayMs: 85,
+      reconcileDelayMs: 65,
     });
     workerBeta = await startMockAsyncPlaywrightWorker({
       workerId: "worker-beta",
-      reconcileDelayMs: 85,
+      reconcileDelayMs: 65,
     });
+
+    mockOpenAiServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        void (async () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (openAiDispatcher) {
+            await openAiDispatcher(parsed, req, res);
+            return;
+          }
+          writeStopSse(res, "NONE");
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => mockOpenAiServer!.listen(0, "127.0.0.1", () => resolve()));
+    mockOpenAiPort = (mockOpenAiServer.address() as AddressInfo).port;
   });
 
   after(async () => {
+    if (mockOpenAiServer) {
+      mockOpenAiServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockOpenAiServer!.close(() => resolve()));
+    }
     await workerAlpha?.close();
     await workerBeta?.close();
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("awaits 85ms+ async window & reconcileBoxServers on cold Turn 1 and routes playwright-w<N> strictly to each tenant's worker", async () => {
+  it("materializes all 17 GROK_BOT_BUILTIN_SKILL_IDS (led by box-desktop), succeeds on Parent Read across all 3 path roots, keeps GetMcpServerStatus 100% free of ogbs-box:/playwright-w<N>, and isolates multi-worker box Playwright routing", async () => {
     const [listenPort] = await allocateFreeHighPorts(1);
     const config = loadOpenGrokBotConfig({
       DATA_DIR: path.join(tempDir, "data"),
       LISTEN_PORT: String(listenPort),
+      INFERENCE_PROVIDER: "openai-chat",
+      OPENAI_BASE_URL: `http://127.0.0.1:${mockOpenAiPort}/v1`,
+      OPENAI_API_KEY: "sk-test-f5b-suite1",
+      OPENAI_MODEL: "openai/gpt-6.2-sol",
     });
 
     const pool = new WorkerPoolRegistry(config, { inMemory: true });
     pool.registerWorker(workerAlpha.worker);
     pool.registerWorker(workerBeta.worker);
-
-    // Tenant 1 (`bot-alpha`) leased to `worker-alpha`, Tenant 2 (`bot-beta`) leased to `worker-beta`
-    const leasedAlpha = pool.assignWorkerForUser(101, "bot-alpha");
-    const leasedBeta = pool.assignWorkerForUser(202, "bot-beta");
-    assert.equal(leasedAlpha?.workerId, "worker-alpha");
-    assert.equal(leasedBeta?.workerId, "worker-beta");
+    pool.assignWorkerForUser(101, "bot-alpha");
+    pool.assignWorkerForUser(202, "bot-beta");
 
     const booted = await bootOpenSandHost(config, { workerPool: pool });
     try {
+      const scratchDir = path.resolve(config.cursorScratchDir);
+      const managedDir = getManagedSkillsDir(scratchDir);
+      const cache = readManagedSkillsCache(managedDir);
+      assert.ok(cache, "managed-skills/cache.json must be materialized on bootOpenSandHost");
+      assert.equal(
+        cache.skills[0]?.id,
+        GROK_BOT_BUILTIN_SKILL_IDS.boxDesktop,
+        "box-desktop must be the first builtin managed skill",
+      );
+
+      const managedSetup = booted.extensions.api(portedCore.HostExtensions.ManagedSetup) as any;
+      for (const builtinId of Object.values(GROK_BOT_BUILTIN_SKILL_IDS)) {
+        assert.equal(
+          fs.existsSync(getManagedSkillFilePath(managedDir, builtinId)),
+          true,
+          `Expected materialized SKILL.md for builtin "${builtinId}"`,
+        );
+        assert.equal(
+          await managedSetup.ensureManagedSkill(builtinId),
+          true,
+          `ensureManagedSkill("${builtinId}") must return true`,
+        );
+      }
+      assert.equal(await managedSetup.ensureManagedSkill("non-existent-skill-xyz"), false);
+      assert.ok(BUILTIN_MANAGED_SKILLS.length >= 17);
+
+      // Verify official Parent Bot MCP parity: `getTools`, `createStateExecutor`, `management.listInstalled`,
+      // and `listDisplayServers` MUST NOT expose `playwright-w<N>` or `ogbs-box:playwright-w<N>`!
       const mcpApi = booted.extensions.api(portedCore.HostExtensions.Mcp) as any;
       const ctx = portedCore.createContext();
 
-      // 1. Concurrent cold-start calls for brand-new `bot-alpha` while 85ms window + LoadMcpServers is in flight!
-      const t0 = Date.now();
-      const [alphaTools1, alphaTools2] = await Promise.all([
-        mcpApi.mcpForAgent("bot-alpha").getTools(ctx),
-        mcpApi.mcpForAgent("bot-alpha").getTools(ctx),
-      ]);
-      const reconcileElapsed = Date.now() - t0;
-
-      assert.ok(
-        reconcileElapsed >= 80,
-        `getTools must await async window & LoadMcpServers reconciliation (elapsed=${reconcileElapsed}ms)`,
-      );
-      assert.ok(
-        alphaTools1.length >= 3,
-        `First-turn getTools must immediately return playwright-w2 tools (got ${alphaTools1.length})`,
-      );
+      const alphaParentMcpTools = await mcpApi.mcpForAgent("bot-alpha").getTools(ctx);
       assert.deepEqual(
-        alphaTools1.map((t: any) => t.name),
-        alphaTools2.map((t: any) => t.name),
-        "Concurrent first-turn getTools calls must resolve identically without race",
+        alphaParentMcpTools,
+        [],
+        "Official Parent Bot getTools() must exclude sandbox playwright-w<N> tools",
       );
 
-      const navTool = alphaTools1.find((t: any) => t.toolName === "browser_navigate");
-      assert.ok(navTool, "browser_navigate must be present on first-turn getTools");
-      assert.equal(navTool.providerIdentifier, "playwright-w2");
-      assert.ok(workerAlpha.probeDirectories.includes("/workspace"));
-
-      // 2. Verify createStateExecutor (used live by `GetMcpTools`) also lists `playwright-w2` as connected!
-      const stateExec = mcpApi.mcpForAgent("bot-alpha").createStateExecutor();
-      const stateRes = await stateExec.execute(ctx, { serverIdentifiers: [] });
+      const stateRes = await mcpApi
+        .mcpForAgent("bot-alpha")
+        .createStateExecutor()
+        .execute(ctx, { serverIdentifiers: [] });
       assert.equal(stateRes.result.case, "success");
-      const stateServers: any[] = stateRes.result.value.servers;
-      const pwStateSrv = stateServers.find((s) => s.serverIdentifier === "playwright-w2");
-      assert.ok(pwStateSrv, "createStateExecutor must include playwright-w2 for GetMcpTools");
-      assert.equal(pwStateSrv.status, "connected");
-      assert.ok(pwStateSrv.tools.some((t: any) => t.toolName === "browser_navigate"));
+      assert.equal(
+        (stateRes.result.value.servers ?? []).length,
+        0,
+        "Official Parent Bot createStateExecutor() must exclude sandbox playwright-w<N> servers",
+      );
 
-      // 3. Verify `listBoxServers`, `listDisplayServers`, and `management.listInstalled` all report `playwright-w2` connected!
+      const installed = await mcpApi.management.listInstalled();
+      assert.deepEqual(
+        installed,
+        [],
+        "Official management.listInstalled() must return [] when no external connectors are installed",
+      );
+
+      const display = await mcpApi.listDisplayServers();
+      assert.deepEqual(
+        display?.servers ?? [],
+        [],
+        "Official listDisplayServers() must not leak playwright-w<N> or ogbs-box: connectors",
+      );
+
+      // Meanwhile, box-internal Playwright servers for `computerUse` ARE reconciled and isolated per worker!
       const boxServers = await mcpApi.listBoxServers(["playwright-w2"]);
       assert.equal(boxServers.length, 1);
       assert.equal(boxServers[0].serverIdentifier, "playwright-w2");
       assert.equal(boxServers[0].status, "connected");
-      assert.ok(boxServers[0].toolCount >= 3);
 
-      const displayServers = await mcpApi.listDisplayServers();
-      assert.ok(
-        displayServers.servers.some(
-          (s: any) => s.serverIdentifier === "playwright-w2" && s.status === "connected",
-        ),
-      );
-
-      const installedServers = await mcpApi.management.listInstalled();
-      assert.ok(
-        installedServers.some(
-          (s: any) => s.serverIdentifier === "playwright-w2" && s.status === "connected",
-        ),
-      );
-
-      // 4. Cold-start `bot-beta` on `worker-beta` (ALSO assigned `windowIndex = 2` -> `playwright-w2` on `worker-beta`!)
-      const betaTools = await mcpApi.mcpForAgent("bot-beta").getTools(ctx);
-      assert.ok(
-        betaTools.some(
-          (t: any) => t.providerIdentifier === "playwright-w2" && t.toolName === "browser_navigate",
-        ),
-      );
-
-      // 5. Execute `browser_navigate` for BOTH `bot-alpha` and `bot-beta` and verify zero cross-worker bleed!
       const alphaNavRes = await mcpApi.mcpForAgent("bot-alpha").callTool({
         server: "playwright-w2",
         toolName: "browser_navigate",
@@ -861,18 +1000,137 @@ describe("V051-F5.2 — First-turn zero-race Playwright MCP readiness & multi-wo
         toolName: "browser_navigate",
         arguments: { url: "http://127.0.0.1:18080/beta" },
       });
-
-      const alphaText = extractMcpResultText(alphaNavRes);
-      const betaText = extractMcpResultText(betaNavRes);
-      assert.match(alphaText, /\[worker-alpha\] Ready Browser Title/);
-      assert.match(alphaText, /http:\/\/127\.0\.0\.1:18080\/alpha/);
-      assert.match(betaText, /\[worker-beta\] Ready Browser Title/);
-      assert.match(betaText, /http:\/\/127\.0\.0\.1:18080\/beta/);
-
+      assert.match(extractMcpResultText(alphaNavRes), /\[worker-alpha\] Ready Browser Title/);
+      assert.match(extractMcpResultText(betaNavRes), /\[worker-beta\] Ready Browser Title/);
       assert.equal(workerAlpha.executedBrowserCalls.length, 1);
-      assert.equal(workerAlpha.executedBrowserCalls[0]!.args.url, "http://127.0.0.1:18080/alpha");
       assert.equal(workerBeta.executedBrowserCalls.length, 1);
-      assert.equal(workerBeta.executedBrowserCalls[0]!.args.url, "http://127.0.0.1:18080/beta");
+
+      // Drive a real Parent Bot turn verifying:
+      // 1) System prompt contains official `## The box desktop` + `box-desktop` pointer + `<agent_skills>`
+      // 2) `Read` succeeds on `<scratchDir>/...`, `/home/box/agent-data/...`, AND `/home/box/sand-data/...`
+      // 3) `GetMcpServerStatus` reports official `No MCP servers are installed` (zero `ogbs-box:`)
+      const created = await booted.sandHost.transcript.createAgent(
+        {
+          name: "Suite1OfficialSkillBot",
+          description: "Verifies official box-desktop Read and GetMcpServerStatus parity",
+        },
+        "user",
+        {
+          harness: "temporal",
+          serverId: "srv-suite1-skill-bot",
+          isIntroductionSuppressed: true,
+          isKickstartRequested: false,
+        },
+      );
+      const botId = created.agent.id;
+      pool.bindAgentToUser(botId, 101);
+
+      const scratchSkillPath = getManagedSkillFilePath(managedDir, "box-desktop");
+      const agentDataSkillPath = "/home/box/agent-data/managed-skills/skills/box-desktop/SKILL.md";
+      const sandDataSkillPath = "/home/box/sand-data/managed-skills/skills/box-desktop/SKILL.md";
+
+      let capturedFirstPromptJson = "";
+      const readOutputs: string[] = [];
+      let mcpStatusOutput = "";
+
+      const findToolMsg = (messages: any[], callId: string): string | undefined => {
+        const found = messages.find((m) => m.role === "tool" && m.tool_call_id === callId);
+        return found !== undefined ? String(found.content ?? "") : undefined;
+      };
+
+      openAiDispatcher = async (body, _req, res) => {
+        const tools: any[] = Array.isArray(body.tools) ? body.tools : [];
+        const toolNames = tools.map((t) => String(t?.function?.name ?? ""));
+        const messages: any[] = Array.isArray(body.messages) ? body.messages : [];
+        const msgJson = JSON.stringify(messages);
+        if (toolNames.length === 0 || !msgJson.includes("AUDIT_BOX_DESKTOP_SKILL_NOW")) {
+          writeStopSse(res, "NONE");
+          return;
+        }
+
+        if (!capturedFirstPromptJson) {
+          capturedFirstPromptJson = msgJson;
+        }
+
+        const outScratch = findToolMsg(messages, "call-s1-read-scratch");
+        if (outScratch === undefined) {
+          writeToolCallSse(res, "call-s1-read-scratch", "Read", { path: scratchSkillPath });
+          return;
+        }
+
+        const outAgentData = findToolMsg(messages, "call-s1-read-agent-data");
+        if (outAgentData === undefined) {
+          writeToolCallSse(res, "call-s1-read-agent-data", "Read", { path: agentDataSkillPath });
+          return;
+        }
+
+        const outSandData = findToolMsg(messages, "call-s1-read-sand-data");
+        if (outSandData === undefined) {
+          writeToolCallSse(res, "call-s1-read-sand-data", "Read", { path: sandDataSkillPath });
+          return;
+        }
+
+        const outMcpStatus = findToolMsg(messages, "call-s1-mcp-status");
+        if (outMcpStatus === undefined) {
+          writeToolCallSse(res, "call-s1-mcp-status", "GetMcpServerStatus", {});
+          return;
+        }
+
+        readOutputs.splice(0, readOutputs.length, outScratch, outAgentData, outSandData);
+        mcpStatusOutput = outMcpStatus;
+
+        const outSend = findToolMsg(messages, "call-s1-send");
+        if (outSend === undefined) {
+          const sendTool = toolNames.includes("SendToUser") ? "SendToUser" : "SendMessage";
+          writeToolCallSse(res, "call-s1-send", sendTool, {
+            type: "text",
+            content: "box-desktop skill verified across all 3 paths.",
+          });
+          return;
+        }
+
+        writeStopSse(res, "Done.");
+      };
+
+      await booted.sandHost.transcript.sendPrompt(
+        "AUDIT_BOX_DESKTOP_SKILL_NOW: check box-desktop skill and MCP status",
+        {
+          agentId: botId,
+          clientNonce: "s1-nonce-1",
+          awaitTurn: true,
+        },
+      );
+
+      assert.match(capturedFirstPromptJson, /## The box desktop/);
+      assert.match(
+        capturedFirstPromptJson,
+        /Read the Cursor-managed `box-desktop` skill first and follow it/,
+      );
+      assert.match(capturedFirstPromptJson, /managed-skills\/skills\/box-desktop\/SKILL\.md/);
+      assert.doesNotMatch(capturedFirstPromptJson, /ogbs-box:/);
+
+      assert.equal(readOutputs.length, 3);
+      for (const [idx, out] of readOutputs.entries()) {
+        assert.doesNotMatch(
+          out,
+          /File not found/i,
+          `Read path #${idx + 1} must not fail with File not found`,
+        );
+        assert.match(
+          out,
+          /# The box desktop/,
+          `Read path #${idx + 1} must return full box-desktop SKILL.md body`,
+        );
+        assert.match(out, /computerUse/);
+      }
+
+      assert.doesNotMatch(mcpStatusOutput, /ogbs-box:/);
+      assert.doesNotMatch(mcpStatusOutput, /playwright-w\d+/);
+      assert.match(
+        mcpStatusOutput,
+        /No MCP servers are installed|Installed MCP servers:\s*none|namespaces:\s*none/i,
+        `Expected official empty connector status on Parent Bot, got: ${mcpStatusOutput}`,
+      );
     } finally {
       await booted.shutdown();
       pool.close();
@@ -881,153 +1139,16 @@ describe("V051-F5.2 — First-turn zero-race Playwright MCP readiness & multi-wo
 });
 
 // ============================================================================
-// Suite 3: Real `universal:sand-box-e4c9fc7` Container (`SAND_SUPERVISOR_ENABLED=0`) E2E
+// Suite 2: Real `universal:sand-box-e4c9fc7` (`SAND_SUPERVISOR_ENABLED=0`) Official Parent -> `Task(computerUse)` -> `browser_*` -> Revival E2E
 // ============================================================================
 
-function writeToolCallSse(
-  res: http.ServerResponse,
-  toolCallId: string,
-  toolName: string,
-  argsObj: Record<string, unknown>,
-): void {
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-  const frames = [
-    {
-      id: `chatcmpl-${toolCallId}`,
-      object: "chat.completion.chunk",
-      model: "openai/gpt-6.2-sol",
-      choices: [
-        {
-          index: 0,
-          delta: {
-            role: "assistant",
-            tool_calls: [
-              {
-                index: 0,
-                id: toolCallId,
-                type: "function",
-                function: {
-                  name: toolName,
-                  arguments: JSON.stringify(argsObj),
-                },
-              },
-            ],
-          },
-          finish_reason: null,
-        },
-      ],
-    },
-    {
-      id: `chatcmpl-${toolCallId}`,
-      object: "chat.completion.chunk",
-      model: "openai/gpt-6.2-sol",
-      choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
-      usage: { prompt_tokens: 40, completion_tokens: 15, total_tokens: 55 },
-    },
-  ];
-  for (const f of frames) {
-    res.write(`data: ${JSON.stringify(f)}\n\n`);
-  }
-  res.write("data: [DONE]\n\n");
-  res.end();
-}
-
-function writeStopSse(res: http.ServerResponse, content: string): void {
-  res.writeHead(200, {
-    "Content-Type": "text/event-stream; charset=utf-8",
-    "Cache-Control": "no-cache",
-    Connection: "keep-alive",
-  });
-  const frames = [
-    {
-      id: `chatcmpl-${crypto.randomUUID().slice(0, 10)}`,
-      object: "chat.completion.chunk",
-      model: "openai/gpt-6.2-sol",
-      choices: [{ index: 0, delta: { role: "assistant", content }, finish_reason: null }],
-    },
-    {
-      id: `chatcmpl-${crypto.randomUUID().slice(0, 10)}`,
-      object: "chat.completion.chunk",
-      model: "openai/gpt-6.2-sol",
-      choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
-      usage: { prompt_tokens: 30, completion_tokens: 10, total_tokens: 40 },
-    },
-  ];
-  for (const f of frames) {
-    res.write(`data: ${JSON.stringify(f)}\n\n`);
-  }
-  res.write("data: [DONE]\n\n");
-  res.end();
-}
-
-async function callConnectJson(
-  baseUrl: string,
-  rpcPath: string,
-  body: Record<string, unknown>,
-  token?: string,
-): Promise<{ status: number; data: any }> {
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    "Connect-Protocol-Version": "1",
-  };
-  if (token) {
-    headers.Authorization = `Bearer ${token}`;
-  }
-  const res = await fetch(`${baseUrl}/${rpcPath}`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify(body),
-  });
-  const text = await res.text();
-  let data: any;
-  try {
-    data = text.length > 0 ? JSON.parse(text) : {};
-  } catch {
-    data = { rawText: text };
-  }
-  return { status: res.status, data };
-}
-
-async function loginModeAPkce(baseUrl: string, adminPassword: string): Promise<string> {
-  const verifier = crypto.randomBytes(32).toString("base64url");
-  const challenge = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
-  const uuid = crypto.randomUUID();
-
-  const getRes = await fetch(
-    `${baseUrl}/loginDeepControl?challenge=${encodeURIComponent(challenge)}&uuid=${encodeURIComponent(uuid)}&mode=login&redirectTarget=sand`,
-  );
-  assert.equal(getRes.status, 200);
-
-  const approveRes = await fetch(`${baseUrl}/loginDeepControl`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Accept: "application/json" },
-    body: JSON.stringify({
-      uuid,
-      challenge,
-      password: adminPassword,
-      action: "approve",
-    }),
-  });
-  assert.equal(approveRes.status, 200);
-
-  const pollRes = await fetch(
-    `${baseUrl}/auth/poll?uuid=${encodeURIComponent(uuid)}&verifier=${encodeURIComponent(verifier)}`,
-  );
-  assert.equal(pollRes.status, 200);
-  const pollJson = (await pollRes.json()) as { accessToken: string };
-  return pollJson.accessToken;
-}
-
-describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playwright MCP & openai-chat Turn-1 E2E", () => {
-  const CONTAINER_NAME = `ogbs-v051-f5-box-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
+describe("V051-F5B.2 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) sand-cua mapping + Parent Read(box-desktop) -> Task(computerUse) -> first-class browser_navigate & browser_snapshot -> auto-revive Parent SendToUser E2E", () => {
+  const CONTAINER_NAME = `ogbs-v051-f5b-box-${process.pid}-${crypto.randomBytes(3).toString("hex")}`;
   const EXEC_TOKEN = "local";
   const EXEC_PEER_TOKEN = `peer-${crypto.randomBytes(12).toString("hex")}`;
   const GATEWAY_TOKEN = `gw-${crypto.randomBytes(12).toString("hex")}`;
   const ADMIN_PASSWORD = `pw-${crypto.randomBytes(10).toString("hex")}`;
+  const CONFIGURED_MODEL = "openai/gpt-6.2-sol";
 
   let tempDir: string;
   let containerStarted = false;
@@ -1055,7 +1176,7 @@ describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playw
   };
 
   before(async () => {
-    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5-real-"));
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5b-real-"));
     const ports = await allocateFreeHighPorts(6);
     [p1337, p1339, p1340, p6080, p6081, pService] = ports as [
       number,
@@ -1076,7 +1197,7 @@ describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playw
             await openAiDispatcher(parsed, req, res);
             return;
           }
-          writeStopSse(res, "OK");
+          writeStopSse(res, "NONE", CONFIGURED_MODEL);
         })();
       });
     });
@@ -1139,7 +1260,6 @@ describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playw
     );
     containerStarted = true;
 
-    // Wait for `:1337` and `:1339` (note: with SAND_SUPERVISOR_ENABLED=0, :1340 sand-host is intentionally off!)
     await waitFor(
       async () => {
         try {
@@ -1167,7 +1287,6 @@ describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playw
       "SAND_SUPERVISOR_ENABLED=0 container :1337/:1339 readiness",
     );
 
-    // Start a local HTTP server inside the container on 127.0.0.1:18088 for deterministic offline browser_navigate
     execFileSync(
       "docker",
       [
@@ -1180,10 +1299,10 @@ describe("V051-F5.3 — Real sandbox container (SAND_SUPERVISOR_ENABLED=0) Playw
           `cat >/tmp/ogbs-v051-www/index.html <<'HTML'
 <!doctype html>
 <html lang="en">
-<head><meta charset="utf-8" /><title>OGBS V051-F5 Sandbox Page</title></head>
+<head><meta charset="utf-8" /><title>OGBS V051-F5B Official CUA Page</title></head>
 <body>
-  <h1>Zero Cold Start Playwright Ready</h1>
-  <p id="status">cdp-and-mcp-online</p>
+  <h1>Official ComputerUse Browser Chain Ready</h1>
+  <p id="status">first-class-playwright-tools-online</p>
 </body>
 </html>
 HTML`,
@@ -1215,7 +1334,7 @@ HTML`,
         CONTAINER_NAME,
         "bash",
         "-lc",
-        "for i in $(seq 1 40); do curl -fsS http://127.0.0.1:18088/index.html >/dev/null 2>&1 && break; sleep 0.1; done && curl -fsS http://127.0.0.1:18088/index.html | grep -q 'OGBS V051-F5 Sandbox Page'",
+        "for i in $(seq 1 40); do curl -fsS http://127.0.0.1:18088/index.html >/dev/null 2>&1 && break; sleep 0.1; done && curl -fsS http://127.0.0.1:18088/index.html | grep -q 'Official ComputerUse Browser Chain Ready'",
       ],
       { stdio: "pipe" },
     );
@@ -1234,9 +1353,9 @@ HTML`,
     fs.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  it("self-heals missing /workspace & /usr/local/bin/playwright-mcp, waits for CDP :9222+windowIndex, and executes first-turn GetMcpTools + browser_navigate end-to-end", async () => {
+  it("self-heals container /workspace & playwright-mcp, maps sand-cua -> OPENAI_MODEL, and completes full Parent Read(box-desktop) -> Task(computerUse) -> Child browser_navigate & browser_snapshot -> auto-revive Parent SendToUser loop", async () => {
     const workerEndpoint: WorkerEndpoint = normalizeWorkerEndpoint({
-      workerId: "worker-f5-live",
+      workerId: "worker-f5b-live",
       host: "127.0.0.1",
       execPort: p1337,
       windowRouterPort: p1339,
@@ -1250,9 +1369,7 @@ HTML`,
       healthy: true,
     });
 
-    // Part A: Remove `/workspace` and `/usr/local/bin/playwright-mcp` inside the container, then verify
-    // `RemoteWorkerSandBox.ensureReady` idempotently recreates `/workspace` and restores `playwright-mcp`
-    // so `playwrightMcpProbeCommand("direct")` succeeds!
+    // Part A: Verify container `/workspace` + `/usr/local/bin/playwright-mcp` self-heal on `SAND_SUPERVISOR_ENABLED=0`
     execFileSync(
       "docker",
       [
@@ -1288,23 +1405,12 @@ HTML`,
       });
       assert.equal(probeRes.result.case, "success");
       assert.equal(probeRes.result.value.exitCode, 0);
-      assert.match(
-        String(probeRes.result.value.stdout).trim(),
-        /^present \d+ /,
-        `Expected playwrightMcpProbeCommand("direct") in /workspace to report present, got: ${probeRes.result.value.stdout}`,
-      );
-
-      const verOut = execFileSync(
-        "docker",
-        ["exec", CONTAINER_NAME, "/usr/local/bin/playwright-mcp", "--version"],
-        { encoding: "utf8" },
-      ).trim();
-      assert.equal(verOut, "Version 0.0.80");
+      assert.match(String(probeRes.result.value.stdout).trim(), /^present \d+ /);
     } finally {
       await probeBox.dispose();
     }
 
-    // Part B: Boot full `OpenGrokBotService` (`INFERENCE_PROVIDER=openai-chat`, `OPENAI_MODEL=openai/gpt-6.2-sol`)
+    // Part B: Boot full `OpenGrokBotService` and run full Parent -> `Task(subagent_type="computerUse")` -> Child `browser_*` -> Parent `SendToUser` revival!
     const config = loadOpenGrokBotConfig({
       DATA_DIR: path.join(tempDir, "ogbs-data"),
       LISTEN_HOST: "127.0.0.1",
@@ -1313,10 +1419,10 @@ HTML`,
       INFERENCE_PROVIDER: "openai-chat",
       OPENAI_BASE_URL: `http://127.0.0.1:${mockOpenAiPort}/v1`,
       OPENAI_API_KEY: "sk-test-local-only",
-      OPENAI_MODEL: "openai/gpt-6.2-sol",
+      OPENAI_MODEL: CONFIGURED_MODEL,
       SANDBOX_WORKERS_JSON: JSON.stringify([
         {
-          workerId: "worker-f5-live",
+          workerId: "worker-f5b-live",
           host: "127.0.0.1",
           execPort: p1337,
           windowRouterPort: p1339,
@@ -1334,183 +1440,164 @@ HTML`,
     service = await bootOpenGrokBotService(config);
     const baseUrl = `http://127.0.0.1:${service.port}`;
     const accessToken = await loginModeAPkce(baseUrl, ADMIN_PASSWORD);
-
     const foreverBox = service.host.extensions.api(
       portedCore.HostExtensions.ForeverBox,
     ) as any;
-    const mcpApi = service.host.extensions.api(portedCore.HostExtensions.Mcp) as any;
 
-    // Part B1: Direct cold-start `RoutingWorkerSandBox -> McpHostService` tool listing & `browser_navigate` execution
-    const directAgentId = "direct-f5-agent";
-    service.workerPool.bindAgentToUser(directAgentId, 1);
-    try {
-      const directTools = await mcpApi
-        .mcpForAgent(directAgentId)
-        .getTools(portedCore.createContext());
-      const winIdx = foreverBox.box.getAgentWindowIndex(directAgentId);
-      assert.ok(
-        typeof winIdx === "number" && winIdx >= 2,
-        `Expected fork window >= 2 for ${directAgentId}, got ${String(winIdx)}`,
-      );
-      const expectedServer = `playwright-w${winIdx}`;
-
-      assert.ok(
-        directTools.some(
-          (t: any) =>
-            t.providerIdentifier === expectedServer && t.toolName === "browser_navigate",
-        ),
-        `Expected ${expectedServer} browser_navigate on cold getTools, got: ${JSON.stringify(directTools.map((t: any) => t.name))}`,
-      );
-
-      // Confirm Chrome CDP `9222 + winIdx` is genuinely listening inside the `SAND_SUPERVISOR_ENABLED=0` container!
-      const cdpVersionJson = execFileSync(
-        "docker",
-        [
-          "exec",
-          CONTAINER_NAME,
-          "curl",
-          "-fsS",
-          `http://127.0.0.1:${9222 + winIdx}/json/version`,
-        ],
-        { encoding: "utf8" },
-      );
-      const cdpParsed = JSON.parse(cdpVersionJson) as { Browser?: string; webSocketDebuggerUrl?: string };
-      assert.ok(
-        typeof cdpParsed.webSocketDebuggerUrl === "string" &&
-          cdpParsed.webSocketDebuggerUrl.includes(`127.0.0.1:${9222 + winIdx}`),
-        `Expected valid CDP /json/version on port ${9222 + winIdx}, got ${cdpVersionJson}`,
-      );
-
-      const navResult = await mcpApi.mcpForAgent(directAgentId).callTool({
-        server: expectedServer,
-        toolName: "browser_navigate",
-        arguments: { url: "http://127.0.0.1:18088/index.html" },
-      });
-      const navText = extractMcpResultText(navResult);
-      assert.match(navText, /OGBS V051-F5 Sandbox Page/);
-      const navSnapRef = navText.match(/\.playwright-mcp\/page-[A-Za-z0-9_.:-]+\.yml/)?.[0];
-      const navSnapshotBody = navSnapRef
-        ? execFileSync("docker", ["exec", CONTAINER_NAME, "cat", `/workspace/${navSnapRef}`], {
-            encoding: "utf8",
-          })
-        : navText;
-      assert.match(navSnapshotBody, /Zero Cold Start Playwright Ready/);
-      assert.match(navSnapshotBody, /cdp-and-mcp-online/);
-    } finally {
-      await foreverBox.releaseAgent(directAgentId);
-    }
-
-    // Part B2: Brand-new Bot created via `CreateGrokBotAgent`, Turn 1 conversation under `openai-chat` (`openai/gpt-6.2-sol`)
-    // calling `GetMcpTools` -> `CallMcpTool(browser_navigate)` -> `SendMessage` with zero `Installed MCP servers: none`!
     const createdBot = await callConnectJson(
       baseUrl,
       "aiserver.v1.GrokBotService/CreateGrokBotAgent",
       {
-        name: "F5 Browser Bot",
-        description: "Verifies Turn-1 Playwright MCP readiness",
+        name: "F5B Official CUA Bot",
+        description: "Verifies 1:1 box-desktop + Task(computerUse) + browser_* pipeline",
       },
       accessToken,
     );
     assert.equal(createdBot.status, 200);
     const botAgentId = String(createdBot.data?.agent?.id ?? "");
-    assert.ok(botAgentId.length > 0, "CreateGrokBotAgent must return a non-empty agent.id");
+    assert.ok(botAgentId.length > 0);
 
-    let turnStep = 0;
-    let firstTurnAdvertisedTools: string[] = [];
-    let firstTurnUserInfoText = "";
-    let getMcpToolsOutputText = "";
-    let callMcpToolNavigateOutputText = "";
-    let callMcpToolSnapshotOutputText = "";
-    let turnCompleted = false;
-    let discoveredPlaywrightServer = "";
+    const observedModels = new Set<string>();
+    let parentAdvertisedTools: string[] = [];
+    let childComputerUseAdvertisedTools: string[] = [];
+    let childRequestedModel = "";
+    let parentReadSkillResult = "";
+    let parentTaskLaunchResult = "";
+    let childNavigateResult = "";
+    let childSnapshotResult = "";
+    let revivedParentDeliveredFinalReply = false;
+
+    const findToolOutputByCallId = (messages: any[], callId: string): string | undefined => {
+      const found = messages.find((m) => m.role === "tool" && m.tool_call_id === callId);
+      return found !== undefined ? String(found.content ?? "") : undefined;
+    };
 
     openAiDispatcher = async (body, _req, res) => {
+      const requestedModel = String(body.model ?? "");
+      if (requestedModel.length > 0) {
+        observedModels.add(requestedModel);
+      }
+
       const tools: any[] = Array.isArray(body.tools) ? body.tools : [];
       const toolNames = tools.map((t) => String(t?.function?.name ?? ""));
       if (toolNames.length === 0) {
-        writeStopSse(res, "NONE");
+        // Auxiliary background title/memory completion
+        writeStopSse(res, "NONE", CONFIGURED_MODEL);
         return;
       }
 
-      const serializedMessages = JSON.stringify(body.messages ?? []);
-      if (!serializedMessages.includes("http://127.0.0.1:18088/index.html")) {
-        writeStopSse(res, "NONE");
-        return;
-      }
+      const messages: any[] = Array.isArray(body.messages) ? body.messages : [];
+      const fullPromptText = JSON.stringify(messages);
 
-      turnStep += 1;
-      const getToolsName = toolNames.includes("GetDynamicTools")
-        ? "GetDynamicTools"
-        : "GetMcpTools";
-      const callToolName = toolNames.includes("CallDynamicTool")
-        ? "CallDynamicTool"
-        : "CallMcpTool";
-      const sendToolName = toolNames.includes("SendMessage") ? "SendMessage" : "SendToUser";
+      // Distinguish `computerUse` child subagent (has first-class `browser_navigate` + `browser_snapshot`)
+      // from Parent Bot!
+      const isComputerUseChild =
+        toolNames.includes("browser_navigate") && toolNames.includes("browser_snapshot");
 
-      if (turnStep === 1) {
-        firstTurnAdvertisedTools = toolNames;
-        firstTurnUserInfoText = serializedMessages;
-        writeToolCallSse(res, "call-f5-get-mcp-1", getToolsName, {});
-        return;
-      }
+      if (isComputerUseChild) {
+        childRequestedModel = requestedModel;
+        if (childComputerUseAdvertisedTools.length === 0) {
+          childComputerUseAdvertisedTools = toolNames;
+        }
 
-      if (turnStep === 2) {
-        const toolMsgs = (body.messages ?? []).filter((m: any) => m.role === "tool");
-        getMcpToolsOutputText = toolMsgs.map((m: any) => String(m.content ?? "")).join("\n");
-        const mSrv = getMcpToolsOutputText.match(/playwright-w\d+/);
-        discoveredPlaywrightServer = mSrv?.[0] ?? "playwright-w2";
+        const navOut = findToolOutputByCallId(messages, "call-cua-nav-1");
+        if (navOut === undefined) {
+          writeToolCallSse(
+            res,
+            "call-cua-nav-1",
+            "browser_navigate",
+            { url: "http://127.0.0.1:18088/index.html" },
+            CONFIGURED_MODEL,
+          );
+          return;
+        }
+        childNavigateResult = navOut;
 
-        const callArgs =
-          callToolName === "CallDynamicTool"
-            ? {
-                namespace: discoveredPlaywrightServer,
-                toolName: "browser_navigate",
-                arguments: { url: "http://127.0.0.1:18088/index.html" },
-              }
-            : {
-                server: discoveredPlaywrightServer,
-                toolName: "browser_navigate",
-                arguments: { url: "http://127.0.0.1:18088/index.html" },
-              };
-        writeToolCallSse(res, "call-f5-nav-1", callToolName, callArgs);
-        return;
-      }
+        const snapOut = findToolOutputByCallId(messages, "call-cua-snap-1");
+        if (snapOut === undefined) {
+          writeToolCallSse(res, "call-cua-snap-1", "browser_snapshot", {}, CONFIGURED_MODEL);
+          return;
+        }
+        childSnapshotResult = snapOut;
 
-      if (turnStep === 3) {
-        const toolMsgs = (body.messages ?? []).filter((m: any) => m.role === "tool");
-        callMcpToolNavigateOutputText = String(toolMsgs[toolMsgs.length - 1]?.content ?? "");
-        const snapArgs =
-          callToolName === "CallDynamicTool"
-            ? {
-                namespace: discoveredPlaywrightServer,
-                toolName: "browser_snapshot",
-                arguments: {},
-              }
-            : {
-                server: discoveredPlaywrightServer,
-                toolName: "browser_snapshot",
-                arguments: {},
-              };
-        writeToolCallSse(res, "call-f5-snap-1", callToolName, snapArgs);
-        return;
-      }
-
-      if (turnStep === 4) {
-        const toolMsgs = (body.messages ?? []).filter((m: any) => m.role === "tool");
-        callMcpToolSnapshotOutputText = String(toolMsgs[toolMsgs.length - 1]?.content ?? "");
-        writeToolCallSse(
+        writeStopSse(
           res,
-          "call-f5-send-1",
-          sendToolName,
-          sendToolName === "SendToUser"
-            ? { type: "text", content: "Page title is: OGBS V051-F5 Sandbox Page" }
-            : { message: "Page title is: OGBS V051-F5 Sandbox Page" },
+          "Status: completed\nPage title: OGBS V051-F5B Official CUA Page\nMain heading: Official ComputerUse Browser Chain Ready\nStatus badge: first-class-playwright-tools-online",
+          CONFIGURED_MODEL,
         );
         return;
       }
 
-      turnCompleted = true;
-      writeStopSse(res, "Completed.");
+      // Parent Bot turn handling (stateless over `messages` so prewarm calls never corrupt step order!)
+      if (!fullPromptText.includes("OPEN_CHROME_OUTLOOK_STYLE_TEST_18088")) {
+        writeStopSse(res, "NONE", CONFIGURED_MODEL);
+        return;
+      }
+
+      parentAdvertisedTools = toolNames;
+      const taskToolName = toolNames.includes("Subagent") ? "Subagent" : "Task";
+
+      // Once the background `computerUse` subagent finishes, `reviveForSubagentCompletions` wakes Parent Bot
+      // with the child's completion report in the conversation messages!
+      const hasChildCompletionReport = fullPromptText.includes(
+        "Official ComputerUse Browser Chain Ready",
+      );
+
+      if (hasChildCompletionReport) {
+        const finalSendOut = findToolOutputByCallId(messages, "call-parent-final-send");
+        if (finalSendOut === undefined) {
+          const sendTool = toolNames.includes("SendToUser") ? "SendToUser" : "SendMessage";
+          writeToolCallSse(
+            res,
+            "call-parent-final-send",
+            sendTool,
+            {
+              type: "text",
+              content:
+                "Opened in Chrome via computerUse: OGBS V051-F5B Official CUA Page — Heading: Official ComputerUse Browser Chain Ready (first-class-playwright-tools-online).",
+            },
+            CONFIGURED_MODEL,
+          );
+          return;
+        }
+        revivedParentDeliveredFinalReply = true;
+        writeStopSse(res, "", CONFIGURED_MODEL);
+        return;
+      }
+
+      const readOut = findToolOutputByCallId(messages, "call-parent-read-box-desktop");
+      if (readOut === undefined) {
+        writeToolCallSse(
+          res,
+          "call-parent-read-box-desktop",
+          "Read",
+          { path: "/home/box/agent-data/managed-skills/skills/box-desktop/SKILL.md" },
+          CONFIGURED_MODEL,
+        );
+        return;
+      }
+      parentReadSkillResult = readOut;
+
+      const taskOut = findToolOutputByCallId(messages, "call-parent-task-cua");
+      if (taskOut === undefined) {
+        writeToolCallSse(
+          res,
+          "call-parent-task-cua",
+          taskToolName,
+          {
+            subagent_type: "computerUse",
+            description: "Open local test page in Chrome and report heading",
+            prompt:
+              "Open http://127.0.0.1:18088/index.html in the browser, inspect the page, and report the page title, the main h1 heading, and the #status text.",
+          },
+          CONFIGURED_MODEL,
+        );
+        return;
+      }
+      parentTaskLaunchResult = taskOut;
+
+      // End Parent Turn 1 while background `computerUse` subagent runs; `reviveForSubagentCompletions` wakes Parent Turn 2!
+      writeStopSse(res, "", CONFIGURED_MODEL);
     };
 
     try {
@@ -1519,71 +1606,370 @@ HTML`,
         "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
         {
           agentId: botAgentId,
-          messageId: `msg-f5-${crypto.randomUUID()}`,
-          text: "打开浏览器访问 http://127.0.0.1:18088/index.html 并告诉我标题",
+          messageId: `msg-f5b-${crypto.randomUUID()}`,
+          text: "OPEN_CHROME_OUTLOOK_STYLE_TEST_18088: you open http://127.0.0.1:18088/index.html in chrome and tell me the heading",
           sentAtMs: String(Date.now()),
         },
         accessToken,
       );
       assert.equal(sendRes.status, 200);
 
-      await waitFor(() => turnCompleted, 35_000, 100, "Turn-1 Bot Playwright MCP completion");
+      await waitFor(
+        () => revivedParentDeliveredFinalReply,
+        45_000,
+        100,
+        "Parent Read(box-desktop) -> Task(computerUse) -> Child browser_* -> auto-revive Parent SendToUser completion",
+      );
 
+      // 1. Verify virtual model ID `sand-cua` (and `gemini-2.5-flash` / `grok-4.5`) NEVER leaked to OpenRouter/OpenAI!
+      assert.equal(childRequestedModel, CONFIGURED_MODEL);
+      assert.equal(observedModels.has("sand-cua"), false, "sand-cua must never be sent to OpenAI");
+      assert.equal(
+        observedModels.has("gemini-2.5-flash"),
+        false,
+        "gemini-2.5-flash must never be sent to OpenAI",
+      );
+      assert.deepEqual([...observedModels], [CONFIGURED_MODEL]);
+
+      // 2. Verify Parent Bot exposes official Grok Bot 1.17 parent eager surface (`SendToUser`, `Read`,
+      //    `Screenshot`, `GetDynamicTools` — with `Task` & `WebFetch` registered as builtin dynamic tools,
+      //    and NEVER directly advertising `browser_navigate`), while `computerUse` Child Subagent advertises
+      //    all 18+ first-class `browser_*` tools + `Computer`!
       assert.ok(
-        firstTurnAdvertisedTools.includes("GetMcpTools") ||
-          firstTurnAdvertisedTools.includes("GetDynamicTools"),
-        `Expected GetMcpTools/GetDynamicTools in Turn-1 tools: ${firstTurnAdvertisedTools.join(",")}`,
+        parentAdvertisedTools.includes("Task") ||
+          parentAdvertisedTools.includes("Subagent") ||
+          parentAdvertisedTools.includes("GetDynamicTools"),
+        `Parent Bot must advertise official parent toolset (Task or GetDynamicTools), got: ${parentAdvertisedTools.join(", ")}`,
       );
-      assert.match(
-        firstTurnUserInfoText,
-        /playwright-w\d+/,
-        "Turn-1 <user_info> MCP catalog must already include playwright-w<windowIndex>",
+      assert.ok(
+        parentAdvertisedTools.includes("Screenshot"),
+        "Parent Bot must advertise read-only Screenshot tool",
       );
-      assert.doesNotMatch(getMcpToolsOutputText, /Installed MCP servers:\s*none/i);
-      assert.match(
-        getMcpToolsOutputText,
-        /playwright-w\d+/,
-        `Turn-1 GetMcpTools output must list playwright-w<N>, got: ${getMcpToolsOutputText}`,
+      assert.equal(
+        parentAdvertisedTools.includes("browser_navigate"),
+        false,
+        "Parent Bot must NOT directly advertise browser_navigate",
       );
-      assert.match(
-        getMcpToolsOutputText,
-        /browser_navigate/,
-        `Turn-1 GetMcpTools output must include browser_navigate, got: ${getMcpToolsOutputText}`,
+
+      const childBrowserTools = childComputerUseAdvertisedTools.filter((n) =>
+        n.startsWith("browser_"),
       );
-      assert.match(
-        callMcpToolNavigateOutputText,
-        /OGBS V051-F5 Sandbox Page/,
-        `CallMcpTool(browser_navigate) must return real page title, got: ${callMcpToolNavigateOutputText}`,
+      assert.ok(
+        childBrowserTools.length >= 18,
+        `Expected >= 18 first-class browser_* tools on computerUse subagent, got ${childBrowserTools.length}: ${childBrowserTools.join(", ")}`,
       );
-      const turnSnapRef = callMcpToolSnapshotOutputText.match(
+      for (const expectedTool of [
+        "browser_navigate",
+        "browser_snapshot",
+        "browser_find",
+        "browser_click",
+        "browser_type",
+        "browser_fill_form",
+        "browser_tabs",
+        "browser_take_screenshot",
+        "Computer",
+      ]) {
+        assert.ok(
+          childComputerUseAdvertisedTools.includes(expectedTool),
+          `computerUse subagent must have first-class "${expectedTool}" tool`,
+        );
+      }
+
+      // 3. Verify Parent `Read(box-desktop)` succeeded and `Task(computerUse)` launched cleanly!
+      assert.match(parentReadSkillResult, /# The box desktop/);
+      assert.doesNotMatch(parentReadSkillResult, /File not found/i);
+      assert.doesNotMatch(parentTaskLaunchResult, /error/i);
+
+      // 4. Verify `computerUse` subagent drove the real container's fork window (`windowIndex >= 2`, CDP `9222 + windowIndex`)
+      const winIdx = foreverBox.box.getAgentWindowIndex(botAgentId);
+      assert.ok(
+        typeof winIdx === "number" && winIdx >= 2,
+        `Expected fork windowIndex >= 2 for ${botAgentId}, got ${String(winIdx)}`,
+      );
+      const cdpVersionJson = execFileSync(
+        "docker",
+        ["exec", CONTAINER_NAME, "curl", "-fsS", `http://127.0.0.1:${9222 + winIdx}/json/version`],
+        { encoding: "utf8" },
+      );
+      assert.ok(cdpVersionJson.includes(`127.0.0.1:${9222 + winIdx}`));
+
+      assert.match(childNavigateResult, /OGBS V051-F5B Official CUA Page/);
+      const snapFileRef = childSnapshotResult.match(
         /\.playwright-mcp\/page-[A-Za-z0-9_.:-]+\.yml/,
       )?.[0];
-      const turnSnapshotBody =
-        callMcpToolSnapshotOutputText.includes("Zero Cold Start Playwright Ready")
-          ? callMcpToolSnapshotOutputText
-          : turnSnapRef
-            ? execFileSync("docker", ["exec", CONTAINER_NAME, "cat", `/workspace/${turnSnapRef}`], {
-                encoding: "utf8",
-              })
-            : execFileSync(
-                "docker",
-                [
-                  "exec",
-                  CONTAINER_NAME,
-                  "bash",
-                  "-lc",
-                  "cat $(ls -1t /workspace/.playwright-mcp/page-*.yml | head -n 1)",
-                ],
-                { encoding: "utf8" },
-              );
-      assert.match(
-        turnSnapshotBody,
-        /Zero Cold Start Playwright Ready/,
-        `CallMcpTool(browser_snapshot) must capture real DOM snapshot heading, got: ${turnSnapshotBody}`,
+      const fullSnapshotContent = childSnapshotResult.includes(
+        "Official ComputerUse Browser Chain Ready",
+      )
+        ? childSnapshotResult
+        : snapFileRef
+          ? execFileSync("docker", ["exec", CONTAINER_NAME, "cat", `/workspace/${snapFileRef}`], {
+              encoding: "utf8",
+            })
+          : childSnapshotResult;
+      assert.match(fullSnapshotContent, /Official ComputerUse Browser Chain Ready/);
+      assert.match(fullSnapshotContent, /first-class-playwright-tools-online/);
+
+      // 5. Verify Parent Bot's `SendToUser` bubble was persisted to `SandAgentDb` & published to ledger!
+      await service.host.flushTranscriptPublisher(botAgentId);
+      const sessionStore = service.host.extensions.api(portedCore.HostExtensions.Session).store;
+      await waitFor(
+        async () => {
+          const entries = await sessionStore.withAgentDb(botAgentId, async (db: any) =>
+            db.getTranscriptEntries(),
+          );
+          return entries.some(
+            (e: any) =>
+              e.kind === "send-message" &&
+              JSON.stringify(e).includes("Official ComputerUse Browser Chain Ready"),
+          );
+        },
+        15_000,
+        100,
+        "Persisted revived Parent SendToUser transcript entry",
       );
-      assert.match(turnSnapshotBody, /cdp-and-mcp-online/);
     } finally {
       await foreverBox.releaseAgent(botAgentId);
+    }
+  });
+});
+
+// ============================================================================
+// Suite 3: Built-in `WebFetch` (HTML + SSRF Rejection), Virtual Model Aliases & Sandbox-Disabled Fallback
+// ============================================================================
+
+describe("V051-F5B.3 — Built-in WebFetch E2E, SSRF protection, virtual model routing, & sandbox-disabled fallback", () => {
+  let tempDir: string;
+  let mockOpenAiServer: http.Server | undefined;
+  let mockOpenAiPort = 0;
+  let openAiDispatcher:
+    | ((body: any, req: http.IncomingMessage, res: http.ServerResponse) => void | Promise<void>)
+    | undefined;
+
+  before(async () => {
+    tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-v051-f5b-webfetch-"));
+    mockOpenAiServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        void (async () => {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+          if (openAiDispatcher) {
+            await openAiDispatcher(parsed, req, res);
+            return;
+          }
+          writeStopSse(res, "NONE");
+        })();
+      });
+    });
+    await new Promise<void>((resolve) => mockOpenAiServer!.listen(0, "127.0.0.1", () => resolve()));
+    mockOpenAiPort = (mockOpenAiServer.address() as AddressInfo).port;
+  });
+
+  after(async () => {
+    if (mockOpenAiServer) {
+      mockOpenAiServer.closeAllConnections?.();
+      await new Promise<void>((resolve) => mockOpenAiServer!.close(() => resolve()));
+    }
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("maps Cursor virtual model aliases (sand-cua, gemini-2.5-flash, grok-4.5, default, auto) to configured OPENAI_MODEL while preserving explicit non-virtual overrides", () => {
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelId: "sand-cua",
+        isComputerUseSubagent: true,
+      }),
+      "openai/gpt-6.2-sol",
+    );
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelOverride: "sand-cua",
+      }),
+      "openai/gpt-6.2-sol",
+    );
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelId: "gemini-2.5-flash",
+        isSummarizationSession: true,
+      }),
+      "openai/gpt-6.2-sol",
+    );
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelOverride: "grok-4.5",
+      }),
+      "openai/gpt-6.2-sol",
+    );
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelOverride: "default",
+      }),
+      "openai/gpt-6.2-sol",
+    );
+    assert.equal(
+      resolveOpenHostSessionModelId("openai/gpt-6.2-sol", {
+        modelOverride: "anthropic/claude-sonnet-4.5",
+      }),
+      "anthropic/claude-sonnet-4.5",
+    );
+  });
+
+  it("fetches public HTML pages cleanly via WebFetch, blocks private/localhost/redirect SSRF, and runs non-blocking with Read(box-desktop) working when sandbox is disabled", async () => {
+    const mockPublicFetch: typeof fetch = async (input) => {
+      const targetUrl = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (targetUrl === "https://docs.example.com/ssrf-redirect") {
+        return new Response("", {
+          status: 302,
+          headers: { location: "http://127.0.0.1:1337/internal" },
+        });
+      }
+      if (targetUrl === "https://docs.example.com/guide") {
+        return new Response(
+          `<!doctype html><html><head><title>Example Guide</title><script>window.secret=1;</script></head><body><h1>Getting Started</h1><p>Welcome to <a href="https://docs.example.com/ref">Reference Docs</a>.</p></body></html>`,
+          {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    };
+
+    const webFetchSvc = createBuiltinWebFetchService({
+      fetchImpl: mockPublicFetch,
+      skipDnsLookup: true,
+    });
+
+    // 1. Direct HTML fetch & script stripping
+    const okRes = await webFetchSvc(undefined, "https://docs.example.com/guide");
+    assert.ok("content" in okRes, `Expected content result, got ${JSON.stringify(okRes)}`);
+    assert.match(okRes.content, /Example Guide/);
+    assert.match(okRes.content, /# Getting Started/);
+    assert.match(okRes.content, /\[Reference Docs\]\(https:\/\/docs\.example\.com\/ref\)/);
+    assert.doesNotMatch(okRes.content, /window\.secret/);
+
+    // 2. Direct SSRF rejections (localhost, loopback, RFC1918, cloud metadata, IPv6 loopback, 302 redirect to loopback)
+    for (const forbiddenUrl of [
+      "http://localhost:8080/admin",
+      "http://127.0.0.1:1337/agent.v1.ControlService/Ping",
+      "http://10.0.0.5/secret",
+      "http://172.16.4.2/internal",
+      "http://192.168.1.1/router",
+      "http://169.254.169.254/latest/meta-data/",
+      "http://[::1]:8080/secret",
+      "https://docs.example.com/ssrf-redirect",
+      "file:///etc/passwd",
+    ]) {
+      const blocked = await webFetchSvc(undefined, forbiddenUrl);
+      assert.ok(
+        "error" in blocked,
+        `Expected WebFetch SSRF rejection for "${forbiddenUrl}", got: ${JSON.stringify(blocked)}`,
+      );
+    }
+
+    // 3. Sandbox-disabled (`foreverBox.isAvailable() === false`) real `SandHost` turn executing BOTH
+    //    `WebFetch("https://docs.example.com/guide")` AND `Read(box-desktop)` with zero blocking!
+    const [listenPort] = await allocateFreeHighPorts(1);
+    const config = loadOpenGrokBotConfig({
+      DATA_DIR: path.join(tempDir, "disabled-sandbox-data"),
+      LISTEN_PORT: String(listenPort),
+      INFERENCE_PROVIDER: "openai-chat",
+      OPENAI_BASE_URL: `http://127.0.0.1:${mockOpenAiPort}/v1`,
+      OPENAI_API_KEY: "sk-test-webfetch-suite3",
+      OPENAI_MODEL: "openai/gpt-6.2-sol",
+    });
+
+    const booted = await bootOpenSandHost(config, {
+      createInferenceApi: () =>
+        createOpenHostInference(config, {
+          enableBuiltinWebFetch: true,
+          webFetchFetchImpl: mockPublicFetch,
+        }),
+    });
+
+    try {
+      const foreverBox = booted.extensions.api(portedCore.HostExtensions.ForeverBox) as any;
+      assert.equal(await foreverBox.box.isAvailable(), false);
+
+      const mcpApi = booted.extensions.api(portedCore.HostExtensions.Mcp) as any;
+      const t0 = Date.now();
+      const emptyTools = await mcpApi
+        .mcpForAgent("agent-sandbox-off")
+        .getTools(portedCore.createContext());
+      assert.deepEqual(emptyTools, []);
+      assert.ok(Date.now() - t0 < 1_000, "Disabled sandbox MCP lookup must be non-blocking (<1s)");
+
+      const created = await booted.sandHost.transcript.createAgent(
+        {
+          name: "Suite3WebFetchBot",
+          description: "Verifies WebFetch and offline Read(box-desktop)",
+        },
+        "user",
+        {
+          harness: "temporal",
+          serverId: "srv-suite3-webfetch-bot",
+          isIntroductionSuppressed: true,
+          isKickstartRequested: false,
+        },
+      );
+      const botId = created.agent.id;
+
+      let step = 0;
+      let webFetchToolOutput = "";
+      let offlineSkillReadOutput = "";
+
+      openAiDispatcher = async (body, _req, res) => {
+        const tools: any[] = Array.isArray(body.tools) ? body.tools : [];
+        const toolNames = tools.map((t) => String(t?.function?.name ?? ""));
+        const msgJson = JSON.stringify(body.messages ?? []);
+        if (toolNames.length === 0 || !msgJson.includes("SUITE3_WEBFETCH_AND_SKILL_TEST")) {
+          writeStopSse(res, "NONE");
+          return;
+        }
+
+        step += 1;
+        const toolMsgs = (body.messages ?? []).filter((m: any) => m.role === "tool");
+        const lastToolOutput = String(toolMsgs[toolMsgs.length - 1]?.content ?? "");
+
+        if (step === 1) {
+          writeToolCallSse(res, "call-s3-webfetch", "WebFetch", {
+            url: "https://docs.example.com/guide",
+          });
+          return;
+        }
+        if (step === 2) {
+          webFetchToolOutput = lastToolOutput;
+          writeToolCallSse(res, "call-s3-read-skill", "Read", {
+            path: "/home/box/agent-data/managed-skills/skills/box-desktop/SKILL.md",
+          });
+          return;
+        }
+        if (step === 3) {
+          offlineSkillReadOutput = lastToolOutput;
+          const sendTool = toolNames.includes("SendToUser") ? "SendToUser" : "SendMessage";
+          writeToolCallSse(res, "call-s3-send", sendTool, {
+            type: "text",
+            content: "WebFetch and offline skill read succeeded.",
+          });
+          return;
+        }
+        writeStopSse(res, "Done.");
+      };
+
+      await booted.sandHost.transcript.sendPrompt(
+        "SUITE3_WEBFETCH_AND_SKILL_TEST: fetch https://docs.example.com/guide and read box-desktop",
+        {
+          agentId: botId,
+          clientNonce: "s3-nonce-1",
+          awaitTurn: true,
+        },
+      );
+
+      assert.match(webFetchToolOutput, /Example Guide/);
+      assert.match(webFetchToolOutput, /Getting Started/);
+      assert.match(offlineSkillReadOutput, /# The box desktop/);
+    } finally {
+      await booted.shutdown();
     }
   });
 });

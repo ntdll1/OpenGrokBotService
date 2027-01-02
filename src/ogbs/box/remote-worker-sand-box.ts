@@ -23,6 +23,11 @@ import {
   type WorkerEndpoint,
   type WorkerPoolRegistry,
 } from "./worker-pool-registry.ts";
+import {
+  readHostManagedOrUserSkillResult,
+  resolveHostManagedSkillFilePath,
+  resolveHostUserSkillFilePath,
+} from "../host/managed-builtin-skills.ts";
 
 const localRequire = createRequire(import.meta.url);
 const portedCore = localRequire("../../ported/e4c9fc7-core.cjs") as typeof PortedCoreNamespace;
@@ -466,10 +471,7 @@ export function parsePlaywrightBoxWindowIndex(
   if (typeof serverIdentifier !== "string") {
     return undefined;
   }
-  const normalized = serverIdentifier.startsWith("ogbs-box:")
-    ? serverIdentifier.slice("ogbs-box:".length)
-    : serverIdentifier;
-  const digits = PLAYWRIGHT_BOX_MCP_SERVER_PATTERN.exec(normalized)?.[1];
+  const digits = PLAYWRIGHT_BOX_MCP_SERVER_PATTERN.exec(serverIdentifier)?.[1];
   return digits === undefined ? undefined : Number(digits);
 }
 
@@ -729,6 +731,7 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
   private readonly configuredMaxWindows: number | undefined;
   private readonly hasCustomRunStartWindow: boolean;
   private readonly hasCustomRunStopWindow: boolean;
+  private readonly hostCursorDataDir: string | undefined;
   private readonly localSeatAssignmentsPath: string | undefined;
   private inMemorySeatAssignmentsBytes: Buffer | undefined;
   private seatAssignmentsLockChain: Promise<void> = Promise.resolve();
@@ -765,6 +768,10 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     this.configuredMaxWindows = options?.maxWindows;
     this.hasCustomRunStartWindow = typeof (options as any)?.runStartWindow === "function";
     this.hasCustomRunStopWindow = typeof (options as any)?.runStopWindow === "function";
+    this.hostCursorDataDir =
+      typeof options?.cursorDataDir === "string" && options.cursorDataDir.trim().length > 0
+        ? path.resolve(options.cursorDataDir.trim())
+        : undefined;
 
     const rawSeatDir =
       options?.seatAssignmentsDir !== undefined
@@ -1040,6 +1047,50 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     }
   }
 
+  private wrapRemoteAccessorWithHostSkills(
+    accessor: ExecutorResourceAccessor | undefined,
+  ): ExecutorResourceAccessor | undefined {
+    if (!accessor || typeof accessor.get !== "function") {
+      return accessor;
+    }
+    if ((accessor as any).__ogbsHostSkillsWrapped === true) {
+      return accessor;
+    }
+    const hostDataDir = this.hostCursorDataDir;
+    const wrapped: ExecutorResourceAccessor & {
+      __ogbsHostSkillsWrapped?: boolean;
+      remoteExecManager?: unknown;
+    } = {
+      __ogbsHostSkillsWrapped: true,
+      ...((accessor as any).remoteExecManager !== undefined
+        ? { remoteExecManager: (accessor as any).remoteExecManager }
+        : {}),
+      get<T = any>(resource: any): T {
+        const impl = accessor.get(resource);
+        const isReadResource =
+          resource === readExecutorResource || resource?.name === "read-executor";
+        if (!isReadResource || !impl || typeof (impl as any).execute !== "function") {
+          return impl;
+        }
+        return {
+          ...(impl as Record<string, unknown>),
+          async execute(execCtx: SandContext, args: any, execOpts?: unknown) {
+            const hostSkillResult = await readHostManagedOrUserSkillResult(
+              args,
+              hostDataDir,
+              execCtx,
+            );
+            if (hostSkillResult !== undefined) {
+              return hostSkillResult;
+            }
+            return await (impl as any).execute(execCtx, args, execOpts);
+          },
+        } as unknown as T;
+      },
+    };
+    return wrapped;
+  }
+
   /**
    * Ensures `:1337` `exec-daemon` is reachable, starts `daemonWatchdog` with `peerAuthHeaders()`
    * even on non-1337 custom ports, and idempotently bootstraps `520daed` browser driver scripts.
@@ -1061,8 +1112,21 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       );
     }
 
+    const wrappedRemoteAccessor =
+      this.wrapRemoteAccessorWithHostSkills(
+        baseConnection.remoteAccessor as ExecutorResourceAccessor | undefined,
+      ) ?? baseConnection.remoteAccessor;
+
     return {
       ...baseConnection,
+      remoteAccessor: wrappedRemoteAccessor as any,
+      ...(baseConnection.resourceAccessor !== undefined
+        ? {
+            resourceAccessor: (this.wrapRemoteAccessorWithHostSkills(
+              baseConnection.resourceAccessor as ExecutorResourceAccessor | undefined,
+            ) ?? baseConnection.resourceAccessor) as any,
+          }
+        : {}),
       vncUrl: `${this.worker.vncBaseUrl}/vnc.html`,
     };
   }
@@ -1268,6 +1332,19 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
           `download from box ${resolvedPath} failed (file missing)`,
         );
       }
+      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+        throw await createBoxFileTooLargeError(
+          `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
+        );
+      }
+      return bytes;
+    }
+
+    const hostSkill =
+      resolveHostManagedSkillFilePath(resolvedPath, this.hostCursorDataDir) ??
+      resolveHostUserSkillFilePath(resolvedPath, this.hostCursorDataDir);
+    if (hostSkill !== undefined) {
+      const bytes = fs.readFileSync(hostSkill.hostFilePath);
       if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
         throw await createBoxFileTooLargeError(
           `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
@@ -2029,8 +2106,10 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       windowIndex,
       requestedOwnerToken,
     );
-    const protectedRouterAccessor = ((this as any).protectRemoteAccessor?.(rawRouterAccessor) ??
-      rawRouterAccessor) as ExecutorResourceAccessor;
+    const protectedRouterAccessor = (this.wrapRemoteAccessorWithHostSkills(
+      ((this as any).protectRemoteAccessor?.(rawRouterAccessor) ??
+        rawRouterAccessor) as ExecutorResourceAccessor,
+    ) ?? rawRouterAccessor) as ExecutorResourceAccessor;
 
     const wsQuery = `websockify?token=${encodeURIComponent(String(windowIndex))}`;
     const forkWindow: SandBoxWindow = {

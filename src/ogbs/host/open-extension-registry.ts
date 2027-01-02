@@ -44,6 +44,7 @@ import {
   resolveOpenHostSessionModelId,
 } from "../inference/open-host-inference.ts";
 import {
+  createInMemoryFileNotFoundReadResult,
   ensureBuiltinManagedSkillsMaterialized,
   readHostManagedOrUserSkillResult,
   readHostManagedSkillResult,
@@ -80,7 +81,6 @@ const portedCore = localRequire("../../ported/e4c9fc7-core.cjs") as typeof Porte
 const {
   ALL_HOST_EXTENSION_IDS,
   HostExtensions,
-  LoopbackSandBox,
   MockPromptExecutor,
   SandAgentDb,
   SandAgentSessionStore,
@@ -527,30 +527,11 @@ export function createNullInferenceStub(config?: Pick<OpenGrokBotConfig, "openai
   };
 }
 
-let sharedOfflineMissingReadExecutorPromise:
-  | Promise<{ execute(ctx: SandContext, args: any): Promise<any> }>
-  | undefined;
-
 async function buildOfflineNotFoundReadResult(
   ctx: SandContext | undefined,
   requestedPath: string,
 ): Promise<any> {
-  sharedOfflineMissingReadExecutorPromise ??= (async () => {
-    const lb = new LoopbackSandBox({});
-    const conn = await lb.ensureReady(createContext(), "ogbs-offline-read-probe");
-    return (conn.remoteAccessor as ExecutorResourceAccessor).get(readExecutorResource) as {
-      execute(ctx: SandContext, args: any): Promise<any>;
-    };
-  })();
-  const exec = await sharedOfflineMissingReadExecutorPromise;
-  const res = await exec.execute(ctx ?? createContext(), {
-    path: "/__ogbs_forever_box_disabled_missing_path_7f6e5d4c__",
-    toolCallId: "ogbs-offline-read-missing",
-  });
-  if (res?.result?.value && typeof res.result.value === "object") {
-    res.result.value.path = requestedPath;
-  }
-  return res;
+  return await createInMemoryFileNotFoundReadResult(requestedPath, ctx);
 }
 
 /**

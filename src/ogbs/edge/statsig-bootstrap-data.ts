@@ -160,7 +160,7 @@ export const DEFAULT_STATSIG_FEATURE_GATES: Readonly<Record<string, boolean>> = 
   "sand_message_link_hover_cards": false,
   "grok_bot_message_permalinks": false,
   "sand_thread_origin_pill": true,
-  "sand_tasks_page": false,
+  "sand_tasks_page": true,
   "sand_grok_force_main_agent_selection": true,
   "grok_bot_agent_mail": true,
   "grok_bot_self_serve_deletion": true,
@@ -450,7 +450,7 @@ export const DEFAULT_STATSIG_DYNAMIC_CONFIGS: Readonly<Record<string, Readonly<R
     "toggle_description": "We may store and use your data and interactions to improve our products, services and models for everyone. Please review your settings across the services. We take measures to ensure your privacy is protected throughout the process."
   },
   "sand_tasks_config": {
-    "enabled": false,
+    "enabled": true,
     "no_interim_main_chat_updates_enabled": false,
     "threads_working_row_enabled": true
   },

@@ -9,7 +9,7 @@ import type * as PortedCoreNamespace from "../../ported/e4c9fc7-core.cjs";
 const localRequire = createRequire(import.meta.url);
 const portedCore = localRequire("../../ported/e4c9fc7-core.cjs") as typeof PortedCoreNamespace;
 
-const { LoopbackSandBox, createContext, readExecutorResource } = portedCore;
+const { createContext, readExecutorResource } = portedCore;
 
 export const MANAGED_SKILLS_DIRNAME = "managed-skills";
 export const MANAGED_SKILLS_CACHE_FILENAME = "cache.json";
@@ -471,72 +471,133 @@ export function resolveHostUserSkillFilePath(
   return { skillId, hostFilePath };
 }
 
-let sharedHostSkillReadExecutorPromise: Promise<{
-  execute(ctx: SandContext, args: any, options?: unknown): Promise<any>;
-}> | undefined;
+let sharedInMemoryReadBridge:
+  | {
+      executePayload(ctx: SandContext, payload: Record<string, unknown>): Promise<any>;
+    }
+  | undefined;
 
-async function getHostSkillReadExecutor(): Promise<{
-  execute(ctx: SandContext, args: any, options?: unknown): Promise<any>;
-}> {
-  sharedHostSkillReadExecutorPromise ??= (async () => {
-    const lb = new LoopbackSandBox({});
-    const conn = await lb.ensureReady(createContext(), "ogbs-host-managed-skill-reader");
-    return (conn.remoteAccessor as ExecutorResourceAccessor).get(readExecutorResource) as {
-      execute(ctx: SandContext, args: any, options?: unknown): Promise<any>;
-    };
-  })();
-  return await sharedHostSkillReadExecutorPromise;
+function getInMemoryReadBridge(): {
+  executePayload(ctx: SandContext, payload: Record<string, unknown>): Promise<any>;
+} {
+  if (sharedInMemoryReadBridge !== undefined) {
+    return sharedInMemoryReadBridge;
+  }
+  let controlledHandler: any;
+  (readExecutorResource as any).registerControlledImplementation(
+    {
+      async execute(_ctx: SandContext, rawArgs: { path: string }) {
+        return JSON.parse(rawArgs.path);
+      },
+    },
+    {
+      register(handler: any) {
+        controlledHandler = handler;
+      },
+    },
+  );
+  const clientExec = (readExecutorResource as any).remoteImplementation({
+    async *createExecInstance(ctx: SandContext, makeServerMsg: (id: number) => any) {
+      const serverMsg = makeServerMsg(1);
+      const gen = controlledHandler.handle(ctx, serverMsg);
+      for await (const clientMsg of gen) {
+        const bin = clientMsg.toBinary();
+        yield clientMsg.constructor.fromBinary(bin);
+      }
+    },
+  });
+  sharedInMemoryReadBridge = {
+    async executePayload(ctx: SandContext, payload: Record<string, unknown>): Promise<any> {
+      return await clientExec.execute(ctx, { path: JSON.stringify(payload) });
+    },
+  };
+  return sharedInMemoryReadBridge;
 }
 
-export async function readHostManagedSkillResult(
+async function buildHostFileReadResult(
+  hostFilePath: string,
+  requestedPath: string,
+  ctx?: SandContext,
+): Promise<any> {
+  const effectiveCtx = ctx ?? createContext();
+  const bridge = getInMemoryReadBridge();
+  let bytes: Buffer;
+  try {
+    bytes = await fs.promises.readFile(hostFilePath);
+  } catch {
+    return await bridge.executePayload(effectiveCtx, {
+      result: {
+        case: "fileNotFound",
+        value: { path: requestedPath },
+      },
+    });
+  }
+  const content = bytes.toString("utf8").replace(/\r\n/g, "\n");
+  const totalLines = content.length === 0 ? 0 : content.split("\n").length;
+  const sizeStr = String(bytes.byteLength);
+  const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+  return await bridge.executePayload(effectiveCtx, {
+    result: {
+      case: "success",
+      value: {
+        path: requestedPath,
+        output: { case: "content", value: content },
+        totalLines,
+        fileSize: sizeStr,
+        truncated: false,
+        rangeApplied: false,
+        sha256,
+        sizeBytes: sizeStr,
+      },
+    },
+  });
+}
+
+export async function createInMemoryFileNotFoundReadResult(
+  requestedPath: string,
+  ctx?: SandContext,
+): Promise<any> {
+  return await getInMemoryReadBridge().executePayload(ctx ?? createContext(), {
+    result: {
+      case: "fileNotFound",
+      value: { path: requestedPath },
+    },
+  });
+}
+
+export function readHostManagedSkillResult(
   args: { path?: string; [key: string]: unknown },
   sandRoot?: string,
   ctx?: SandContext,
-): Promise<any | undefined> {
+): Promise<any> | undefined {
   const requestedPath = typeof args?.path === "string" ? args.path : "";
   const resolved = resolveHostManagedSkillFilePath(requestedPath, sandRoot);
   if (!resolved) {
     return undefined;
   }
-  const readExec = await getHostSkillReadExecutor();
-  const res = await readExec.execute(ctx ?? createContext(), {
-    ...args,
-    path: resolved.hostFilePath,
-  });
-  if (res?.result?.case === "success" && res.result.value && typeof res.result.value === "object") {
-    res.result.value.path = requestedPath;
-  }
-  return res;
+  return buildHostFileReadResult(resolved.hostFilePath, requestedPath, ctx);
 }
 
-export async function readHostUserSkillResult(
+export function readHostUserSkillResult(
   args: { path?: string; [key: string]: unknown },
   sandRoot?: string,
   ctx?: SandContext,
-): Promise<any | undefined> {
+): Promise<any> | undefined {
   const requestedPath = typeof args?.path === "string" ? args.path : "";
   const resolved = resolveHostUserSkillFilePath(requestedPath, sandRoot);
   if (!resolved) {
     return undefined;
   }
-  const readExec = await getHostSkillReadExecutor();
-  const res = await readExec.execute(ctx ?? createContext(), {
-    ...args,
-    path: resolved.hostFilePath,
-  });
-  if (res?.result?.case === "success" && res.result.value && typeof res.result.value === "object") {
-    res.result.value.path = requestedPath;
-  }
-  return res;
+  return buildHostFileReadResult(resolved.hostFilePath, requestedPath, ctx);
 }
 
-export async function readHostManagedOrUserSkillResult(
+export function readHostManagedOrUserSkillResult(
   args: { path?: string; [key: string]: unknown },
   sandRoot?: string,
   ctx?: SandContext,
-): Promise<any | undefined> {
+): Promise<any> | undefined {
   return (
-    (await readHostManagedSkillResult(args, sandRoot, ctx)) ??
-    (await readHostUserSkillResult(args, sandRoot, ctx))
+    readHostManagedSkillResult(args, sandRoot, ctx) ??
+    readHostUserSkillResult(args, sandRoot, ctx)
   );
 }

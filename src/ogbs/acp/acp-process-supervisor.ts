@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { OGBS_VERSION } from "../config.ts";
 import type {
   AcpCliKind,
   BridgeRegistrableTool,
@@ -1761,7 +1762,7 @@ export class ManagedAcpSession {
         protocolVersion: 1,
         clientInfo: {
           name: "OpenGrokBotService",
-          version: "0.4.0",
+          version: OGBS_VERSION,
         },
         clientCapabilities: {
           fs: {

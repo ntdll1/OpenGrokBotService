@@ -29,6 +29,7 @@ export interface WatchGrokBotTranscriptsHubOptions {
   readonly defaultInlineBodyMaxBytes?: number;
   readonly liveStateStaleAfterMs?: number;
   readonly liveStateRenewalIntervalMs?: number;
+  readonly canUserAccessAgent?: (userId: number, agentId: string) => boolean;
 }
 
 export interface WatchCursorInput {
@@ -170,6 +171,7 @@ export interface PublishRosterChangedInput {
   readonly changedAtMs?: number | bigint;
   readonly agent?: Record<string, unknown>;
   readonly changedFields?: readonly number[];
+  readonly ownerUserId?: number;
 }
 
 export interface BoxStateInput {
@@ -353,6 +355,7 @@ export class WatchGrokBotTranscriptsHub {
   private readonly subscriberWriteChains = new WeakMap<WatchSubscriber, Promise<unknown>>();
 
   private readonly clientStatesByUser = new Map<number, Map<string, PersistedAgentClientState>>();
+  private agentAccessAuthorizer: ((userId: number, agentId: string) => boolean) | undefined;
   private closed = false;
 
   constructor(options?: WatchGrokBotTranscriptsHubOptions) {
@@ -371,10 +374,32 @@ export class WatchGrokBotTranscriptsHub {
       10,
       options?.liveStateRenewalIntervalMs ?? DEFAULT_LIVE_STATE_RENEWAL_INTERVAL_MS,
     );
+    this.agentAccessAuthorizer = options?.canUserAccessAgent;
 
     if (options?.ledger) {
       this.bindLedger(options.ledger);
     }
+  }
+
+  setAgentAccessAuthorizer(
+    authorizer: ((userId: number, agentId: string) => boolean) | undefined,
+  ): void {
+    this.agentAccessAuthorizer = authorizer;
+  }
+
+  private canUserAccessAgent(userId: number, agentId: string): boolean {
+    if (!this.agentAccessAuthorizer) {
+      return true;
+    }
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return false;
+    }
+    return this.agentAccessAuthorizer(userId, trimmed);
+  }
+
+  private canSubscriberAccessAgent(subscriber: WatchSubscriber, agentId: string): boolean {
+    return this.canUserAccessAgent(subscriber.userId, agentId);
   }
 
   get subscriberCount(): number {
@@ -467,7 +492,7 @@ export class WatchGrokBotTranscriptsHub {
         }
       }
     }
-    return [...merged.values()];
+    return [...merged.values()].filter((s) => this.canUserAccessAgent(userId, s.agentId));
   }
 
   private nextLiveUpdatedAtMs(agentId: string): number {
@@ -506,16 +531,19 @@ export class WatchGrokBotTranscriptsHub {
         staleAfterMs: BigInt(this.liveStateStaleAfterMs),
       };
       this.liveStates.set(agentId, renewed);
-      void this.broadcastFrame({
-        frame: {
-          case: "agentState",
-          value: {
-            snapshot: false,
-            live: [renewed],
-            client: [],
+      void this.broadcastFrame(
+        {
+          frame: {
+            case: "agentState",
+            value: {
+              snapshot: false,
+              live: [renewed],
+              client: [],
+            },
           },
         },
-      });
+        (sub) => this.canSubscriberAccessAgent(sub, agentId),
+      );
     }, this.liveStateRenewalIntervalMs);
     timer.unref?.();
     this.liveRenewalTimers.set(agentId, timer);
@@ -578,6 +606,9 @@ export class WatchGrokBotTranscriptsHub {
     fallbackSessionId: string,
     unlisted = false,
   ): string[] {
+    if (!this.canSubscriberAccessAgent(subscriber, agentId)) {
+      return [];
+    }
     const isUnlisted = unlisted || this.unlistedAgentIds.has(agentId);
     const cursorEntry = subscriber.cursorsByKey.get(cursorMapKey(agentId, canonicalSessionId));
     if (cursorEntry && cursorEntry.echoedSessionAliases.length > 0) {
@@ -622,7 +653,7 @@ export class WatchGrokBotTranscriptsHub {
     const rawCursors = reqTyped.cursors ?? [];
 
     for (const c of rawCursors) {
-      if (!c.agentId) continue;
+      if (!c.agentId || !this.canUserAccessAgent(userId, c.agentId)) continue;
       const rawAlias = c.sessionId ?? "";
       const canonicalSessionId = normalizeGrokBotSessionId(rawAlias);
       const key = cursorMapKey(c.agentId, canonicalSessionId);
@@ -648,13 +679,15 @@ export class WatchGrokBotTranscriptsHub {
     }
 
     // Snapshot initial state & catch-up synchronously before registering subscriber so live frames serialize cleanly after catch-up
-    const initialLiveSnapshot = [...this.liveStates.values()];
+    const initialLiveSnapshot = [...this.liveStates.values()].filter((st) =>
+      this.canUserAccessAgent(userId, st.agentId),
+    );
     const initialClientSnapshot = this.collectClientStatesSnapshot(userId);
     const catchUpFrames: Array<PartialMessage<AnyMessage>> = [];
 
     if (this.ledger?.isOpen) {
       for (const c of rawCursors) {
-        if (!c.agentId) continue;
+        if (!c.agentId || !this.canUserAccessAgent(userId, c.agentId)) continue;
         const echoedSessionId = c.sessionId ?? "";
         const canonicalSessionId = normalizeGrokBotSessionId(echoedSessionId);
         const cursorGen = typeof c.generation === "number" ? Math.trunc(c.generation) : 0;
@@ -1055,16 +1088,19 @@ export class WatchGrokBotTranscriptsHub {
       this.clearLiveRenewalTimer(input.agentId);
     }
 
-    await this.broadcastFrame({
-      frame: {
-        case: "agentState",
-        value: {
-          snapshot: false,
-          live: [liveState],
-          client: [],
+    await this.broadcastFrame(
+      {
+        frame: {
+          case: "agentState",
+          value: {
+            snapshot: false,
+            live: [liveState],
+            client: [],
+          },
         },
       },
-    });
+      (sub) => this.canSubscriberAccessAgent(sub, input.agentId),
+    );
 
     return liveState;
   }
@@ -1103,7 +1139,7 @@ export class WatchGrokBotTranscriptsHub {
           },
         },
       },
-      (sub) => sub.userId === userId,
+      (sub) => sub.userId === userId && this.canSubscriberAccessAgent(sub, state.agentId),
     );
   }
 
@@ -1186,22 +1222,52 @@ export class WatchGrokBotTranscriptsHub {
   ): Promise<number> {
     const actionsList: readonly ComputerActionInput[] = "actions" in input ? input.actions : input;
     const nowMs = this.now();
-    return await this.broadcastFrame({
-      frame: {
-        case: "computerActions",
-        value: {
-          actions: actionsList.map((a: ComputerActionInput) => ({
-            agentId: a.agentId,
-            type: a.type,
-            x: a.x,
-            y: a.y,
-            button: a.button ?? "",
-            count: a.count ?? 1,
-            atMs: toBigInt(a.atMs, nowMs),
-          })),
+    if (!this.agentAccessAuthorizer) {
+      return await this.broadcastFrame({
+        frame: {
+          case: "computerActions",
+          value: {
+            actions: actionsList.map((a: ComputerActionInput) => ({
+              agentId: a.agentId,
+              type: a.type,
+              x: a.x,
+              y: a.y,
+              button: a.button ?? "",
+              count: a.count ?? 1,
+              atMs: toBigInt(a.atMs, nowMs),
+            })),
+          },
         },
-      },
-    });
+      });
+    }
+    if (this.closed || this.subscribers.size === 0 || actionsList.length === 0) {
+      return 0;
+    }
+    let delivered = 0;
+    await Promise.all(
+      [...this.subscribers.values()].map(async (sub) => {
+        const allowed = actionsList.filter((a) => this.canSubscriberAccessAgent(sub, a.agentId));
+        if (allowed.length === 0) return;
+        const ok = await this.safeWrite(sub, {
+          frame: {
+            case: "computerActions",
+            value: {
+              actions: allowed.map((a: ComputerActionInput) => ({
+                agentId: a.agentId,
+                type: a.type,
+                x: a.x,
+                y: a.y,
+                button: a.button ?? "",
+                count: a.count ?? 1,
+                atMs: toBigInt(a.atMs, nowMs),
+              })),
+            },
+          },
+        });
+        if (ok) delivered += 1;
+      }),
+    );
+    return delivered;
   }
 
   // ==========================================================================
@@ -1209,17 +1275,20 @@ export class WatchGrokBotTranscriptsHub {
   // ==========================================================================
 
   async publishAgentStateChanged(input: PublishAgentStateChangedInput): Promise<number> {
-    return await this.broadcastFrame({
-      frame: {
-        case: "agentStateChanged",
-        value: {
-          agentId: input.agentId,
-          families: [...input.families],
-          changedAtMs: toBigInt(input.changedAtMs, this.now()),
-          ...(input.subagentActivity ? { subagentActivity: [...input.subagentActivity] } : {}),
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "agentStateChanged",
+          value: {
+            agentId: input.agentId,
+            families: [...input.families],
+            changedAtMs: toBigInt(input.changedAtMs, this.now()),
+            ...(input.subagentActivity ? { subagentActivity: [...input.subagentActivity] } : {}),
+          },
         },
       },
-    });
+      (sub) => this.canSubscriberAccessAgent(sub, input.agentId),
+    );
   }
 
   // ==========================================================================
@@ -1236,6 +1305,7 @@ export class WatchGrokBotTranscriptsHub {
     await Promise.all(
       [...this.subscribers.values()].map(async (sub) => {
         const aliases = this.resolveEchoedSessionAliases(sub, input.agentId, canonicalSessionId, fallbackSessionId);
+        if (aliases.length === 0) return;
         let okForSub = false;
         for (const echoedSessionId of aliases) {
           const ok = await this.safeWrite(sub, {
@@ -1267,18 +1337,29 @@ export class WatchGrokBotTranscriptsHub {
   // ==========================================================================
 
   async publishRosterChanged(input: PublishRosterChangedInput): Promise<number> {
-    return await this.broadcastFrame({
-      frame: {
-        case: "rosterChanged",
-        value: {
-          kind: input.kind,
-          agentId: input.agentId,
-          changedAtMs: toBigInt(input.changedAtMs, this.now()),
-          ...(input.agent !== undefined ? { agent: input.agent } : {}),
-          changedFields: input.changedFields ? [...input.changedFields] : [],
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "rosterChanged",
+          value: {
+            kind: input.kind,
+            agentId: input.agentId,
+            changedAtMs: toBigInt(input.changedAtMs, this.now()),
+            ...(input.agent !== undefined ? { agent: input.agent } : {}),
+            changedFields: input.changedFields ? [...input.changedFields] : [],
+          },
         },
       },
-    });
+      (sub) => {
+        if (input.ownerUserId !== undefined) {
+          return sub.userId === input.ownerUserId;
+        }
+        if (input.agentId) {
+          return this.canSubscriberAccessAgent(sub, input.agentId);
+        }
+        return true;
+      },
+    );
   }
 
   // ==========================================================================
@@ -1383,6 +1464,7 @@ export class WatchGrokBotTranscriptsHub {
           return;
         }
         const aliases = this.resolveEchoedSessionAliases(sub, input.agentId, canonicalSessionId, fallbackSessionId);
+        if (aliases.length === 0) return;
         let okForSub = false;
         for (const echoedSessionId of aliases) {
           const ok = await this.safeWrite(sub, {

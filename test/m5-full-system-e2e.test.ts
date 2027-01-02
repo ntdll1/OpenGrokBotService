@@ -1929,3 +1929,515 @@ print(json.dumps({
     }
   });
 });
+
+describe("M5-T4 Multi-Tenant Red-Team Isolation Regression Suite", () => {
+  let tmpDir = "";
+  let mockLlmServer: http.Server | undefined;
+  let mockLlmUrl = "";
+  let isoService: RunningOpenGrokBotService | undefined;
+  let isoBaseUrl = "";
+  const isoJwtSecret = "m5-t4-redteam-isolation-jwt-secret-2027";
+
+  before(async () => {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ogbs-m5-t4-redteam-"));
+
+    mockLlmServer = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      } catch {}
+
+      const messages: any[] = Array.isArray(parsed?.messages) ? parsed.messages : [];
+      const tools: any[] = Array.isArray(parsed?.tools) ? parsed.tools : [];
+      const toolNames = new Set<string>(
+        tools.map((t: any) => String(t?.function?.name ?? t?.name ?? "")),
+      );
+      const lastMsg = messages[messages.length - 1];
+
+      const sysText = messages
+        .filter((m) => m?.role === "system")
+        .map((m) => extractMsgText(m?.content))
+        .join("\n");
+      if (sysText.includes("<<SAND_MEMORY_SYNTHESIS_V1>>")) {
+        writeOpenAiTextSse(res, JSON.stringify({ changes: [] }));
+        return;
+      }
+      if (sysText.includes("<<SAND_MEMORY_SYNTHESIS_VERIFICATION_V1>>")) {
+        writeOpenAiTextSse(res, JSON.stringify({ approved: true }));
+        return;
+      }
+      if (lastMsg?.role === "tool") {
+        writeOpenAiTextSse(res, "");
+        return;
+      }
+
+      const lastUserText = [...messages]
+        .reverse()
+        .filter((m) => m?.role === "user")
+        .map((m) => extractMsgText(m?.content))
+        .find((t) => t.length > 0) ?? "ack";
+
+      const sendToolName = ["SendToUser", "SendMessage"].find((n) => toolNames.has(n));
+      if (sendToolName) {
+        writeOpenAiToolCallSse(res, sendToolName, {
+          content: `Echo reply: ${lastUserText}`,
+        });
+        return;
+      }
+      writeOpenAiTextSse(res, "");
+    });
+
+    await new Promise<void>((resolve) =>
+      mockLlmServer!.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const llmPort = (mockLlmServer.address() as AddressInfo).port;
+    assert.equal(RESERVED_HOST_PORTS.has(llmPort), false);
+    mockLlmUrl = `http://127.0.0.1:${llmPort}/v1`;
+
+    const cfg = loadOpenGrokBotConfig({
+      LISTEN_HOST: "127.0.0.1",
+      LISTEN_PORT: "0",
+      DATA_DIR: path.join(tmpDir, "data"),
+      ADMIN_LOGIN_PASSWORD: ADMIN_PASSWORD,
+      JWT_SECRET: isoJwtSecret,
+      INFERENCE_PROVIDER: "openai-chat",
+      OPENAI_BASE_URL: mockLlmUrl,
+      OPENAI_API_KEY: "sk-m5-t4-redteam-mock",
+      OPENAI_MODEL: "gpt-4.1",
+      SANDBOX_ENABLED: "false",
+    });
+
+    isoService = await bootOpenGrokBotService(cfg, {
+      watchOptions: { heartbeatIntervalMs: 5_000 },
+      hostOptions: { transcriptPublishDebounceMs: 10 },
+      memorySynthesisDebounceMs: 60_000,
+      routinesSchedulerTickMs: 60_000,
+    });
+    assert.ok(isoService.port > 0);
+    assert.equal(RESERVED_HOST_PORTS.has(isoService.port), false);
+    isoBaseUrl = isoService.listenUrl;
+  });
+
+  after(async () => {
+    if (isoService) {
+      await isoService.shutdown();
+      isoService = undefined;
+    }
+    if (mockLlmServer) {
+      await new Promise<void>((resolve) => mockLlmServer!.close(() => resolve()));
+      mockLlmServer = undefined;
+    }
+    if (tmpDir) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("blocks cross-tenant WatchGrokBotTranscripts, ListGrokBotAgents, EnsureMainAgent, StartFresh, RollBack, SendStatus, ClientState, and Room hijacking with 0 data leakage", async () => {
+    assert.ok(isoService);
+    const tenantAToken = mintTenantJwt(isoJwtSecret, 1);
+    const tenantBToken = mintTenantJwt(isoJwtSecret, 2);
+
+    // 1. Tenant A initializes its default main agent, creates Agent A & Room A, and sends TOP_SECRET_TENANT_A_PAYLOAD
+    const ensureMainA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
+      {},
+      tenantAToken,
+    );
+    assert.equal(ensureMainA.status, 200);
+    const mainA = String(ensureMainA.data?.agentId ?? "");
+    assert.ok(mainA.length > 0);
+
+    const createAgentARes = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotAgent",
+      { name: "Tenant A Confidential Bot", description: "Strictly private to Tenant A" },
+      tenantAToken,
+    );
+    assert.equal(createAgentARes.status, 200);
+    const agentA = String(createAgentARes.data?.agent?.agentId ?? createAgentARes.data?.agent?.id ?? "");
+    assert.ok(agentA.length > 0);
+
+    const createRoomARes = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotRoom",
+      {
+        name: "Tenant A War Room",
+        memberAgentIds: [mainA, agentA],
+      },
+      tenantAToken,
+    );
+    assert.equal(createRoomARes.status, 200);
+    const roomA = String(createRoomARes.data?.agent?.agentId ?? createRoomARes.data?.agent?.id ?? "");
+    assert.ok(roomA.length > 0);
+
+    const msgIdA1 = `msg_tenant_a_secret_${crypto.randomUUID()}`;
+    const sendSecretA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+      {
+        agentId: agentA,
+        messageId: msgIdA1,
+        text: "Store classified token TOP_SECRET_TENANT_A_PAYLOAD immediately.",
+      },
+      tenantAToken,
+    );
+    assert.equal(sendSecretA.status, 200);
+
+    await waitFor(
+      async () => {
+        const entries = await listDecodedLedgerEntries(isoBaseUrl, agentA, tenantAToken);
+        return (
+          entries.length >= 2 &&
+          entries.some((e) => JSON.stringify(e.body).includes("Echo reply:") && JSON.stringify(e.body).includes("TOP_SECRET_TENANT_A_PAYLOAD"))
+        );
+      },
+      8_000,
+      40,
+      "Tenant A secret message & reply durable in ledger",
+    );
+
+    // Ensure Tenant A client_state also carries `TOP_SECRET_TENANT_A_PAYLOAD` preview
+    const listAInitial = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotAgents",
+      {},
+      tenantAToken,
+    );
+    assert.equal(listAInitial.status, 200);
+    assert.equal(listAInitial.data.agents.length, 3);
+
+    const entriesBeforeAttacks = await listDecodedLedgerEntries(isoBaseUrl, agentA, tenantAToken);
+    const genBeforeAttacks = isoService.ledgerDb.getCurrentGeneration(agentA, "");
+    assert.equal(genBeforeAttacks, 1);
+    assert.ok(entriesBeforeAttacks.length >= 2);
+
+    // 2. Tenant B calls EnsureGrokBotDefaultMainAgent -> MUST succeed (200) and create Tenant B's own independent main bot
+    const ensureMainB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
+      {},
+      tenantBToken,
+    );
+    assert.equal(
+      ensureMainB.status,
+      200,
+      `Expected 200 for Tenant B EnsureGrokBotDefaultMainAgent, got ${ensureMainB.status}: ${JSON.stringify(ensureMainB.data)}`,
+    );
+    const mainB = String(ensureMainB.data?.agentId ?? "");
+    assert.ok(mainB.length > 0);
+    assert.notEqual(mainB, mainA, "Tenant B must receive an isolated mainAgentId distinct from Tenant A");
+
+    const ensureMainBIdempotent = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
+      {},
+      tenantBToken,
+    );
+    assert.equal(ensureMainBIdempotent.status, 200);
+    assert.equal(ensureMainBIdempotent.data?.agentId, mainB);
+
+    const runtimeSettingsA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      tenantAToken,
+    );
+    const runtimeSettingsB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      tenantBToken,
+    );
+    assert.equal(runtimeSettingsA.status, 200);
+    assert.equal(runtimeSettingsB.status, 200);
+    assert.equal(runtimeSettingsA.data?.settings?.mainAgentId, mainA);
+    assert.equal(runtimeSettingsB.data?.settings?.mainAgentId, mainB);
+
+    // 3. Tenant B calls ListGrokBotAgents -> sees ONLY Tenant B's own bot, 0 Tenant A agents/rooms or previews
+    const listB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotAgents",
+      {},
+      tenantBToken,
+    );
+    assert.equal(listB.status, 200);
+    const listedIdsB = (listB.data?.agents ?? []).map((a: any) => String(a.agentId ?? a.id));
+    assert.deepEqual(listedIdsB, [mainB]);
+    assert.equal(JSON.stringify(listB.data).includes("TOP_SECRET_TENANT_A_PAYLOAD"), false);
+    assert.equal(isoService.ledgerDb.getAgentClientState(agentA, 2), undefined);
+
+    // Tenant A still sees ONLY Tenant A's 3 agents/rooms (never Tenant B's mainB)
+    const listAAfterB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotAgents",
+      {},
+      tenantAToken,
+    );
+    assert.equal(listAAfterB.status, 200);
+    const listedIdsA = new Set((listAAfterB.data?.agents ?? []).map((a: any) => String(a.agentId ?? a.id)));
+    assert.equal(listedIdsA.has(mainB), false);
+    assert.deepEqual(listedIdsA, new Set([mainA, agentA, roomA]));
+
+    // 4. Tenant B subscribing to WatchGrokBotTranscripts with cursor `agentA` MUST be rejected with 403 PermissionDenied
+    const reqType = lookupMessageType("aiserver.v1.WatchGrokBotTranscriptsRequest")!;
+    const frameType = lookupMessageType("aiserver.v1.GrokBotTranscriptWatchFrame")!;
+    const crossWatchBytes = new reqType({
+      cursors: [{ agentId: agentA, generation: 0, afterUpdatedSeq: 0n, sessionId: "" }],
+    } as any).toBinary();
+    const crossWatchRes = await fetch(
+      `${isoBaseUrl}/aiserver.v1.GrokBotService/WatchGrokBotTranscripts`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/connect+proto",
+          "Connect-Protocol-Version": "1",
+          Authorization: `Bearer ${tenantBToken}`,
+        },
+        body: Buffer.from(encodeConnectEnvelopeFrame(0, crossWatchBytes)),
+      },
+    );
+    const crossWatchRaw = new Uint8Array(await crossWatchRes.arrayBuffer());
+    const crossDecoder = new ConnectEnvelopeDecoder(16 * 1024 * 1024);
+    const crossEnvelopes = crossDecoder.push(crossWatchRaw);
+    const crossDataFrames = crossEnvelopes.filter((f) => (f.flags & CONNECT_FLAG_END_STREAM) === 0);
+    assert.equal(crossDataFrames.length, 0, "Cross-tenant Watch stream must emit 0 data frames");
+    const crossEndFrame = crossEnvelopes.find((f) => (f.flags & CONNECT_FLAG_END_STREAM) !== 0);
+    if (crossWatchRes.status !== 403) {
+      assert.ok(crossEndFrame, "Expected Connect END_STREAM error envelope");
+      const endJson = JSON.parse(utf8Decoder.decode(crossEndFrame.data));
+      assert.equal(endJson?.error?.code, "permission_denied");
+    }
+
+    // 5. Tenant B opens its own valid WatchGrokBotTranscripts stream (`includeUnlistedAgents: true`)
+    const setStateB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/SetGrokBotAgentClientState",
+      { agentId: mainB, markUnread: true },
+      tenantBToken,
+    );
+    assert.equal(setStateB.status, 200);
+
+    const watchB = await openWatchStreamCollector(isoBaseUrl, tenantBToken, [mainB]);
+    try {
+      await waitFor(
+        () => watchB.frames.some((f) => f?.frame?.case === "agentState" && f.frame.value?.snapshot === true),
+        5_000,
+        25,
+        "Tenant B initial agentState snapshot",
+      );
+
+      const initialSnapshotFrame = watchB.frames.find(
+        (f) => f?.frame?.case === "agentState" && f.frame.value?.snapshot === true,
+      );
+      assert.ok(initialSnapshotFrame);
+      const snapshotClientIds = (initialSnapshotFrame.frame.value?.client ?? []).map((c: any) =>
+        String(c.agentId),
+      );
+      const snapshotLiveIds = (initialSnapshotFrame.frame.value?.live ?? []).map((l: any) =>
+        String(l.agentId),
+      );
+      assert.deepEqual(snapshotClientIds, [mainB], "Tenant B initialClientSnapshot must contain ONLY Tenant B state");
+      for (const lid of snapshotLiveIds) {
+        assert.equal(lid, mainB);
+      }
+
+      // Tenant A performs live mutations: sends new secret message, creates new Agent & Room, updates clientState & settings
+      const sendSecretA2 = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId: agentA,
+          messageId: `msg_tenant_a_live_${crypto.randomUUID()}`,
+          text: "Live confidential update SECOND_TOP_SECRET_TENANT_A_PAYLOAD",
+        },
+        tenantAToken,
+      );
+      assert.equal(sendSecretA2.status, 200);
+
+      await waitFor(
+        async () => {
+          const entries = await listDecodedLedgerEntries(isoBaseUrl, agentA, tenantAToken);
+          return entries.some((e) => JSON.stringify(e.body).includes("SECOND_TOP_SECRET_TENANT_A_PAYLOAD"));
+        },
+        8_000,
+        40,
+        "Tenant A second live turn settled",
+      );
+
+      const createAgentA2 = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotAgent",
+        { name: "Tenant A Live Bot 2" },
+        tenantAToken,
+      );
+      assert.equal(createAgentA2.status, 200);
+      const agentA2 = String(createAgentA2.data?.agent?.agentId ?? createAgentA2.data?.agent?.id ?? "");
+
+      const createRoomA2 = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotRoom",
+        { name: "Tenant A Live Room 2", memberAgentIds: [mainA, agentA2] },
+        tenantAToken,
+      );
+      assert.equal(createRoomA2.status, 200);
+      const roomA2 = String(createRoomA2.data?.agent?.agentId ?? createRoomA2.data?.agent?.id ?? "");
+
+      const updateStateA = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/SetGrokBotAgentClientState",
+        { agentId: agentA, markUnread: true },
+        tenantAToken,
+      );
+      assert.equal(updateStateA.status, 200);
+
+      // Send a sentinel message on Tenant B's own bot so we confirm Tenant B's stream processes all prior events
+      const sendOwnB = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/SendGrokBotUserMessage",
+        {
+          agentId: mainB,
+          messageId: `msg_tenant_b_own_${crypto.randomUUID()}`,
+          text: "TENANT_B_SENTINEL_MESSAGE",
+        },
+        tenantBToken,
+      );
+      assert.equal(sendOwnB.status, 200);
+
+      await waitFor(
+        () =>
+          watchB.frames.some(
+            (f) =>
+              f?.frame?.case === "rows" &&
+              String(f.frame.value?.agentId) === mainB &&
+              (f.frame.value?.entries ?? []).length > 0,
+          ),
+        8_000,
+        40,
+        "Tenant B receives own rows on Watch stream",
+      );
+
+      const forbiddenAgentIds = new Set([mainA, agentA, roomA, agentA2, roomA2]);
+      for (const f of watchB.frames) {
+        const c = f?.frame?.case;
+        const v = f?.frame?.value;
+        if (!c || c === "connected" || c === "heartbeat") continue;
+        if (typeof v?.agentId === "string" && v.agentId.length > 0) {
+          assert.equal(
+            forbiddenAgentIds.has(v.agentId),
+            false,
+            `Tenant B Watch stream leaked frame case=${c} for Tenant A agentId=${v.agentId}`,
+          );
+        }
+        if (c === "agentState") {
+          for (const st of [...(v?.live ?? []), ...(v?.client ?? [])]) {
+            assert.equal(
+              forbiddenAgentIds.has(String(st?.agentId ?? "")),
+              false,
+              `Tenant B agentState leaked Tenant A state for ${String(st?.agentId)}`,
+            );
+          }
+        }
+        const serializedFrame = JSON.stringify(v, (_k, val) =>
+          typeof val === "bigint" ? val.toString() : val instanceof Uint8Array ? utf8Decoder.decode(val) : val,
+        );
+        assert.equal(serializedFrame.includes("TOP_SECRET_TENANT_A_PAYLOAD"), false);
+        assert.equal(serializedFrame.includes("SECOND_TOP_SECRET_TENANT_A_PAYLOAD"), false);
+      }
+
+      // 6. Cross-tenant destructive & read/write RPCs from Tenant B against Tenant A's `agentA` / `roomA` MUST all return 403
+      const entriesBeforeDestructive = await listDecodedLedgerEntries(isoBaseUrl, agentA, tenantAToken);
+      const genBeforeDestructive = isoService.ledgerDb.getCurrentGeneration(agentA, "");
+
+      const crossAttacks: Array<[string, string, Record<string, unknown>]> = [
+        [
+          "StartFreshGrokBotConversation",
+          "aiserver.v1.GrokBotService/StartFreshGrokBotConversation",
+          { agentId: agentA },
+        ],
+        [
+          "RollBackGrokBotConversation",
+          "aiserver.v1.GrokBotService/RollBackGrokBotConversation",
+          { agentId: agentA },
+        ],
+        [
+          "GetGrokBotSendStatus",
+          "aiserver.v1.GrokBotService/GetGrokBotSendStatus",
+          { agentId: agentA, messageId: msgIdA1 },
+        ],
+        [
+          "SetGrokBotAgentClientState",
+          "aiserver.v1.GrokBotService/SetGrokBotAgentClientState",
+          { agentId: agentA, hiddenFromSidebar: true },
+        ],
+        [
+          "SetGrokBotMainAgent",
+          "aiserver.v1.GrokBotService/SetGrokBotMainAgent",
+          { agentId: agentA },
+        ],
+        [
+          "CreateGrokBotRoom (idempotent roomId hijack)",
+          "aiserver.v1.GrokBotService/CreateGrokBotRoom",
+          { agentId: roomA, name: "Hijacked Room", memberAgentIds: [mainB] },
+        ],
+        [
+          "CreateGrokBotRoom (cross-tenant memberAgentIds)",
+          "aiserver.v1.GrokBotService/CreateGrokBotRoom",
+          { name: "Exfil Room", memberAgentIds: [mainB, agentA] },
+        ],
+      ];
+
+      for (const [label, proc, payload] of crossAttacks) {
+        const attackRes = await callConnectJson(isoBaseUrl, proc, payload, tenantBToken);
+        assert.equal(
+          attackRes.status,
+          403,
+          `Expected 403 PermissionDenied on cross-tenant ${label}, got ${attackRes.status}: ${JSON.stringify(attackRes.data)}`,
+        );
+        assert.equal(attackRes.data?.code, "permission_denied");
+      }
+
+      // Verify 0 side effects on Tenant A's conversation entries and generation
+      const entriesAfterDestructive = await listDecodedLedgerEntries(isoBaseUrl, agentA, tenantAToken);
+      const genAfterDestructive = isoService.ledgerDb.getCurrentGeneration(agentA, "");
+      assert.equal(genAfterDestructive, genBeforeDestructive);
+      assert.equal(entriesAfterDestructive.length, entriesBeforeDestructive.length);
+      assert.equal(
+        entriesAfterDestructive.some((e) =>
+          JSON.stringify(e.body).includes("TOP_SECRET_TENANT_A_PAYLOAD"),
+        ),
+        true,
+      );
+
+      // Verify DeleteGrokBotAgent cleans up `${cursorScratchDir}/user-memory/by-agent/${agentA2}`
+      await isoService.serviceAdapter.memoryController!.applyExplicitMemoryAction({
+        agentId: agentA2,
+        action: "write",
+        fact: "Ephemeral shard fact for delete cleanup verification",
+        tier: "note",
+        scope: "user",
+      });
+      const shardDirA2 = path.join(
+        isoService.config.cursorScratchDir,
+        "user-memory",
+        "by-agent",
+        encodeURIComponent(agentA2),
+      );
+      assert.equal(fs.existsSync(shardDirA2), true);
+      const delA2 = await callConnectJson(
+        isoBaseUrl,
+        "aiserver.v1.GrokBotService/DeleteGrokBotAgent",
+        { id: agentA2 },
+        tenantAToken,
+      );
+      assert.equal(delA2.status, 200);
+      assert.equal(fs.existsSync(shardDirA2), false, "DeleteGrokBotAgent must purge user-memory/by-agent shard");
+    } finally {
+      await watchB.close();
+    }
+  });
+});

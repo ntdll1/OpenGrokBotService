@@ -17,7 +17,7 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-export function findFreeDisplay(minDisplay = 99, maxDisplay = 189) {
+export function findFreeDisplay(minDisplay = 108, maxDisplay = 189) {
   for (let d = minDisplay; d <= maxDisplay; d++) {
     const sock = `/tmp/.X11-unix/X${d}`;
     const lock = `/tmp/.X${d}-lock`;
@@ -29,7 +29,7 @@ export function findFreeDisplay(minDisplay = 99, maxDisplay = 189) {
 }
 
 export async function captureUrlOnIsolatedXvfb({ targetUrl, outPath, width = 1440, height = 900, settleMs = 1800 }) {
-  const displayNum = findFreeDisplay(99 + Math.floor(Math.random() * 40), 199);
+  const displayNum = findFreeDisplay(108, 199);
   const display = `:${displayNum}`;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `ogbs-xvfb-${displayNum}-`));
   fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });

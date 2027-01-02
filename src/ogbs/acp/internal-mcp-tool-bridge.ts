@@ -4,6 +4,7 @@ import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 
+import { OGBS_VERSION } from "../config.ts";
 import type {
   ExecutorResourceAccessor,
   SandContext,
@@ -1579,7 +1580,7 @@ export class InternalMcpToolBridge {
     this.listenHost = options.listenHost?.trim() || "127.0.0.1";
     this.requestedPort = options.listenPort ?? 0;
     this.serverName = options.serverName?.trim() || "ogbs";
-    this.serverVersion = options.serverVersion?.trim() || "0.4.0";
+    this.serverVersion = options.serverVersion?.trim() || OGBS_VERSION;
     this.maxRequestBodyBytes = options.maxRequestBodyBytes ?? DEFAULT_MAX_BODY_BYTES;
     this.steerDrainHandler = options.steerDrainHandler;
   }

@@ -413,6 +413,7 @@ export interface PersistedUserControlState {
   termsSeenAtMs: number;
   hasSeenOnboarding: boolean;
   mainAgentId: string;
+  mainAgentIdByUser?: Record<string, string>;
   pinnedAgentIds: string[];
   xChatPinnedAgentIds: string[];
   sidebarSectionsJson: unknown[];
@@ -558,6 +559,11 @@ export class GrokBotServiceAdapter {
     fs.mkdirSync(deps.config.dataDir, { recursive: true });
     this.stateFilePath = path.join(deps.config.dataDir, "control-plane-state.json");
     this.state = this.loadOrInitState();
+    this.state.mainAgentIdByUser = this.state.mainAgentIdByUser ?? {};
+    const defaultOwnerUid = this.getDefaultOwnerUserIdStr();
+    if (this.state.mainAgentId && !this.state.mainAgentIdByUser[defaultOwnerUid]) {
+      this.state.mainAgentIdByUser[defaultOwnerUid] = this.state.mainAgentId;
+    }
     if (this.state.agentOwners) {
       for (const [aid, uid] of Object.entries(this.state.agentOwners)) {
         if (typeof aid === "string" && aid.length > 0 && typeof uid === "string" && uid.length > 0) {
@@ -648,6 +654,11 @@ export class GrokBotServiceAdapter {
 
     // 3. Wire `RoutingTurnExecutionProvider` live ACP streaming sink & session resolver
     this.installAcpStreamingBridge();
+
+    // 4. Enforce per-tenant stream/snapshot/broadcast isolation on `WatchGrokBotTranscriptsHub`
+    this.deps.watchHub.setAgentAccessAuthorizer((userId: number, agentId: string) =>
+      this.canUserAccessAgent(userId, agentId),
+    );
   }
 
   private installAcpStreamingBridge(): void {
@@ -863,12 +874,67 @@ export class GrokBotServiceAdapter {
     throw err;
   }
 
+  private getDefaultOwnerUserIdStr(): string {
+    return String(this.deps.auth.getDefaultOwnerProfile().userId);
+  }
+
   private getBoundOwnerForAgent(agentId: string): string | undefined {
     const trimmed = agentId.trim();
     if (!trimmed) {
       return undefined;
     }
     return this.deps.workerPool?.getBoundUserForAgent(trimmed) ?? this.agentOwners.get(trimmed);
+  }
+
+  private canUserAccessAgent(userId: number | string, agentId: string): boolean {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return false;
+    }
+    const callerUserId = String(userId);
+    const bound = this.getBoundOwnerForAgent(trimmed);
+    if (bound !== undefined) {
+      return bound === callerUserId;
+    }
+    return callerUserId === this.getDefaultOwnerUserIdStr();
+  }
+
+  private resolveEffectiveOwnerUserId(agentId: string): number {
+    const bound = this.getBoundOwnerForAgent(agentId);
+    if (bound !== undefined) {
+      const parsed = Number.parseInt(bound, 10);
+      if (Number.isFinite(parsed) && parsed > 0) {
+        return parsed;
+      }
+    }
+    return this.deps.auth.getDefaultOwnerProfile().userId;
+  }
+
+  private getMainAgentIdForUser(userId: number | string): string {
+    const uid = String(userId);
+    const byUser = this.state.mainAgentIdByUser?.[uid];
+    if (typeof byUser === "string" && byUser.length > 0) {
+      return this.canUserAccessAgent(uid, byUser) ? byUser : "";
+    }
+    if (uid === this.getDefaultOwnerUserIdStr() && this.state.mainAgentId) {
+      return this.canUserAccessAgent(uid, this.state.mainAgentId) ? this.state.mainAgentId : "";
+    }
+    return "";
+  }
+
+  private setMainAgentIdForUser(userId: number | string, agentId: string): void {
+    const uid = String(userId);
+    if (!this.state.mainAgentIdByUser) {
+      this.state.mainAgentIdByUser = {};
+    }
+    if (agentId) {
+      this.state.mainAgentIdByUser[uid] = agentId;
+    } else {
+      delete this.state.mainAgentIdByUser[uid];
+    }
+    if (uid === this.getDefaultOwnerUserIdStr()) {
+      this.state.mainAgentId = agentId;
+    }
   }
 
   private recordAgentOwner(agentId: string, userId: number | string): void {
@@ -904,11 +970,11 @@ export class GrokBotServiceAdapter {
   ): WorkerEndpoint | undefined {
     const trimmedAgentId = typeof agentId === "string" ? agentId.trim() : "";
     const callerUserId = String(principal.userId);
-    const defaultOwnerId = String(this.deps.auth.getDefaultOwnerProfile().userId);
+    const defaultOwnerId = this.getDefaultOwnerUserIdStr();
 
     if (trimmedAgentId.length > 0) {
       const existingOwner = this.getBoundOwnerForAgent(trimmedAgentId);
-      if (existingOwner !== undefined && existingOwner !== callerUserId && !options?.isCreate) {
+      if (existingOwner !== undefined && existingOwner !== callerUserId) {
         throw ConnectRpcError.permissionDenied(
           `Agent "${trimmedAgentId}" is bound to another user`,
         );
@@ -977,6 +1043,14 @@ export class GrokBotServiceAdapter {
           termsSeenAtMs: typeof parsed.termsSeenAtMs === "number" ? parsed.termsSeenAtMs : 0,
           hasSeenOnboarding: Boolean(parsed.hasSeenOnboarding ?? true),
           mainAgentId: typeof parsed.mainAgentId === "string" ? parsed.mainAgentId : "",
+          mainAgentIdByUser:
+            typeof parsed.mainAgentIdByUser === "object" && parsed.mainAgentIdByUser !== null
+              ? Object.fromEntries(
+                  Object.entries(parsed.mainAgentIdByUser).filter(
+                    ([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "string",
+                  ),
+                )
+              : {},
           pinnedAgentIds: Array.isArray(parsed.pinnedAgentIds) ? parsed.pinnedAgentIds : [],
           xChatPinnedAgentIds: Array.isArray(parsed.xChatPinnedAgentIds) ? parsed.xChatPinnedAgentIds : [],
           sidebarSectionsJson: Array.isArray(parsed.sidebarSectionsJson) ? parsed.sidebarSectionsJson : [],
@@ -1019,6 +1093,7 @@ export class GrokBotServiceAdapter {
       termsSeenAtMs: now,
       hasSeenOnboarding: true,
       mainAgentId: "",
+      mainAgentIdByUser: {},
       pinnedAgentIds: [],
       xChatPinnedAgentIds: [],
       sidebarSectionsJson: [],
@@ -2178,8 +2253,9 @@ export class GrokBotServiceAdapter {
   private syncAgentPreviewClientState(agentId: string, userId?: number): void {
     if (!agentId || !this.deps.ledgerDb.isOpen) return;
     try {
+      const effectiveUserId = userId ?? this.resolveEffectiveOwnerUserId(agentId);
       const summary = this.deps.ledgerDb.getLatestVisibleMessageSummary(agentId, "");
-      const existing = this.deps.ledgerDb.getAgentClientState(agentId, userId);
+      const existing = this.deps.ledgerDb.getAgentClientState(agentId, effectiveUserId);
       if (summary) {
         const existingActivityMs = Number(existing?.lastActivityAtMs ?? 0n);
         if (
@@ -2209,7 +2285,7 @@ export class GrokBotServiceAdapter {
               },
             },
           },
-          userId,
+          effectiveUserId,
         );
       } else if (
         existing &&
@@ -2223,7 +2299,7 @@ export class GrokBotServiceAdapter {
             agentId,
             clearMessagePreview: true,
           },
-          userId,
+          effectiveUserId,
         );
       }
     } catch {
@@ -2267,18 +2343,23 @@ export class GrokBotServiceAdapter {
     });
   }
 
-  private buildRuntimeSettingsMessage(): Record<string, unknown> {
+  private buildRuntimeSettingsMessage(principal?: AuthenticatedPrincipal): Record<string, unknown> {
+    const effectiveMainAgentId = principal
+      ? this.getMainAgentIdForUser(principal.userId)
+      : this.state.mainAgentId;
+    const filterPinned = (ids: readonly string[]) =>
+      principal ? ids.filter((id) => this.canUserAccessAgent(principal.userId, id)) : [...ids];
     return {
       updatedAtMs: toBigIntMs(this.state.updatedAtMs, Date.now()),
-      pinnedAgents: { agentIds: [...this.state.pinnedAgentIds] },
+      pinnedAgents: { agentIds: filterPinned(this.state.pinnedAgentIds) },
       sidebarSections: { sections: [...this.state.sidebarSectionsJson] },
       hasSeenOnboarding: this.state.hasSeenOnboarding,
-      mainAgentId: this.state.mainAgentId,
+      mainAgentId: effectiveMainAgentId,
       termsSeenAtMs: toBigIntMs(this.state.termsSeenAtMs, 0),
       autoReviewInstructions: this.state.autoReviewInstructions,
       jobRole: this.state.jobRole,
       userTimeZoneOverride: this.state.userTimeZoneOverride,
-      xChatPinnedAgents: { agentIds: [...this.state.xChatPinnedAgentIds] },
+      xChatPinnedAgents: { agentIds: filterPinned(this.state.xChatPinnedAgentIds) },
     };
   }
 
@@ -2396,8 +2477,14 @@ export class GrokBotServiceAdapter {
     agentId: string,
     principal: AuthenticatedPrincipal,
   ): Promise<Record<string, unknown>> {
+    if (!this.canUserAccessAgent(principal.userId, agentId)) {
+      throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is not accessible by current user`);
+    }
     const all = await this.listRawHostAgents();
-    const byId = new Map<string, any>(all.map((a) => [String(a?.id ?? a?.agentId ?? ""), a]));
+    const visible = all.filter((a) =>
+      this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
+    );
+    const byId = new Map<string, any>(visible.map((a) => [String(a?.id ?? a?.agentId ?? ""), a]));
     const target = byId.get(agentId);
     if (!target) {
       throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
@@ -2596,21 +2683,28 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserRuntimeSettings", async () => {
-      if (!this.state.mainAgentId) {
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserRuntimeSettings", async (_req, principal) => {
+      if (!this.getMainAgentIdForUser(principal.userId)) {
         const existing = await this.listRawHostAgents();
-        const nonRooms = existing.filter((a) => !isRoomRawHostAgent(a));
-        if (nonRooms.length > 0) {
-          this.state.mainAgentId = String(nonRooms[0].id);
+        const ownedNonRooms = existing.filter(
+          (a) =>
+            !isRoomRawHostAgent(a) &&
+            this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
+        );
+        if (ownedNonRooms.length > 0) {
+          this.setMainAgentIdForUser(
+            principal.userId,
+            String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId),
+          );
           this.saveState();
         }
       }
       return {
-        settings: this.buildRuntimeSettingsMessage(),
+        settings: this.buildRuntimeSettingsMessage(principal),
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "UpdateGrokBotUserRuntimeSettings", async (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "UpdateGrokBotUserRuntimeSettings", async (req, principal) => {
       if (req?.pinnedAgents?.agentIds) {
         this.state.pinnedAgentIds = [...req.pinnedAgents.agentIds].map(String);
       }
@@ -2632,11 +2726,12 @@ export class GrokBotServiceAdapter {
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
-        agentId: this.state.mainAgentId || "",
+        agentId: this.getMainAgentIdForUser(principal.userId) || "",
         changedAtMs: Date.now(),
+        ownerUserId: principal.userId,
       });
       return {
-        settings: this.buildRuntimeSettingsMessage(),
+        settings: this.buildRuntimeSettingsMessage(principal),
       };
     });
 
@@ -2645,38 +2740,49 @@ export class GrokBotServiceAdapter {
       if (agentId) {
         this.ensurePrincipalWorkerForAgent(agentId, principal);
       }
-      this.state.mainAgentId = agentId;
+      this.setMainAgentIdForUser(principal.userId, agentId);
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
         agentId,
         changedAtMs: Date.now(),
+        ownerUserId: principal.userId,
       });
       return {
-        settings: this.buildRuntimeSettingsMessage(),
+        settings: this.buildRuntimeSettingsMessage(principal),
       };
     });
 
     registerUnary("aiserver.v1.GrokBotService", "EnsureGrokBotDefaultMainAgent", async (_req, principal) => {
       const existing = await this.listRawHostAgents();
-      const nonRooms = existing.filter((a) => !isRoomRawHostAgent(a));
-      if (this.state.mainAgentId && nonRooms.some((a) => String(a.id) === this.state.mainAgentId)) {
-        this.ensurePrincipalWorkerForAgent(this.state.mainAgentId, principal);
+      const ownedNonRooms = existing.filter(
+        (a) =>
+          !isRoomRawHostAgent(a) &&
+          this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
+      );
+      const currentMainId = this.getMainAgentIdForUser(principal.userId);
+      if (
+        currentMainId &&
+        ownedNonRooms.some((a) => String(a?.id ?? a?.agentId ?? "") === currentMainId)
+      ) {
+        this.ensurePrincipalWorkerForAgent(currentMainId, principal);
         return {
-          agentId: this.state.mainAgentId,
+          agentId: currentMainId,
           outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
         };
       }
-      if (nonRooms.length > 0) {
-        const firstId = String(nonRooms[0].id);
-        this.state.mainAgentId = firstId;
-        this.saveState();
+      if (ownedNonRooms.length > 0) {
+        const firstId = String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId);
         this.ensurePrincipalWorkerForAgent(firstId, principal);
+        this.setMainAgentIdForUser(principal.userId, firstId);
+        this.saveState();
         return {
           agentId: firstId,
           outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
         };
       }
+
+      this.ensurePrincipalWorkerForAgent(undefined, principal);
 
       const created = await this.deps.host.sandHost.transcript.createAgent(
         {
@@ -2691,9 +2797,9 @@ export class GrokBotServiceAdapter {
         },
       );
       const newId = String(created.agent.id);
-      this.state.mainAgentId = newId;
-      this.saveState();
       this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
+      this.setMainAgentIdForUser(principal.userId, newId);
+      this.saveState();
 
       const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
       await this.deps.watchHub.publishRosterChanged({
@@ -2701,6 +2807,7 @@ export class GrokBotServiceAdapter {
         agentId: newId,
         changedAtMs: Date.now(),
         agent: protoAgent,
+        ownerUserId: principal.userId,
       });
 
       return {
@@ -2745,8 +2852,11 @@ export class GrokBotServiceAdapter {
     registerUnary("aiserver.v1.GrokBotService", "ListGrokBotAgents", async (_req, principal) => {
       this.ensurePrincipalWorkerForAgent(undefined, principal);
       const all = await this.listRawHostAgents();
-      const byId = new Map<string, any>(all.map((a) => [String(a?.id ?? a?.agentId ?? ""), a]));
-      const agents = all.map((raw) => this.mapHostAgentToProto(raw, byId, principal));
+      const visible = all.filter((raw) =>
+        this.canUserAccessAgent(principal.userId, String(raw?.id ?? raw?.agentId ?? "")),
+      );
+      const byId = new Map<string, any>(visible.map((a) => [String(a?.id ?? a?.agentId ?? ""), a]));
+      const agents = visible.map((raw) => this.mapHostAgentToProto(raw, byId, principal));
       return {
         agents,
         slackConnections: [],
@@ -2757,10 +2867,23 @@ export class GrokBotServiceAdapter {
     });
 
     const handleCreateAgent = async (req: any, principal: AuthenticatedPrincipal) => {
+      const requestedAgentId =
+        typeof req?.agentId === "string" && req.agentId.trim().length > 0
+          ? req.agentId.trim()
+          : undefined;
+      if (requestedAgentId) {
+        const tm = this.deps.host.sandHost.transcript as any;
+        const alreadyExists = Boolean(tm?.sessionStore?.agentExists?.(requestedAgentId));
+        if (this.getBoundOwnerForAgent(requestedAgentId) !== undefined || alreadyExists) {
+          this.ensurePrincipalWorkerForAgent(requestedAgentId, principal);
+        }
+      }
+      this.ensurePrincipalWorkerForAgent(undefined, principal);
+
       const requestedName = String(req?.name || "Assistant").trim() || "Assistant";
       const created = await this.deps.host.sandHost.transcript.createAgent(
         {
-          ...(req?.agentId ? { id: String(req.agentId) } : {}),
+          ...(requestedAgentId ? { id: requestedAgentId } : {}),
           name: requestedName,
           description: String(req?.description ?? ""),
           title: String(req?.title ?? requestedName),
@@ -2782,11 +2905,8 @@ export class GrokBotServiceAdapter {
       const agentId = String(created.agent.id);
       this.ensurePrincipalWorkerForAgent(agentId, principal, { isCreate: true });
       let promotedMain = false;
-      if (
-        !this.state.mainAgentId &&
-        String(principal.userId) === String(this.deps.auth.getDefaultOwnerProfile().userId)
-      ) {
-        this.state.mainAgentId = agentId;
+      if (!this.getMainAgentIdForUser(principal.userId)) {
+        this.setMainAgentIdForUser(principal.userId, agentId);
         this.saveState();
         promotedMain = true;
       }
@@ -2796,12 +2916,14 @@ export class GrokBotServiceAdapter {
         agentId,
         changedAtMs: Date.now(),
         agent: protoAgent,
+        ownerUserId: principal.userId,
       });
       if (promotedMain) {
         await this.deps.watchHub.publishRosterChanged({
           kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
           agentId,
           changedAtMs: Date.now(),
+          ownerUserId: principal.userId,
         });
       }
       return {
@@ -2833,6 +2955,7 @@ export class GrokBotServiceAdapter {
         agentId,
         changedAtMs: Date.now(),
         agent: protoAgent,
+        ownerUserId: principal.userId,
       });
       return { agent: protoAgent };
     });
@@ -2859,6 +2982,29 @@ export class GrokBotServiceAdapter {
       this.deps.host.routingTurnExecutionProvider?.clearAgentRoute(agentId);
       await this.deps.host.sandHost.transcript.deleteAgents([agentId]);
       this.deps.ledgerDb.deleteAgentData(agentId);
+      try {
+        const byAgentRoot = path.resolve(this.deps.config.cursorScratchDir, "user-memory", "by-agent");
+        const shardCandidates = new Set<string>([encodeURIComponent(agentId)]);
+        if (
+          agentId !== "." &&
+          agentId !== ".." &&
+          !agentId.includes("/") &&
+          !agentId.includes("\\") &&
+          !agentId.includes("\0") &&
+          path.basename(agentId) === agentId
+        ) {
+          shardCandidates.add(agentId);
+        }
+        for (const seg of shardCandidates) {
+          if (!seg || seg === "." || seg === "..") continue;
+          const targetShardDir = path.resolve(byAgentRoot, seg);
+          if (targetShardDir.startsWith(`${byAgentRoot}${path.sep}`) && targetShardDir !== byAgentRoot) {
+            fs.rmSync(targetShardDir, { recursive: true, force: true });
+          }
+        }
+      } catch {
+        // Non-fatal user-memory shard cleanup guard
+      }
       this.agentOwners.delete(agentId);
       this.state.agentOwners = Object.fromEntries(this.agentOwners.entries());
       if (this.state.agentVoices) {
@@ -2867,12 +3013,20 @@ export class GrokBotServiceAdapter {
       if (this.state.mainAgentId === agentId) {
         this.state.mainAgentId = "";
       }
+      if (this.state.mainAgentIdByUser) {
+        for (const [uid, mid] of Object.entries(this.state.mainAgentIdByUser)) {
+          if (mid === agentId) {
+            delete this.state.mainAgentIdByUser[uid];
+          }
+        }
+      }
       this.state.pinnedAgentIds = this.state.pinnedAgentIds.filter((id) => id !== agentId);
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_DELETED,
         agentId,
         changedAtMs: Date.now(),
+        ownerUserId: principal.userId,
       });
       return {};
     });
@@ -2883,11 +3037,19 @@ export class GrokBotServiceAdapter {
         typeof req?.agentId === "string" && req.agentId.trim().length > 0
           ? req.agentId.trim()
           : undefined;
+      if (requestedRoomId) {
+        const tm = this.deps.host.sandHost.transcript as any;
+        const alreadyExists = Boolean(tm?.sessionStore?.agentExists?.(requestedRoomId));
+        if (this.getBoundOwnerForAgent(requestedRoomId) !== undefined || alreadyExists) {
+          this.ensurePrincipalWorkerForAgent(requestedRoomId, principal);
+        }
+      }
       const memberIds = await this.groupRooms.validateAndAuthorizeRoomMemberIds(
         requestedRoomId,
         req?.memberAgentIds,
         principal,
       );
+      this.ensurePrincipalWorkerForAgent(undefined, principal);
       const createdGroup = await (this.deps.host.sandHost.transcript as any).createGroup({
         ...(requestedRoomId ? { id: requestedRoomId } : {}),
         name,
@@ -2912,6 +3074,7 @@ export class GrokBotServiceAdapter {
         agentId: roomId,
         changedAtMs: Date.now(),
         agent: protoRoom,
+        ownerUserId: principal.userId,
       });
       return { agent: protoRoom };
     });
@@ -2929,6 +3092,7 @@ export class GrokBotServiceAdapter {
         agentId: roomId,
         changedAtMs: Date.now(),
         agent: protoRoom,
+        ownerUserId: principal.userId,
       });
       return { agent: protoRoom };
     });
@@ -2938,6 +3102,7 @@ export class GrokBotServiceAdapter {
       if (!agentId) {
         throw ConnectRpcError.invalidArgument("SetGrokBotAgentClientState requires agentId");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
       const existing = this.deps.ledgerDb.getAgentClientState(agentId, principal.userId);
       const now = Date.now();
       const updated = await this.deps.watchHub.updateAgentClientState(
@@ -2969,8 +3134,19 @@ export class GrokBotServiceAdapter {
     registerStream(
       "aiserver.v1.GrokBotService",
       "WatchGrokBotTranscripts",
-      async (req, writer, _principal, ctx) => {
-        await this.deps.watchHub.handleWatchStream(req, writer, ctx);
+      async (req, writer, principal, ctx) => {
+        const rawCursors = Array.isArray(req?.cursors) ? req.cursors : [];
+        for (const cursor of rawCursors) {
+          const cursorAgentId =
+            typeof cursor?.agentId === "string" ? cursor.agentId.trim() : "";
+          if (cursorAgentId.length > 0) {
+            this.ensurePrincipalWorkerForAgent(cursorAgentId, principal);
+          }
+        }
+        await this.deps.watchHub.handleWatchStream(req, writer, {
+          ...ctx,
+          userId: principal.userId,
+        });
       },
     );
 
@@ -3438,12 +3614,13 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotSendStatus", (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotSendStatus", (req, principal) => {
       const agentId = String(req?.agentId ?? "").trim();
       const messageId = String(req?.messageId ?? "").trim();
       if (!agentId || !messageId) {
         throw ConnectRpcError.invalidArgument("GetGrokBotSendStatus requires agentId and messageId");
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
 
       const found = this.lookupAcceptedSend(agentId, messageId, req?.sessionId);
       if (!found) {
@@ -3556,6 +3733,7 @@ export class GrokBotServiceAdapter {
       if (!tm?.sessionStore?.agentExists?.(agentId)) {
         throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
 
       this.bumpAgentResetEpoch(agentId);
 
@@ -3623,9 +3801,6 @@ export class GrokBotServiceAdapter {
           publishedThroughSeq: 0,
         });
         this.syncAgentPreviewClientState(agentId, principal?.userId);
-        if (principal?.userId !== undefined && principal.userId !== 1) {
-          this.syncAgentPreviewClientState(agentId);
-        }
       }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -3656,6 +3831,7 @@ export class GrokBotServiceAdapter {
       if (!tm?.sessionStore?.agentExists?.(agentId)) {
         throw ConnectRpcError.notFound(`agent not found: ${agentId}`);
       }
+      this.ensurePrincipalWorkerForAgent(agentId, principal);
 
       this.bumpAgentResetEpoch(agentId);
 
@@ -3939,9 +4115,6 @@ export class GrokBotServiceAdapter {
       }
       if (canonicalSessionId === "") {
         this.syncAgentPreviewClientState(agentId, principal?.userId);
-        if (principal?.userId !== undefined && principal.userId !== 1) {
-          this.syncAgentPreviewClientState(agentId);
-        }
       }
 
       if (this.deps.watchHub.getAgentLiveState(agentId)?.isRunning) {
@@ -4965,6 +5138,7 @@ export class GrokBotServiceAdapter {
             agentId: checkedId,
             changedAtMs: Date.now(),
             agent: protoAgent,
+            ownerUserId: principal.userId,
           });
           return { agent: protoAgent };
         }

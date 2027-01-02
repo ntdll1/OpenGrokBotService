@@ -26,8 +26,9 @@ import {
   WorkerPoolRegistry,
   type WorkerPoolRegistryOptions,
 } from "./box/worker-pool-registry.ts";
-import { loadOpenGrokBotConfig } from "./config.ts";
+import { OGBS_VERSION, loadOpenGrokBotConfig } from "./config.ts";
 import type { OpenGrokBotConfig } from "./config.ts";
+export { OGBS_VERSION };
 import { BoxVncGatewayProxy, HttpEdgeServer } from "./edge/box-vnc-gateway-proxy.ts";
 import {
   createAiAudioController,

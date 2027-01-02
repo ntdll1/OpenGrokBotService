@@ -2,6 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
+export const OGBS_VERSION = "0.5.0";
+
 export type InferenceProviderKind = "openai-chat" | "acp";
 
 export interface SandboxWorkerConfig {

@@ -983,8 +983,8 @@ describe("Milestone 4 Wave 2 (M4-T3): 45+ Method AcpSandRunner, Single-Bind Rout
     assert.equal(healthRes.status, 200);
     const healthJson = (await healthRes.json()) as { version: string; ok: boolean };
     assert.equal(healthJson.ok, true);
-    assert.equal(healthJson.version, "0.4.0");
-    assert.equal(EXPECTED_PKG_VERSION, "0.4.0");
+    assert.equal(healthJson.version, "0.5.0");
+    assert.equal(EXPECTED_PKG_VERSION, "0.5.0");
 
     // 1A. Verify single-bind TurnExecutionRegistry invariant (`bindExecutor` called once by SandHost)
     const turnExecRegistry = service.host.extensions.api(portedCore.HostExtensions.TurnExecution);

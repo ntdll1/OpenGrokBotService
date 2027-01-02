@@ -1251,9 +1251,12 @@ function probeFts5Capability(): boolean {
   }
 }
 
+const activeFtsByDbPath = new Map<string, FtsSearchController>();
+
 class SqliteFtsSearchController implements FtsSearchController {
   private readonly deps: FtsSearchControllerDeps;
   private readonly indexDbPath: string;
+  private readonly resolvedIndexDbKey: string | undefined;
   private readonly ledgerDbPath: string;
   private readonly defaultLimit: number;
   private readonly maxLimit: number;
@@ -1266,6 +1269,15 @@ class SqliteFtsSearchController implements FtsSearchController {
     this.deps = deps;
     this.indexDbPath =
       deps.indexDbPath ?? path.join(deps.config.dataDir, DEFAULT_FTS_SEARCH_DB_FILENAME);
+    this.resolvedIndexDbKey =
+      this.indexDbPath !== ":memory:" ? path.resolve(this.indexDbPath) : undefined;
+    if (this.resolvedIndexDbKey) {
+      const prev = activeFtsByDbPath.get(this.resolvedIndexDbKey);
+      if (prev && prev !== this) {
+        prev.close();
+      }
+      activeFtsByDbPath.set(this.resolvedIndexDbKey, this);
+    }
     this.ledgerDbPath =
       deps.ledgerDbPath ??
       deps.ledgerDb.dbPath ??
@@ -2756,6 +2768,9 @@ class SqliteFtsSearchController implements FtsSearchController {
   public close(): void {
     if (this.closed) return;
     this.closed = true;
+    if (this.resolvedIndexDbKey && activeFtsByDbPath.get(this.resolvedIndexDbKey) === this) {
+      activeFtsByDbPath.delete(this.resolvedIndexDbKey);
+    }
     try {
       this.unsubscribeLedger?.();
     } catch {

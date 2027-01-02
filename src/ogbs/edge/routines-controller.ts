@@ -631,6 +631,8 @@ export function buildRoutineWakePrompt(
 // RoutinesController (`*Automation*` + `1.17.0` `*Routine*` + Cron Scheduler)
 // ============================================================================
 
+const activeRoutinesByDbPath = new Map<string, RoutinesController>();
+
 export class RoutinesController {
   private readonly deps: RoutinesControllerDeps;
   private readonly config: OpenGrokBotConfig;
@@ -643,6 +645,7 @@ export class RoutinesController {
   private readonly now: () => number;
 
   private readonly dbPath: string;
+  private readonly resolvedDbPathKey: string | undefined;
   private readonly db: DatabaseSync;
   private readonly controlPlaneStatePath: string;
   private controlPlaneStateMtimeMs = -1;
@@ -671,6 +674,14 @@ export class RoutinesController {
 
     fs.mkdirSync(this.config.dataDir, { recursive: true });
     this.dbPath = deps.dbPath ?? path.join(this.config.dataDir, ROUTINES_DB_FILENAME);
+    this.resolvedDbPathKey = this.dbPath !== ":memory:" ? path.resolve(this.dbPath) : undefined;
+    if (this.resolvedDbPathKey) {
+      const prev = activeRoutinesByDbPath.get(this.resolvedDbPathKey);
+      if (prev && prev !== this && !prev.isClosed) {
+        void prev.close();
+      }
+      activeRoutinesByDbPath.set(this.resolvedDbPathKey, this);
+    }
     this.controlPlaneStatePath = path.join(this.config.dataDir, CONTROL_PLANE_STATE_FILENAME);
 
     this.db = new DatabaseSync(this.dbPath);
@@ -688,11 +699,45 @@ export class RoutinesController {
     return this.closed;
   }
 
+  public purgeAgent(agentId: string): void {
+    if (this.closed) return;
+    const trimmed = agentId.trim();
+    if (!trimmed) return;
+    this.explicitAgentOwners.delete(trimmed);
+    const cachedStore = this.hostAutomationStores.get(trimmed);
+    if (cachedStore) {
+      try {
+        cachedStore?.dir?.dispose?.();
+      } catch {}
+      this.hostAutomationStores.delete(trimmed);
+    }
+    try {
+      const autoRows = this.db
+        .prepare(`SELECT automation_id FROM agent_automations WHERE agent_id = ?`)
+        .all(trimmed) as Array<{ automation_id?: string }>;
+      for (const r of autoRows) {
+        if (r?.automation_id) {
+          this.db
+            .prepare(`DELETE FROM automation_webhook_keys WHERE automation_id = ?`)
+            .run(r.automation_id);
+        }
+      }
+      this.db.prepare(`DELETE FROM agent_automations WHERE agent_id = ?`).run(trimmed);
+      this.db.prepare(`DELETE FROM agent_routine_policies WHERE agent_id = ?`).run(trimmed);
+      this.db.prepare(`DELETE FROM agent_routine_purchases WHERE agent_id = ?`).run(trimmed);
+    } catch {
+      // Ignore cleanup errors if DB already closing
+    }
+  }
+
   public async close(): Promise<void> {
     if (this.closed) {
       return;
     }
     this.closed = true;
+    if (this.resolvedDbPathKey && activeRoutinesByDbPath.get(this.resolvedDbPathKey) === this) {
+      activeRoutinesByDbPath.delete(this.resolvedDbPathKey);
+    }
 
     if (this.schedulerTimer !== undefined) {
       clearInterval(this.schedulerTimer);

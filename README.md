@@ -1,90 +1,105 @@
-# OpenGrokBotService
+# OpenGrokBotService (`v0.5.0`)
 
-`OpenGrokBotService` is an open-source reconstruction of the `GrokBotService` control-plane server for the official **Grok Bot** desktop application (`1.17+`).
+`OpenGrokBotService` is a self-hosted, open-source reconstruction of the `GrokBotService` control-plane server for the official **Grok Bot** desktop application (`1.17.0+`).
 
-It sits between an **unmodified** official Grok Bot desktop client and one or more **unmodified** official `sand` sandbox containers, replacing the proprietary cloud backend and inference layer with standard **OpenAI `/chat/completions`** endpoints or **ACP (Agent Client Protocol)** CLI agents.
-
----
-
-## How It Works
-
-In recent versions of Grok Bot, the system is split into three parts:
-
-1. **Desktop Client (`Grok Bot 1.17+`):** Provides the user interface. When launched with `SAND_ISOLATED_DEPLOYMENT=1` and `SAND_DEV_AUTH_FLOW=0`, its built-in guard blocks all 12 official Cursor, xAI, and telemetry domains and routes all control-plane RPCs, PKCE browser sign-in, and same-origin VNC/attachment traffic to `OpenGrokBotService`. (Note: third-party public URLs pasted in chat can still be fetched by the client's link-preview renderer unless restricted by a host firewall or proxy.)
-2. **Control Plane (`OpenGrokBotService`):** Reconstructs the server-side `GrokBotService` API by lifting the agent orchestration logic originally shipped inside pre-cloud `sand-host` builds (single-agent tool loops, multi-bot rooms, background memory synthesis, and scheduled automations) into a standalone service.
-3. **Execution Sandbox (`sand` container):** Runs the official `universal:sand-box-*` container image without modification. It remains stateless and passive, executing shell commands, file operations, X11 desktop actions, and Playwright browser sessions over `:1337` (`exec-daemon`) and serving the virtual desktop over `:6080` (noVNC).
-
-`OpenGrokBotService` and `sand` communicate strictly over the network and **can be deployed independently on separate machines**.
-
-### Model and Agent Backends
-
-Instead of Cursor's proprietary `InferenceService`, `OpenGrokBotService` supports two backend modes:
-
-- **OpenAI `/chat/completions` (SSE):** Connects to any OpenAI-compatible API endpoint (OpenAI, xAI, Anthropic proxies, DeepSeek, vLLM, Ollama). `OpenGrokBotService` runs the native `sand` agent loop and maps streaming text, reasoning, and tool calls onto `PromptExecutor`.
-- **ACP (Agent Client Protocol):** Spawns or connects to an ACP-compatible CLI agent (**Claude Code**, **Codex CLI**, **Antigravity `agy`**, or **Cursor Agent / Grok Build CLI**) to support subscription-based CLI accounts. The ACP agent runs its own reasoning loop while accessing Grok Bot messaging, memory, and remote `sand:1337` sandbox tools through an internal MCP bridge.
+It sits between an **unmodified** official Grok Bot desktop client and one or more **unmodified** official `sand` sandbox containers, replacing the proprietary cloud backend and inference layer with standard **OpenAI `/v1/chat/completions`** endpoints (Path A) or **ACP (Agent Client Protocol)** CLI agents (Path B) in a strict **zero-shared-disk** architecture.
 
 ---
 
-## Usage
+## Milestone Capability Matrix (`v0.1.0` – `v0.5.0`)
 
-> **Note:** The project is currently in the design stage. The commands below describe the target deployment workflow.
+| Version | Milestone | Delivered Control-Plane & Runtime Capabilities |
+| :--- | :--- | :--- |
+| **`v0.1.0`** | **M1 — Core Bundle, PKCE Auth & Watch Stream** | Deterministic `e4c9fc7` runtime core extraction (`tools/extract-e4c9fc7.mjs`, zero proprietary code in Git), 5-byte ConnectRPC binary/JSON + gzip framing, Mode A PKCE (`/loginDeepControl`) & Mode B OIDC JWKS auth (`auth.db`), authoritative monotonic `ServerTranscriptLedgerDb` (`transcript-ledger.db`), and live `WatchGrokBotTranscriptsHub` server-streaming push. |
+| **`v0.2.0`** | **M2 — Native `SandAgentRunner` & OpenAI SSE (Path A)** | `OpenAIChatPromptExecutor` bridging `e4c9fc7` `SandAgentRunner`, `SendPipeline`, `SelfSummaryHandler`, and `SandSteerInbox` over standard `/v1/chat/completions` SSE; live token streaming, `clientNonce` deduplication, mid-turn steering, `InterruptGrokBotAgentRun`, `StartFreshGrokBotConversation`, and 3-layer `RollBackGrokBotConversation`. |
+| **`v0.3.0`** | **M3 — Decoupled Multi-Worker Remote `sand` & VNC Proxy** | Zero-shared-disk remote sandbox execution over `:1337` (`exec-daemon`) and `:1339` (`sand-window-router`) for `Shell`, FS, X11 `Computer`, and Playwright browser tools; cross-host presigned attachment & `/cursor/stores` bridge (`AgentStoreService`); tenant-isolated `WorkerPoolRegistry`; same-origin `/box-vnc/*`, `/box-fork-vnc/*`, and `/box-gateway/*` proxying (`:6080`/`:6081`/`:1340`). |
+| **`v0.4.0`** | **M4 — Four-CLI ACP Backend & Hook Steering (Path B)** | Dual-stack `RoutingTurnExecutionProvider` & 45+-method `AcpSandRunner` supervising **Claude Code** (`claude-agent-acp`), **Codex CLI** (`codex-acp`), **Antigravity** (`agy acp`), and **Cursor Agent** (`cursor-agent acp`) with optional `bwrap` isolation, fail-closed Host-A blocking, loopback `InternalMcpToolBridge`, and timer-free `bin/ogbs-steer-hook.mjs` `step_epoch` mid-turn steering. |
+| **`v0.5.0`** | **M5 — Multi-Bot Rooms, Interactive Cards, Memory, FTS5, Routines, Audio & Docker** | Out-of-the-box production mounting of all M5 subsystems: Multi-Bot `@mention` Group Rooms (`GroupRoomsController`), Scheduled Cron Routines & Automations (`RoutinesController`), Interactive `UserForm` (Mode A + Mode B write-only) & `Widget` cards (`FormsWidgetsController`), Two-Stage Memory Synthesis + Skills/Files/Library side-panels (`MemoryController`), Multi-Tenant SQLite FTS5 `SearchGrokBotTranscripts` (`FtsSearchController`), AutoReview / ConnectorGrant / Outbound Drafts / Write-Only Secret Vault (`ApprovalsDraftsController`), Message Emoji Reactions & Feedback Voting (`ReactionsController`), `AiService` `TranscribeAudio` / `TextToSpeech` + `SetGrokBotAgentVoice` (`AiAudioController`), and zero-proprietary-layer Docker packaging. |
 
-### 1. Start a `sand` Sandbox Worker (Same Host or Remote Host)
+---
 
-```bash
-docker run -d \
-  --name grokbot-sand \
-  --shm-size=2g \
-  -p 127.0.0.1:1337:1337 \
-  -p 127.0.0.1:1339:1339 \
-  -p 127.0.0.1:1340:1340 \
-  -p 127.0.0.1:6080:6080 \
-  -p 127.0.0.1:6081:6081 \
-  -e SAND_DISABLE_TELEMETRY=1 \
-  -e SAND_BOX_AUTO_UPDATE=0 \
-  -e SAND_EXEC_PEER_TOKEN=change-me-peer-token \
-  -e SAND_GATEWAY_BIND_HOST=0.0.0.0 \
-  -e SAND_GATEWAY_TOKEN=change-me-gateway-token \
-  public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest
-```
-*(Official images default `/exec-daemon` (`:1337`) and `sand-window-router` (`:1339`, used for secondary X11/browser windows) to `--auth-token local` plus optional `SAND_EXEC_PEER_TOKEN` (`x-exec-daemon-peer-token`), while `:1340` (`sand-host` desktop window status) requires an explicit `SAND_GATEWAY_TOKEN` whenever `SAND_GATEWAY_BIND_HOST=0.0.0.0` is set. Never expose `1337..1340` or `6080..6081` on a public interface: bind to `127.0.0.1` or a WireGuard/private VLAN IP.)*
+## Architecture Overview
 
-### 2. Start `OpenGrokBotService`
+1. **Desktop Client (`Grok Bot 1.17.0+`):** Unmodified official Electron desktop client. When launched with `SAND_ISOLATED_DEPLOYMENT=1` and `SAND_DEV_AUTH_FLOW=0`, its built-in guard blocks official Cursor/xAI/telemetry cloud domains and routes all ConnectRPC calls, PKCE browser sign-in, `WatchGrokBotTranscripts` streams, and same-origin VNC/attachment traffic to `OpenGrokBotService`.
+2. **Control Plane (`OpenGrokBotService`):** Runs with `inBox = false` and manages SQLite state (`auth.db`, `transcript-ledger.db`, `fts-search.db`, `routines-automations.db`, and per-agent `store.db` / `memory` / `bot-skills` under `${DATA_DIR}`). Supports both **Path A** (`INFERENCE_PROVIDER=openai-chat`) and **Path B** (`INFERENCE_PROVIDER=acp`).
+3. **Execution Sandbox (`sand` container):** Runs the unmodified official `public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest` container on the same host or a remote machine. `OpenGrokBotService` and `sand` share **zero disk volumes** and communicate strictly over authenticated HTTP/WebSocket (`:1337`, `:1339`, `:1340`, `:6080`, `:6081`).
 
-With an OpenAI-compatible `/chat/completions` endpoint:
+---
 
-```bash
-docker run -d \
-  --name open-grokbot-service \
-  -p 8443:8443 \
-  -v ./data:/data \
-  -e PUBLIC_BASE_URL=http://127.0.0.1:8443 \
-  -e ADMIN_LOGIN_PASSWORD=change-me \
-  -e INFERENCE_PROVIDER=openai-chat \
-  -e OPENAI_BASE_URL=https://api.openai.com/v1 \
-  -e OPENAI_API_KEY=sk-xxxx \
-  -e OPENAI_MODEL=gpt-4.1 \
-  -e SANDBOX_EXEC_URL=http://10.0.0.20:1337 \
-  -e SANDBOX_WINDOW_ROUTER_URL=http://10.0.0.20:1339 \
-  -e SANDBOX_EXEC_TOKEN=local \
-  -e SANDBOX_EXEC_PEER_TOKEN=change-me-peer-token \
-  -e SANDBOX_GATEWAY_URL=http://10.0.0.20:1340 \
-  -e SANDBOX_GATEWAY_TOKEN=change-me-gateway-token \
-  -e SANDBOX_VNC_URL=http://10.0.0.20:6080 \
-  -e SANDBOX_FORK_VNC_URL=http://10.0.0.20:6081 \
-  open-grokbot-service:latest
-```
+## Production Deployment (Docker & Zero-Shared-Disk Compose)
 
-Or with an ACP CLI backend (mounting the host CLI binary or credentials into the service container):
+The production `Dockerfile` bakes **zero proprietary runtime code** (`e4c9fc7-core.cjs`) into any image layer, runs as non-root `node` (Node.js 22 + `bubblewrap` + `ca-certificates`), and includes a built-in `/healthz` `HEALTHCHECK`.
 
-```bash
-  -e INFERENCE_PROVIDER=acp \
-  -e ACP_COMMAND="claude-agent-acp"
-```
+### Option A: Two-Service Zero-Shared-Disk Compose (`docker-compose.example.yml`)
 
-### 3. Launch the Official Desktop Client
+1. Extract the local runtime bundle once on the host from an official `sand-host` installation:
+   ```bash
+   E4C9FC7_SOURCE_DIR=/path/to/official/sand-host npm run extract:core
+   ```
+2. Launch both `opengrokbot-service` and the internal-only `sand-worker` (zero host ports published on `sand-worker`, zero shared volumes between containers):
+   ```bash
+   ADMIN_LOGIN_PASSWORD="change-me-strong-password" \
+   OPENAI_API_KEY="sk-xxxx" \
+   SAND_EXEC_PEER_TOKEN="change-me-peer-token" \
+   SAND_GATEWAY_TOKEN="change-me-gateway-token" \
+   docker compose -f docker-compose.example.yml up -d --build
+   ```
+   - **Mode 2 (Default in `docker-compose.example.yml`):** Mounts host-extracted `./src/ported:/app/src/ported:ro` read-only.
+   - **Mode 1 (Automatic Startup Extraction):** Instead of mounting `./src/ported`, mount an official `sand-host` directory read-only (`-v /path/to/sand-host:/opt/sand/sand-host:ro -e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`) and optional `ogbs-ported-cache:/app/ported-cache` volume; `ogbs-entrypoint.sh` extracts and caches the bundle automatically on container startup.
 
-Run the unmodified Grok Bot `1.17+` binary with isolated deployment enabled:
+3. Verify control-plane health:
+   ```bash
+   curl -fsSL http://127.0.0.1:8443/healthz
+   # {"ok":true,"service":"open-grokbot-service","version":"0.5.0","sandboxEnabled":true}
+   ```
+
+### Option B: Standalone `docker run` (Decoupled Hosts)
+
+1. **On the Sandbox Host** (bind strictly to `127.0.0.1` or a private WireGuard/VLAN IP — never expose `1337..1340` or `6080..6081` publicly):
+   ```bash
+   docker run -d \
+     --name grokbot-sand \
+     --shm-size=2g \
+     -p 127.0.0.1:1337:1337 \
+     -p 127.0.0.1:1339:1339 \
+     -p 127.0.0.1:1340:1340 \
+     -p 127.0.0.1:6080:6080 \
+     -p 127.0.0.1:6081:6081 \
+     -e SAND_DISABLE_TELEMETRY=1 \
+     -e SAND_BOX_AUTO_UPDATE=0 \
+     -e SAND_EXEC_PEER_TOKEN=change-me-peer-token \
+     -e SAND_GATEWAY_BIND_HOST=0.0.0.0 \
+     -e SAND_GATEWAY_TOKEN=change-me-gateway-token \
+     public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest
+   ```
+
+2. **On the Control-Plane Host:**
+   ```bash
+   docker build -t open-grokbot-service:0.5.0 .
+
+   docker run -d \
+     --name open-grokbot-service \
+     -p 127.0.0.1:8443:8443 \
+     -v ogbs-data:/data \
+     -v "$(pwd)/src/ported:/app/src/ported:ro" \
+     -e PUBLIC_BASE_URL=http://127.0.0.1:8443 \
+     -e ADMIN_LOGIN_PASSWORD=change-me-strong-password \
+     -e INFERENCE_PROVIDER=openai-chat \
+     -e OPENAI_BASE_URL=https://api.openai.com/v1 \
+     -e OPENAI_API_KEY=sk-xxxx \
+     -e OPENAI_MODEL=gpt-4.1 \
+     -e SANDBOX_EXEC_URL=http://10.0.0.20:1337 \
+     -e SANDBOX_WINDOW_ROUTER_URL=http://10.0.0.20:1339 \
+     -e SANDBOX_GATEWAY_URL=http://10.0.0.20:1340 \
+     -e SANDBOX_VNC_URL=http://10.0.0.20:6080 \
+     -e SANDBOX_FORK_VNC_URL=http://10.0.0.20:6081 \
+     -e SANDBOX_EXEC_TOKEN=local \
+     -e SANDBOX_EXEC_PEER_TOKEN=change-me-peer-token \
+     -e SANDBOX_GATEWAY_TOKEN=change-me-gateway-token \
+     open-grokbot-service:0.5.0
+   ```
+
+### Launching the Unmodified Official `Grok Bot 1.17.0+` Desktop Client
 
 ```bash
 SAND_ISOLATED_DEPLOYMENT=1 \
@@ -95,22 +110,83 @@ SAND_DISABLE_TELEMETRY=1 \
 SAND_DISABLE_ANALYTICS=1 \
 ./Grok_Bot_1.17.0.AppImage
 ```
-*(On macOS, export the same variables before running `/Applications/Grok Bot.app/Contents/MacOS/Grok Bot`; on Windows, set them before launching `Grok Bot.exe`. If using self-signed HTTPS on a private network, add your root CA to the operating system trust store.)*
 
-Click **Sign in** in the client; it opens `${SAND_CURSOR_WEBSITE_URL}/loginDeepControl` in your browser and completes PKCE authentication automatically.
+Click **Sign in** in the desktop client to open `${SAND_CURSOR_WEBSITE_URL}/loginDeepControl` and complete PKCE login.
 
 ---
 
-## Current Status and Known Limitations
+## Environment Variables Reference
 
-**Current Status:** Architecture and protocol verification complete; implementation has not started yet. See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for system design and [`docs/ROADMAP.md`](docs/ROADMAP.md) for planned milestones.
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LISTEN_HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Bind address for the HTTP/ConnectRPC edge server. |
+| `LISTEN_PORT` | `8443` | Northbound HTTP/WebSocket listen port (`0` selects an ephemeral port). |
+| `PUBLIC_BASE_URL` | `http://127.0.0.1:${LISTEN_PORT}` | External base URL embedded in PKCE redirects, presigned blob URLs, and VNC proxy links. |
+| `DATA_DIR` | `./data` (`/data` in Docker) | Durable control-plane directory (`auth.db`, `transcript-ledger.db`, `fts-search.db`, `routines-automations.db`, `blobs/`, `cursor-scratch/`). |
+| `ADMIN_LOGIN_PASSWORD` | `admin` | Password required by Mode A PKCE `/loginDeepControl`. Always set explicitly on non-loopback deployments. |
+| `JWT_SECRET` | Auto-generated in `${DATA_DIR}/.jwt-secret.key` | HMAC-SHA256 signing secret for access tokens, presigned blob URLs, VNC tokens, and FTS5 pagination cursors. |
+| `OIDC_JWKS_MODE` | `false` | Enables Mode B RS256 OIDC discovery & `/.well-known/jwks.json` endpoints. |
+| `OIDC_TOKEN_RELAY` | `false` | Enables Mode B OIDC token relay compatibility endpoints. |
+| `INFERENCE_PROVIDER` | `openai-chat` | Primary turn backend: `openai-chat` (Path A native `SandAgentRunner`) or `acp` (Path B ACP CLI supervisor). |
+| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Base URL for `/chat/completions`, `/audio/transcriptions` (STT), and `/audio/speech` (TTS). |
+| `OPENAI_API_KEY` | `""` | API key for OpenAI-compatible chat completions and `AiService` STT/TTS audio forwarding. |
+| `OPENAI_MODEL` | `gpt-4.1` | Default model identifier sent to `/v1/chat/completions`. |
+| `MAX_VISUAL_STEPS` | `4` | Sliding window limit for injected multimodal tool screenshot turns on Path A. |
+| `ACP_COMMAND` | `claude-agent-acp` | ACP CLI executable for Path B (`claude-agent-acp`, `codex-acp`, `agy`, `cursor-agent`). |
+| `ACP_ARGS` | `""` | Whitespace-separated arguments passed to `ACP_COMMAND` (e.g. `acp`). |
+| `ACP_STEERING_ENABLED` | `true` | Injects `bin/ogbs-steer-hook.mjs` lifecycle hooks for mid-turn `step_epoch` steering in ACP mode. |
+| `ACP_USE_BWRAP` | `false` (`true` in Compose) | Wraps ACP CLI subprocesses inside `bubblewrap` (`bwrap`) filesystem/namespace confinement. |
+| `SANDBOX_EXEC_URL` | `""` (disabled if unset) | Remote `sand` `:1337` `exec-daemon` URL (e.g. `http://sand-worker:1337`); enables remote sandbox integration when set. |
+| `SANDBOX_WINDOW_ROUTER_URL` | Derived from `SANDBOX_EXEC_URL` (`:1339`) | Remote `sand` `:1339` `sand-window-router` URL for secondary X11/browser windows. |
+| `SANDBOX_GATEWAY_URL` | Derived from `SANDBOX_EXEC_URL` (`:1340`) | Remote `sand` `:1340` desktop window status gateway URL. |
+| `SANDBOX_VNC_URL` | Derived from `SANDBOX_EXEC_URL` (`:6080`) | Remote `sand` `:6080` primary noVNC/websockify upstream URL. |
+| `SANDBOX_FORK_VNC_URL` | Derived from `SANDBOX_EXEC_URL` (`:6081`) | Remote `sand` `:6081` fork-window noVNC/websockify upstream URL. |
+| `SANDBOX_WORKER_ID` | `worker-default` | Identifier of the default sandbox worker in `WorkerPoolRegistry`. |
+| `SANDBOX_EXEC_TOKEN` | `local` | Bearer token for `sand` `:1337` / `:1339` `exec-daemon`. |
+| `SANDBOX_EXEC_PEER_TOKEN` | `undefined` | Optional `x-exec-daemon-peer-token` shared secret matching `SAND_EXEC_PEER_TOKEN`. |
+| `SANDBOX_GATEWAY_TOKEN` | `""` | Bearer token matching `SAND_GATEWAY_TOKEN` on `sand` `:1340`. |
+| `SANDBOX_WORKERS_JSON` | `undefined` | Optional JSON array defining a multi-worker pool for multi-tenant isolation. |
+| `E4C9FC7_SOURCE_DIR` | `undefined` | Container/host path to official `sand-host` files for `tools/extract-e4c9fc7.mjs`. |
+| `OGBS_PORTED_CACHE_DIR` | `/app/ported-cache` | Persistent cache directory used by `ogbs-entrypoint.sh` in Docker Mode 1. |
 
-**Known Limitations and Open Items:**
+---
 
-- **First-party cloud services are out of scope:** Proprietary server-side cards (shopping, virtual payment cards, travel, slides), multi-account human collaboration/enterprise directory features, managed OAuth connector relays, and Cursor `CloudAgent` remote coding clusters will not be implemented.
-- **Multimodal tool results on `/chat/completions`:** Standard OpenAI `/chat/completions` `tool` role messages do not accept raw image blocks (such as `Computer` or browser screenshots); screenshots returned by tools must be injected as a follow-up user image content part.
-- **Optional mid-turn steering (`turnSteer`) in ACP mode:** On `/chat/completions` (including subscription-to-API gateways such as `sub2api` or `CLIProxyAPI`), `OpenGrokBotService` runs the turn loop itself and supports mid-turn steering natively. In ACP mode, optional mid-turn steering is implemented uniformly via each CLI's public lifecycle hooks (`hooks.json` / settings hooks) without binary patching; see [`docs/spec-acp-and-steering.md`](docs/spec-acp-and-steering.md).
-- **Client version drift:** Official desktop releases evolve their ConnectRPC schema rapidly; compatibility targets `1.17.x` first and requires schema checks before upgrading the desktop binary.
+## Local Development & Verification Commands
+
+Requires **Node.js `>= 22.5.0`** (tested on Node 22 & Node 24 with native `node:sqlite` and `--experimental-transform-types`).
+
+```bash
+# 1. Install dependencies & extract local e4c9fc7 runtime core
+npm ci
+npm run extract:core
+
+# 2. Strict TypeScript typecheck (0 errors)
+npm run typecheck
+
+# 3. Start OpenGrokBotService locally
+npm start
+
+# 4. Run test suites by milestone batch
+node --experimental-transform-types --test test/m1-*.test.ts
+node --experimental-transform-types --test test/m2-*.test.ts
+node --experimental-transform-types --test test/m3-*.test.ts
+node --experimental-transform-types --test test/m4-*.test.ts
+node --experimental-transform-types --test test/m5-*.test.ts
+```
+
+Detailed architecture, binary wire specifications, and milestone plans are documented in:
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) & [`docs/IMPLEMENTATION_DESIGN.md`](docs/IMPLEMENTATION_DESIGN.md)
+- [`docs/ROADMAP.md`](docs/ROADMAP.md)
+- [`docs/spec-acp-and-steering.md`](docs/spec-acp-and-steering.md)
+- [`docs/spec-m5-forms-widgets.md`](docs/spec-m5-forms-widgets.md), [`docs/spec-m5-memory.md`](docs/spec-m5-memory.md), [`docs/spec-m5-fts-search.md`](docs/spec-m5-fts-search.md), [`docs/spec-m5-audio.md`](docs/spec-m5-audio.md), [`docs/spec-m5-approvals-drafts.md`](docs/spec-m5-approvals-drafts.md), [`docs/spec-m5-reactions.md`](docs/spec-m5-reactions.md)
+
+---
+
+## Known Scope Boundaries
+
+- **First-party cloud services remain out of scope:** Managed SaaS OAuth connector relays, proprietary shopping/travel/virtual-card widgets, enterprise multi-org directory sync, and Cursor `CloudAgent` remote clusters are intentionally excluded.
+- **HTTP/1.1 BiDi streaming (`AiService/StreamStt`):** Returns deterministic `501 Unimplemented` over HTTP/1.1 so `Grok Bot 1.17.0` falls back cleanly to unary `AiService/TranscribeAudio`.
+- **Multimodal tool screenshots on `/v1/chat/completions`:** Standard OpenAI `tool` messages do not carry raw image blocks; `OpenAIChatPromptExecutor` injects tool screenshots as follow-up user image content parts bounded by `MAX_VISUAL_STEPS`.
 
 ---
 

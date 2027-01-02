@@ -824,10 +824,16 @@ function deserializePinFromDisk(entry: any): Record<string, unknown> {
   return { pinnedAtMs };
 }
 
+const activeMemoryByWatchHub = new WeakMap<object, MemoryControllerHandle>();
+
 export function registerMemoryController(
   dispatcher: MemoryControllerRpcRegistrar | ConnectRpcDispatcher,
   deps: MemoryControllerDeps,
 ): MemoryControllerHandle {
+  const prevHandle = activeMemoryByWatchHub.get(deps.watchHub);
+  if (prevHandle) {
+    prevHandle.close();
+  }
   const blobsDir = deps.blobsDir ?? deps.fileBridge?.blobsDir ?? path.join(deps.config.dataDir, "blobs");
   fs.mkdirSync(blobsDir, { recursive: true });
   const blobOwnership = deps.blobOwnership ?? BlobOwnershipStore.forBlobsDir(blobsDir);
@@ -3086,7 +3092,7 @@ export function registerMemoryController(
     };
   };
 
-  return {
+  const controllerHandle: MemoryControllerHandle = {
     recordTurnForSynthesis(input) {
       if (closed) return;
       const agentId = String(input.agentId ?? "").trim();
@@ -3184,6 +3190,9 @@ export function registerMemoryController(
     close() {
       if (closed) return;
       closed = true;
+      if (activeMemoryByWatchHub.get(deps.watchHub) === handle) {
+        activeMemoryByWatchHub.delete(deps.watchHub);
+      }
       pendingUploads.clear();
       runningSubagentsByAgent.clear();
 
@@ -3204,4 +3213,7 @@ export function registerMemoryController(
       }
     },
   };
+  const handle: MemoryControllerHandle = controllerHandle;
+  activeMemoryByWatchHub.set(deps.watchHub, handle);
+  return handle;
 }

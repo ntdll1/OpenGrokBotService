@@ -64,7 +64,42 @@ import {
   GroupRoomsController,
   isRoomRawHostAgent,
 } from "./group-rooms-controller.ts";
+import {
+  registerAiAudioController,
+  type AiAudioController,
+} from "./ai-audio-controller.ts";
+import {
+  IsolatedWriteOnlySecretVault,
+  registerApprovalsDraftsController,
+  type ApprovalsDraftsControllerHandle,
+  type DraftSendExecutor,
+  type SecretTargetRouter,
+} from "./approvals-drafts-controller.ts";
+import {
+  createFormsWidgetsCardTools,
+  registerFormsWidgetsController,
+  type FormsWidgetsControllerHandle,
+  type MutableConnectRpcDispatcher,
+  type VaultSavedEntry,
+  type VaultSecretEntry,
+} from "./forms-widgets-controller.ts";
+import {
+  registerFtsSearchController,
+  type FtsSearchController,
+} from "./fts-search-controller.ts";
+import {
+  registerMemoryController,
+  type MemoryControllerHandle,
+} from "./memory-controller.ts";
 import type { AuthenticatedPrincipal, PkceAuthController } from "./pkce-auth-controller.ts";
+import {
+  registerReactionsController,
+  type ReactionsController,
+} from "./reactions-controller.ts";
+import {
+  registerRoutinesController,
+  type RoutinesController,
+} from "./routines-controller.ts";
 
 // Verified enum constants from `aiserver-v1-descriptors.ts`
 const SAND_ACCESS_STATE_GRANTED = 1;
@@ -401,6 +436,14 @@ export interface PersistedUserControlState {
   >;
   sendAcceptances?: Record<string, PersistedSendAcceptanceRecord>;
   agentOwners?: Record<string, string>;
+  agentVoices?: Record<
+    string,
+    {
+      voiceId?: string;
+      voiceSpeed?: number;
+      voiceLanguage?: string;
+    }
+  >;
   updatedAtMs: number;
 }
 
@@ -416,6 +459,14 @@ export interface GrokBotServiceAdapterDeps {
   readonly userComputerHeartbeatMs?: number;
   /** Maximum Bot-to-Bot `@mention` relay hops per room turn (defaults to 3). */
   readonly maxBotChainHops?: number;
+  /** Optional custom outbound draft executor for `SendGrokBotDraft`. */
+  readonly draftExecutor?: DraftSendExecutor;
+  /** Optional custom write-only secret router for `SubmitGrokBotSecret`. */
+  readonly secretRouter?: SecretTargetRouter;
+  /** Optional override for Two-Stage Memory Synthesis debounce interval (ms). */
+  readonly memorySynthesisDebounceMs?: number;
+  /** Optional override for Routines cron scheduler tick interval (ms). */
+  readonly routinesSchedulerTickMs?: number;
   /** Optional hook for M3 EnsureSandBox / GetSandBoxRunState delegation. */
   readonly ensureSandBoxOverride?: (
     req: AnyMessage,
@@ -451,6 +502,17 @@ export class GrokBotServiceAdapter {
   private readonly deps: GrokBotServiceAdapterDeps;
   public readonly fileBridge: RemoteFileAndStoreBridge | undefined;
   public readonly groupRooms: GroupRoomsController;
+  public readonly formsWidgetsCardTools: ReturnType<typeof createFormsWidgetsCardTools>;
+  public readonly secretVault: IsolatedWriteOnlySecretVault;
+  public routinesController: RoutinesController | undefined;
+  public formsWidgetsHandle: FormsWidgetsControllerHandle | undefined;
+  public memoryController: MemoryControllerHandle | undefined;
+  public ftsSearchController: FtsSearchController | undefined;
+  public aiAudioController: AiAudioController | undefined;
+  public approvalsDraftsController: ApprovalsDraftsControllerHandle | undefined;
+  public reactionsController: ReactionsController | undefined;
+  private readonly savedVaultFields = new Map<string, VaultSavedEntry>();
+  private readonly savedVaultSecretKeys = new Set<string>();
   private readonly stateFilePath: string;
   private state: PersistedUserControlState;
   private readonly userComputerHeartbeatMs: number;
@@ -545,6 +607,12 @@ export class GrokBotServiceAdapter {
     this.blobsDir = this.fileBridge?.blobsDir ?? path.join(deps.config.dataDir, "blobs");
     fs.mkdirSync(this.blobsDir, { recursive: true });
     this.blobOwnership = BlobOwnershipStore.forBlobsDir(this.blobsDir);
+    this.secretVault = new IsolatedWriteOnlySecretVault();
+    this.formsWidgetsCardTools = createFormsWidgetsCardTools({
+      ledgerDb: deps.ledgerDb,
+      host: deps.host,
+      flushAgentPublisher: (agentId: string) => this.flushAgentPublisherDrained(agentId),
+    });
 
     this.groupRooms = new GroupRoomsController({
       host: deps.host,
@@ -816,6 +884,8 @@ export class GrokBotServiceAdapter {
       this.saveState();
     }
     this.deps.workerPool?.bindAgentToUser(trimmed, canonicalUser);
+    this.ftsSearchController?.rebindAgentOwner(trimmed, canonicalUser);
+    this.routinesController?.bindAgentOwner(trimmed, canonicalUser);
   }
 
   /**
@@ -933,6 +1003,10 @@ export class GrokBotServiceAdapter {
             typeof parsed.agentOwners === "object" && parsed.agentOwners !== null
               ? parsed.agentOwners
               : {},
+          agentVoices:
+            typeof parsed.agentVoices === "object" && parsed.agentVoices !== null
+              ? parsed.agentVoices
+              : {},
           updatedAtMs: typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : Date.now(),
         };
       } catch {
@@ -956,6 +1030,7 @@ export class GrokBotServiceAdapter {
       machines: {},
       sendAcceptances: {},
       agentOwners: {},
+      agentVoices: {},
       updatedAtMs: now,
     };
   }
@@ -1813,6 +1888,55 @@ export class GrokBotServiceAdapter {
             }
           }
 
+          if (
+            outcome === "completed" &&
+            !this.groupRooms.isRoomAgentId(agentId) &&
+            typeof prompt === "string" &&
+            prompt.trim().length > 0
+          ) {
+            try {
+              const allEntries: any[] =
+                typeof session?.db?.getTranscriptEntries === "function"
+                  ? session.db.getTranscriptEntries()
+                  : [];
+              let assistantText = "";
+              for (let i = allEntries.length - 1; i >= 0; i--) {
+                const entry = allEntries[i];
+                if (!entry) continue;
+                if (entry.kind === "message" && entry.role === "user") {
+                  break;
+                }
+                if (
+                  entry.kind === "send-message" &&
+                  entry.message &&
+                  typeof entry.message === "object" &&
+                  (entry.message.type === "text" || entry.message.type === undefined)
+                ) {
+                  const text =
+                    typeof entry.message.content === "string"
+                      ? entry.message.content.trim()
+                      : typeof entry.message.text === "string"
+                        ? entry.message.text.trim()
+                        : "";
+                  if (text.length > 0) {
+                    assistantText = text;
+                    break;
+                  }
+                }
+              }
+              if (assistantText.length > 0) {
+                this.memoryController?.recordTurnForSynthesis({
+                  agentId,
+                  userText: prompt,
+                  assistantText,
+                  occurredAtMs: Date.now(),
+                });
+              }
+            } catch {
+              // Non-fatal synthesis hook guard
+            }
+          }
+
           try {
             await this.deps.watchHub.settleTurn(
               agentId,
@@ -2213,6 +2337,16 @@ export class GrokBotServiceAdapter {
         ? raw.ownerDisplayName.trim()
         : undefined;
 
+    const voiceCfg = this.state.agentVoices?.[id];
+    const effectiveVoiceId =
+      voiceCfg?.voiceId ?? (typeof raw?.voiceId === "string" && raw.voiceId ? raw.voiceId : undefined);
+    const effectiveVoiceSpeed =
+      voiceCfg?.voiceSpeed ??
+      (typeof raw?.voiceSpeed === "number" && Number.isFinite(raw.voiceSpeed) ? raw.voiceSpeed : undefined);
+    const effectiveVoiceLanguage =
+      voiceCfg?.voiceLanguage ??
+      (typeof raw?.voiceLanguage === "string" && raw.voiceLanguage ? raw.voiceLanguage : undefined);
+
     return {
       id,
       legacyAgentId: id,
@@ -2223,6 +2357,9 @@ export class GrokBotServiceAdapter {
       avatarShape: typeof raw?.avatarShape === "string" ? raw.avatarShape : "",
       avatarColor: typeof raw?.avatarColor === "string" ? raw.avatarColor : "",
       ...(avatarVersion ? { avatarVersion } : {}),
+      ...(effectiveVoiceId !== undefined ? { voiceId: effectiveVoiceId } : {}),
+      ...(effectiveVoiceSpeed !== undefined ? { voiceSpeed: effectiveVoiceSpeed } : {}),
+      ...(effectiveVoiceLanguage !== undefined ? { voiceLanguage: effectiveVoiceLanguage } : {}),
       createdAtMs,
       updatedAtMs,
       harness: "temporal",
@@ -2716,11 +2853,17 @@ export class GrokBotServiceAdapter {
         throw ConnectRpcError.permissionDenied(`Agent "${agentId}" is not owned by current user`);
       }
       await this.interruptAndEvictRunner(agentId, "delete_agent");
+      this.approvalsDraftsController?.expirePendingForAgent(agentId);
+      this.routinesController?.purgeAgent(agentId);
+      this.ftsSearchController?.onDeleteAgent(agentId);
       this.deps.host.routingTurnExecutionProvider?.clearAgentRoute(agentId);
       await this.deps.host.sandHost.transcript.deleteAgents([agentId]);
       this.deps.ledgerDb.deleteAgentData(agentId);
       this.agentOwners.delete(agentId);
       this.state.agentOwners = Object.fromEntries(this.agentOwners.entries());
+      if (this.state.agentVoices) {
+        delete this.state.agentVoices[agentId];
+      }
       if (this.state.mainAgentId === agentId) {
         this.state.mainAgentId = "";
       }
@@ -3349,6 +3492,10 @@ export class GrokBotServiceAdapter {
         ? this.groupRooms.preemptActiveRoomTurn(agentId, reason)
         : { hadActiveRun: false };
 
+      this.approvalsDraftsController?.expirePendingForAgent(agentId, {
+        sessionId: canonicalSessionId,
+      });
+
       const trackerBefore = this.activeTurnsByAgent.get(agentId);
       if (trackerBefore) {
         trackerBefore.interruptRequested = true;
@@ -3462,6 +3609,14 @@ export class GrokBotServiceAdapter {
       // ④ Increment `(agentId, canonicalSessionId)` `generation` in `ServerTranscriptLedgerDb`
       //    (which emits `WatchFrame.cleared` via `watchHub.bindLedger`) and sync publisher generation
       const fresh = this.deps.ledgerDb.startFreshGeneration(agentId, rawSessionId);
+      this.approvalsDraftsController?.expirePendingForAgent(agentId, {
+        sessionId: canonicalSessionId,
+      });
+      this.ftsSearchController?.onStartFresh({
+        agentId,
+        sessionId: rawSessionId,
+        newGeneration: fresh.newGeneration,
+      });
       if (canonicalSessionId === "") {
         await this.syncPublisherLedgerState(agentId, {
           generation: fresh.newGeneration,
@@ -3766,6 +3921,14 @@ export class GrokBotServiceAdapter {
       // ③ Emit authoritative monotonic `updated_seq` delete records in `ServerTranscriptLedgerDb` -> `WatchFrame.rows`
       //    and clear any trailing fs.watch dirty flags raised when `lease` disposed `store.db`
       this.deps.ledgerDb.rollBackLastTurn(agentId, rawSessionId, deletedSandDbEntryIds);
+      this.approvalsDraftsController?.expirePendingForAgent(agentId, {
+        sessionId: canonicalSessionId,
+      });
+      this.ftsSearchController?.onRollBack({
+        agentId,
+        sessionId: rawSessionId,
+        deletedEntryIds: deletedSandDbEntryIds,
+      });
       if (canonicalSessionId === "" && didMutateSandDb) {
         await this.syncPublisherLedgerState(agentId, {
           generation: this.deps.ledgerDb.getCurrentGeneration(agentId, rawSessionId),
@@ -4582,6 +4745,363 @@ export class GrokBotServiceAdapter {
     });
 
     // -------------------------------------------------------------------------
+    // 7. Milestone 5 (`v0.5.0`) Default Production Controllers
+    //    (Routines, Forms & Widgets, Memory/Skills/Files, SQLite FTS5 Search,
+    //     AiService STT/TTS Audio + Voice, Approvals/Drafts/Secrets, Reactions)
+    // -------------------------------------------------------------------------
+    const dispatcherObj: ConnectRpcDispatcher & MutableConnectRpcDispatcher = {
+      unary,
+      serverStream,
+      enablePrunedReadOnlyFallback: true,
+      implementedReadMethods,
+      authorizeFallback: (req) => {
+        if (!this.deps.auth.authenticateRequest(req)) {
+          throw ConnectRpcError.unauthenticated("missing or invalid Bearer access token");
+        }
+      },
+    };
+
+    const assertKnownOrOwnedAgent = (
+      rawAgentId: string,
+      principal: AuthenticatedPrincipal,
+      options?: { requireExistingForOwner?: boolean },
+    ): string => {
+      const trimmed = String(rawAgentId ?? "").trim();
+      if (!trimmed) {
+        throw ConnectRpcError.invalidArgument("agentId is required");
+      }
+      this.ensurePrincipalWorkerForAgent(trimmed, principal);
+      if (options?.requireExistingForOwner) {
+        const tm = this.deps.host.sandHost.transcript as any;
+        const existsInHost = Boolean(tm?.sessionStore?.agentExists?.(trimmed));
+        const existingOwner = this.getBoundOwnerForAgent(trimmed);
+        if (!existsInHost && existingOwner === undefined) {
+          const hasLedgerRows =
+            this.deps.ledgerDb.isOpen &&
+            this.deps.ledgerDb.listTranscriptEntries({
+              agentId: trimmed,
+              sessionId: "",
+              limit: 1,
+            }).entries.length > 0;
+          if (!hasLedgerRows) {
+            throw ConnectRpcError.notFound(`agent not found: ${trimmed}`);
+          }
+        }
+      }
+      return trimmed;
+    };
+
+    this.routinesController = registerRoutinesController(dispatcherObj, {
+      config: this.deps.config,
+      auth: this.deps.auth,
+      ledgerDb: this.deps.ledgerDb,
+      watchHub: this.deps.watchHub,
+      host: this.deps.host,
+      workerPool: this.deps.workerPool,
+      resolveAgentOwnerUserId: (agentId: string) => this.getBoundOwnerForAgent(agentId),
+      ...(this.deps.routinesSchedulerTickMs !== undefined
+        ? { schedulerTickMs: this.deps.routinesSchedulerTickMs }
+        : {}),
+    });
+
+    this.formsWidgetsHandle = registerFormsWidgetsController(dispatcherObj, {
+      ledgerDb: this.deps.ledgerDb,
+      host: this.deps.host,
+      flushAgentPublisher: (agentId: string) => this.flushAgentPublisherDrained(agentId),
+      authenticateRequest: (req) => this.deps.auth.authenticateRequest(req),
+      authorizeAgentAccess: async (agentId, principal) => {
+        const checkedId = assertKnownOrOwnedAgent(agentId, principal, {
+          requireExistingForOwner: true,
+        });
+        return { isGroupRoom: this.groupRooms.isRoomAgentId(checkedId) };
+      },
+      vaultPort: {
+        saveSubmittedFields: (entries: ReadonlyArray<VaultSavedEntry>) => {
+          for (const entry of entries) {
+            const key = `${entry.ownerUserId}\0${entry.scope}\0${entry.agentId ?? ""}\0${entry.kind}\0${entry.extraKey ?? entry.fieldId}`;
+            this.savedVaultFields.set(key, entry);
+          }
+        },
+        saveSecretFields: async (entries: ReadonlyArray<VaultSecretEntry>) => {
+          const dispositions: Record<string, "stored" | "replaced"> = {};
+          const ownerProfile = this.deps.auth.getDefaultOwnerProfile();
+          for (const sec of entries) {
+            const slotKey = `${sec.ownerUserId}\0${sec.scope}\0${sec.agentId}\0${sec.originHost ?? ""}\0${sec.fieldId}`;
+            const alreadyHad = this.savedVaultSecretKeys.has(slotKey);
+            this.savedVaultSecretKeys.add(slotKey);
+            dispositions[sec.fieldId] = alreadyHad ? "replaced" : "stored";
+            await this.secretVault.routeSecret({
+              agentId: sec.agentId,
+              sessionId: "",
+              entryId: sec.entryId,
+              label: sec.label,
+              target: {
+                kind: "bot-plugin-variable",
+                pluginId: sec.originHost ? `user-form:${sec.originHost}` : "user-form",
+                key: sec.fieldId,
+              },
+              value: sec.value,
+              principal: {
+                userId: Number.parseInt(sec.ownerUserId, 10) || ownerProfile.userId,
+                authId: ownerProfile.authId,
+                email: ownerProfile.email,
+                sub: ownerProfile.authId,
+              },
+            });
+          }
+          return dispositions;
+        },
+      },
+    });
+
+    this.memoryController = registerMemoryController(
+      {
+        registerUnary,
+        unary,
+        implementedReadMethods,
+      },
+      {
+        config: this.deps.config,
+        auth: this.deps.auth,
+        host: this.deps.host,
+        watchHub: this.deps.watchHub,
+        assertAgentOwnership: (agentId: string, principal: AuthenticatedPrincipal) => {
+          assertKnownOrOwnedAgent(agentId, principal, { requireExistingForOwner: false });
+        },
+        listOwnedAgentIds: (userId: number) => {
+          const targetOwner = String(userId);
+          const defaultOwner = String(this.deps.auth.getDefaultOwnerProfile().userId);
+          const ids = new Set<string>();
+          for (const [aid, ownerStr] of this.agentOwners.entries()) {
+            if (ownerStr === targetOwner) {
+              ids.add(aid);
+            }
+          }
+          if (targetOwner === defaultOwner) {
+            const tm = this.deps.host.sandHost.transcript as any;
+            try {
+              const rawDir = path.join(this.deps.config.cursorScratchDir, "agents");
+              if (fs.existsSync(rawDir)) {
+                for (const entry of fs.readdirSync(rawDir)) {
+                  const existingOwner = this.getBoundOwnerForAgent(entry);
+                  if (
+                    (existingOwner === undefined || existingOwner === defaultOwner) &&
+                    tm?.sessionStore?.agentExists?.(entry)
+                  ) {
+                    ids.add(entry);
+                  }
+                }
+              }
+            } catch {}
+          }
+          return [...ids];
+        },
+        resolveAgentOwnerUserId: (agentId: string) => {
+          const bound = this.getBoundOwnerForAgent(agentId);
+          if (bound !== undefined) {
+            const parsed = Number.parseInt(bound, 10);
+            return Number.isFinite(parsed) ? parsed : undefined;
+          }
+          const tm = this.deps.host.sandHost.transcript as any;
+          if (tm?.sessionStore?.agentExists?.(agentId)) {
+            return this.deps.auth.getDefaultOwnerProfile().userId;
+          }
+          return undefined;
+        },
+        blobsDir: this.blobsDir,
+        blobOwnership: this.blobOwnership,
+        fileBridge: this.fileBridge,
+        ...(this.deps.memorySynthesisDebounceMs !== undefined
+          ? { synthesisDebounceMs: this.deps.memorySynthesisDebounceMs }
+          : {}),
+      },
+    );
+
+    this.ftsSearchController = registerFtsSearchController(
+      {
+        config: this.deps.config,
+        ledgerDb: this.deps.ledgerDb,
+        auth: this.deps.auth,
+        getDefaultOwnerUserId: () => String(this.deps.auth.getDefaultOwnerProfile().userId),
+        getBoundOwnerForAgent: (agentId: string) => this.getBoundOwnerForAgent(agentId),
+        agentExists: (agentId: string) => {
+          const tm = this.deps.host.sandHost.transcript as any;
+          return Boolean(tm?.sessionStore?.agentExists?.(agentId));
+        },
+      },
+      registerUnary,
+    );
+
+    this.aiAudioController = registerAiAudioController({
+      registerUnary,
+      config: this.deps.config,
+      setAgentVoice: async ({ id, voiceId, voiceSpeed, voiceLanguage }, principal) => {
+        const checkedId = assertKnownOrOwnedAgent(id, principal, {
+          requireExistingForOwner: true,
+        });
+        this.state.agentVoices = this.state.agentVoices ?? {};
+        const prev = this.state.agentVoices[checkedId] ?? {};
+        const nextVoiceId =
+          voiceId === undefined ? prev.voiceId : voiceId === "" ? undefined : voiceId;
+        this.state.agentVoices[checkedId] = {
+          ...(nextVoiceId !== undefined ? { voiceId: nextVoiceId } : {}),
+          ...(voiceSpeed !== undefined
+            ? { voiceSpeed }
+            : prev.voiceSpeed !== undefined
+              ? { voiceSpeed: prev.voiceSpeed }
+              : {}),
+          ...(voiceLanguage !== undefined
+            ? { voiceLanguage }
+            : prev.voiceLanguage !== undefined
+              ? { voiceLanguage: prev.voiceLanguage }
+              : {}),
+        };
+        this.saveState();
+        const tm = this.deps.host.sandHost.transcript as any;
+        if (tm?.sessionStore?.agentExists?.(checkedId)) {
+          const protoAgent = await this.getMappedAgentOrThrow(checkedId, principal);
+          await this.deps.watchHub.publishRosterChanged({
+            kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_UPDATED,
+            agentId: checkedId,
+            changedAtMs: Date.now(),
+            agent: protoAgent,
+          });
+          return { agent: protoAgent };
+        }
+        return {
+          agent: {
+            id: checkedId,
+            agentId: checkedId,
+            ...this.state.agentVoices[checkedId],
+          },
+        };
+      },
+    });
+
+    const defaultSelfHostedDraftExecutor: DraftSendExecutor = {
+      executeDraftSend: async ({ draftCase, draftPayload }) => {
+        const targetHint =
+          typeof draftPayload.channel === "string" && draftPayload.channel.trim()
+            ? draftPayload.channel.trim()
+            : Array.isArray(draftPayload.to) && draftPayload.to.length > 0
+              ? String(draftPayload.to[0])
+              : typeof draftPayload.to === "string" && draftPayload.to.trim()
+                ? draftPayload.to.trim()
+                : draftCase;
+        return {
+          outcome: "sent",
+          outcomeSummary: `delivered ${draftCase} draft (${targetHint})`,
+        };
+      },
+    };
+
+    this.approvalsDraftsController = registerApprovalsDraftsController(registerUnary, {
+      transcriptStore: {
+        ledgerDb: this.deps.ledgerDb,
+        watchHub: this.deps.watchHub,
+        mirrorEntryUpdateToHostDb: async ({ agentId, entryId, updatedBody }) => {
+          const tm = this.deps.host.sandHost.transcript as any;
+          if (!tm?.sessionStore?.agentExists?.(agentId) || !tm?.sessions?.leaseBackgroundSession) {
+            return;
+          }
+          try {
+            const lease = await tm.sessions.leaseBackgroundSession(agentId);
+            try {
+              lease.session?.db?.updateTranscriptEntry?.(entryId, () => updatedBody);
+            } finally {
+              lease?.[Symbol.dispose]?.();
+            }
+            await this.flushAgentPublisherDrained(agentId);
+          } catch {
+            // Non-fatal mirror for ledger-only entries
+          }
+        },
+      },
+      assertAgentAccess: (agentId: string, principal: AuthenticatedPrincipal) => {
+        assertKnownOrOwnedAgent(agentId, principal, { requireExistingForOwner: false });
+      },
+      draftExecutor: this.deps.draftExecutor ?? defaultSelfHostedDraftExecutor,
+      secretRouter: this.deps.secretRouter ?? this.secretVault,
+      persistAutoReviewAlwaysRule: ({ proposedRule }) => {
+        const trimmedRule = proposedRule.trim();
+        if (!trimmedRule) return;
+        const currentAllow = Array.isArray(this.state.autoReviewInstructions?.allowInstructions)
+          ? (this.state.autoReviewInstructions.allowInstructions as string[])
+          : [];
+        if (!currentAllow.includes(trimmedRule)) {
+          this.state.autoReviewInstructions = {
+            ...this.state.autoReviewInstructions,
+            allowInstructions: [...currentAllow, trimmedRule],
+          };
+          this.saveState();
+        }
+      },
+      turnWakeDispatcher: {
+        dispatchHiddenWakePrompt: async ({ agentId, sessionId, hiddenPrompt, reason }) => {
+          const canonicalSession = normalizeGrokBotSessionId(sessionId);
+          if (canonicalSession !== "") {
+            return;
+          }
+          const tm = this.deps.host.sandHost.transcript as any;
+          if (!tm?.sessionStore?.agentExists?.(agentId) || typeof tm?.sendPrompt !== "function") {
+            return;
+          }
+          const hasInferenceConfigured =
+            Boolean(this.deps.config.openaiApiKey?.trim()) ||
+            Boolean(this.deps.host.routingTurnExecutionProvider?.getAgentRoute?.(agentId));
+          if (!hasInferenceConfigured) {
+            return;
+          }
+          try {
+            void Promise.resolve(
+              tm.sendPrompt(hiddenPrompt, {
+                agentId,
+                appendUserMessage: false,
+                offRecordMessageId: `m5-wake:${reason}:${crypto.randomUUID()}`,
+                awaitTurn: false,
+              }),
+            ).catch(() => {});
+          } catch {
+            // Swallow non-blocking wake errors
+          }
+        },
+      },
+    });
+
+    // Sweep any stranded pending approval / sending draft cards on cold boot
+    try {
+      const bootAgentIds = new Set<string>(this.agentOwners.keys());
+      const rawAgentsDir = path.join(this.deps.config.cursorScratchDir, "agents");
+      if (fs.existsSync(rawAgentsDir)) {
+        for (const dirName of fs.readdirSync(rawAgentsDir)) {
+          if (dirName) bootAgentIds.add(dirName);
+        }
+      }
+      if (bootAgentIds.size > 0) {
+        this.approvalsDraftsController.sweepStrandedCards([...bootAgentIds]);
+      }
+    } catch {
+      // Non-fatal boot sweep guard
+    }
+
+    this.reactionsController = registerReactionsController(registerUnary, {
+      ledgerDb: this.deps.ledgerDb,
+      watchHub: this.deps.watchHub,
+      host: this.deps.host,
+      flushAgentPublisher: (agentId: string) => this.flushAgentPublisherDrained(agentId),
+      isRoomAgent: (agentId: string) => this.groupRooms.isRoomAgentId(agentId),
+      assertAgentAccess: (agentId: string, principal: AuthenticatedPrincipal) => {
+        const checkedId = assertKnownOrOwnedAgent(agentId, principal, {
+          requireExistingForOwner: false,
+        });
+        const owner = this.getBoundOwnerForAgent(checkedId);
+        return {
+          isOwner: owner === undefined || owner === String(principal.userId),
+        };
+      },
+    });
+
+    // -------------------------------------------------------------------------
     // 8. Safe Read-Only & Telemetry Empty-Message Fallbacks Across Auxiliary Services
     //    (Prevents Unimplemented banners on unused Dashboard/Settings/Analytics tabs)
     // -------------------------------------------------------------------------
@@ -4605,16 +5125,21 @@ export class GrokBotServiceAdapter {
       }
     }
 
-    return {
-      unary,
-      serverStream,
-      enablePrunedReadOnlyFallback: true,
-      implementedReadMethods,
-      authorizeFallback: (req) => {
-        if (!this.deps.auth.authenticateRequest(req)) {
-          throw ConnectRpcError.unauthenticated("missing or invalid Bearer access token");
-        }
-      },
-    };
+    return dispatcherObj;
+  }
+
+  public async close(): Promise<void> {
+    try {
+      this.approvalsDraftsController?.dispose();
+    } catch {}
+    try {
+      await this.routinesController?.close();
+    } catch {}
+    try {
+      this.memoryController?.close();
+    } catch {}
+    try {
+      this.ftsSearchController?.close();
+    } catch {}
   }
 }

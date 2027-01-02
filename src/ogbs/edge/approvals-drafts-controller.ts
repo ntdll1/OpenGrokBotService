@@ -1017,10 +1017,16 @@ interface PendingWaiterBase<TDecision> {
 // Controller Implementation
 // ---------------------------------------------------------------------------
 
+const activeApprovalsByLedger = new WeakMap<object, ApprovalsDraftsControllerHandle>();
+
 export function registerApprovalsDraftsController(
   target: ApprovalsDraftsMountTarget,
   deps: ApprovalsDraftsControllerDeps,
 ): ApprovalsDraftsControllerHandle {
+  const prevHandle = activeApprovalsByLedger.get(deps.transcriptStore.ledgerDb);
+  if (prevHandle) {
+    prevHandle.dispose();
+  }
   const now = deps.now ?? (() => Date.now());
   const defaultApprovalTtlMs = Math.max(
     50,
@@ -2789,7 +2795,7 @@ export function registerApprovalsDraftsController(
     };
   };
 
-  return {
+  const handle: ApprovalsDraftsControllerHandle = {
     requestAutoReviewApproval(args) {
       const sessionId = normalizeGrokBotSessionId(args.sessionId);
       const entryId = args.entryId ?? crypto.randomUUID();
@@ -3085,6 +3091,9 @@ export function registerApprovalsDraftsController(
 
     dispose() {
       disposed = true;
+      if (activeApprovalsByLedger.get(deps.transcriptStore.ledgerDb) === handle) {
+        activeApprovalsByLedger.delete(deps.transcriptStore.ledgerDb);
+      }
       const disposeMap = <T>(map: Map<string, PendingWaiterBase<T>>) => {
         for (const waiter of map.values()) {
           waiter.cleanupTimers();
@@ -3099,4 +3108,6 @@ export function registerApprovalsDraftsController(
       authoredDraftByEntry.clear();
     },
   };
+  activeApprovalsByLedger.set(deps.transcriptStore.ledgerDb, handle);
+  return handle;
 }

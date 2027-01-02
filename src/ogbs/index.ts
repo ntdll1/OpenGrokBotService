@@ -29,9 +29,160 @@ import {
 import { loadOpenGrokBotConfig } from "./config.ts";
 import type { OpenGrokBotConfig } from "./config.ts";
 import { BoxVncGatewayProxy, HttpEdgeServer } from "./edge/box-vnc-gateway-proxy.ts";
-import { GrokBotServiceAdapter } from "./edge/grokbot-service-adapter.ts";
+import {
+  createAiAudioController,
+  isAudioUpstreamConfigured,
+  isPlaceholderAudioApiKey,
+  registerAiAudioController,
+  type AiAudioController,
+  type AiAudioControllerOptions,
+  type RegisterAiAudioControllerParams,
+  type SetGrokBotAgentVoiceInput,
+  type TextToSpeechInput,
+  type TextToSpeechOutput,
+  type TranscribeAudioInput,
+  type TranscribeAudioOutput,
+} from "./edge/ai-audio-controller.ts";
+import {
+  ApprovalCardExpiredError,
+  IsolatedWriteOnlySecretVault,
+  boxEnvSecretTarget,
+  buildDraftSentPrompt,
+  buildSecretProvidedAck,
+  buildSecretSaveFailedAck,
+  registerApprovalsDraftsController,
+  validateGrokBotSecretName,
+  validateGrokBotSecretValue,
+  type ApprovalsDraftsControllerDeps,
+  type ApprovalsDraftsControllerHandle,
+  type ApprovalsDraftsMountTarget,
+  type DraftExecutionOutcome,
+  type DraftSendExecutor,
+  type PendingCardRegistrationResult,
+  type ResolvedAutoReviewDecision,
+  type ResolvedConnectorGrantDecision,
+  type ResolvedLocalToolPermissionDecision,
+  type SecretRouteResult,
+  type SecretTargetRouter,
+  type TurnWakeDispatcher,
+} from "./edge/approvals-drafts-controller.ts";
+import {
+  FormsWidgetsController,
+  assertValidCardEntryId,
+  createFormsWidgetsCardTools,
+  createSandUserFormTranscriptEntry,
+  createSandWidgetTranscriptEntry,
+  isInChatNonSecretForm,
+  isModeAStructuredUserForm,
+  isSecretUserFormField,
+  registerFormsWidgetsController,
+  type BrowserFormFillerPort,
+  type ContinuationWakeRequest,
+  type FormsWidgetsControllerDeps,
+  type FormsWidgetsControllerHandle,
+  type FormsWidgetsTurnWakePort,
+  type FormsWidgetsVaultPort,
+  type SandUserFormTranscriptEntry,
+  type SandWidgetTranscriptEntry,
+  type UserFormField,
+  type UserFormFieldOutcome,
+  type UserFormRequestPayload,
+  type UserFormResolution,
+} from "./edge/forms-widgets-controller.ts";
+import {
+  buildFtsMatchQuery,
+  classifyAttachmentKind,
+  extractSearchTerms,
+  registerFtsSearchController,
+  sanitizeAttachmentSourceUrl,
+  signContinuationCursor,
+  verifyContinuationCursor,
+  type FtsSearchController,
+  type FtsSearchControllerDeps,
+  type FtsSearchRollBackParams,
+  type FtsSearchStartFreshParams,
+  type GrokBotTranscriptFileMatchWire,
+  type GrokBotTranscriptMessageMatchWire,
+  type SearchGrokBotTranscriptsResult,
+} from "./edge/fts-search-controller.ts";
+import {
+  GrokBotServiceAdapter,
+  type GrokBotServiceAdapterDeps,
+} from "./edge/grokbot-service-adapter.ts";
+import {
+  GroupRoomsController,
+  isRoomRawHostAgent,
+  type GroupRoomsControllerDeps,
+} from "./edge/group-rooms-controller.ts";
+import {
+  isMemorableExchange,
+  memoryDedupeKey,
+  memoryIdFor,
+  normalizeMemoryContent,
+  registerMemoryController,
+  type MemoryControllerDeps,
+  type MemoryControllerHandle,
+  type RunningSubagentSnapshot,
+  type UpdateStateToolActionInput,
+} from "./edge/memory-controller.ts";
 import { PkceAuthController } from "./edge/pkce-auth-controller.ts";
 import type { PkceAuthControllerOptions } from "./edge/pkce-auth-controller.ts";
+import {
+  DEFAULT_QUICK_REACTION_EMOJIS,
+  MESSAGE_ADDRESS_EXACT,
+  REACTABLE_TRANSCRIPT_ENTRY_KINDS,
+  SAND_REACTION_AGENT,
+  SAND_REACTION_SELF,
+  SAND_REACT_TO_MESSAGE_TOOL_NAME,
+  applySingleSlotReactionToggle,
+  buildReactionWakePrompt,
+  createReactionsController,
+  isUserMessageEntry,
+  normalizeMessageAddress,
+  registerReactionsController,
+  type AppendFeedbackPromptInput,
+  type ApplyAgentReactionInput,
+  type ApplyAgentReactionResult,
+  type BuildReactToMessageMcpToolOptions,
+  type FeedbackReportAuditRecord,
+  type ReactableTranscriptEntryKind,
+  type ReactionsController,
+  type ReactionsControllerDeps,
+  type SandFeedbackEntryState,
+  type SandFeedbackSentiment,
+  type SandFeedbackTranscriptEntry,
+  type SandMessageReaction,
+} from "./edge/reactions-controller.ts";
+import {
+  AUTOMATION_WAKE_CUE,
+  ROUTINES_DB_FILENAME,
+  RoutinesController,
+  SAND_AUTOMATION_MIN_INTERVAL_MS,
+  WATCH_FAMILY_AUTOMATIONS,
+  buildRoutineWakePrompt,
+  computeNextScheduleRunAtMs,
+  createRoutinesController,
+  describeScheduleHumanReadable,
+  estimateScheduleMinIntervalMs,
+  expandCronMacro,
+  parseFiveFieldCron,
+  parseFixedIntervalMs,
+  registerRoutinesController,
+  type AutomationRoutineRecord,
+  type AutomationRunHistoryEntry,
+  type CreateAutomationRoutineInput,
+  type ParsedFiveFieldCron,
+  type RoutinePurchaseRecord,
+  type RoutineTriggerSource,
+  type RoutineTurnCallback,
+  type RoutineTurnExecutionArgs,
+  type RoutineTurnExecutionOutcome,
+  type RoutinesControllerDeps,
+  type UpdateAutomationRoutinePatch,
+  type UpdateStateRoutineAction,
+  type UpdateStateRoutineInput,
+  type UpdateStateRoutineResult,
+} from "./edge/routines-controller.ts";
 import { bootOpenSandHost } from "./host/open-extension-registry.ts";
 import type { BootedOpenSandHost, OpenHostExtensionOptions } from "./host/open-extension-registry.ts";
 import { ConnectCodec } from "./proto/connect-framing.ts";
@@ -50,16 +201,155 @@ export interface BootOpenGrokBotServiceOptions {
   readonly fileBridge?: RemoteFileAndStoreBridge;
   readonly fileBridgeOptions?: Omit<Partial<RemoteFileAndStoreBridgeOptions>, "fileBox">;
   readonly userComputerHeartbeatMs?: number;
+  readonly maxBotChainHops?: number;
+  readonly draftExecutor?: DraftSendExecutor;
+  readonly secretRouter?: SecretTargetRouter;
+  readonly memorySynthesisDebounceMs?: number;
+  readonly routinesSchedulerTickMs?: number;
 }
 
 export {
+  AUTOMATION_WAKE_CUE,
   AcpProcessSupervisor,
   AcpSandRunner,
   AcpSteerCoordinator,
+  ApprovalCardExpiredError,
   BaseSandRunnerAdapter,
+  DEFAULT_QUICK_REACTION_EMOJIS,
+  FormsWidgetsController,
+  GrokBotServiceAdapter,
+  GroupRoomsController,
   InternalMcpToolBridge,
+  IsolatedWriteOnlySecretVault,
+  MESSAGE_ADDRESS_EXACT,
+  REACTABLE_TRANSCRIPT_ENTRY_KINDS,
+  ROUTINES_DB_FILENAME,
+  RoutinesController,
   RoutingTurnExecutionProvider,
+  SAND_AUTOMATION_MIN_INTERVAL_MS,
+  SAND_REACTION_AGENT,
+  SAND_REACTION_SELF,
+  SAND_REACT_TO_MESSAGE_TOOL_NAME,
+  WATCH_FAMILY_AUTOMATIONS,
+  applySingleSlotReactionToggle,
+  assertValidCardEntryId,
   bindAcpSteerDrainToMcpBridge,
+  boxEnvSecretTarget,
+  buildDraftSentPrompt,
+  buildFtsMatchQuery,
+  buildReactionWakePrompt,
+  buildRoutineWakePrompt,
+  buildSecretProvidedAck,
+  buildSecretSaveFailedAck,
+  classifyAttachmentKind,
+  computeNextScheduleRunAtMs,
+  createAiAudioController,
+  createFormsWidgetsCardTools,
+  createReactionsController,
+  createRoutinesController,
+  createSandUserFormTranscriptEntry,
+  createSandWidgetTranscriptEntry,
+  describeScheduleHumanReadable,
+  estimateScheduleMinIntervalMs,
+  expandCronMacro,
+  extractSearchTerms,
+  isAudioUpstreamConfigured,
+  isInChatNonSecretForm,
+  isMemorableExchange,
+  isModeAStructuredUserForm,
+  isPlaceholderAudioApiKey,
+  isRoomRawHostAgent,
+  isSecretUserFormField,
+  isUserMessageEntry,
+  memoryDedupeKey,
+  memoryIdFor,
+  normalizeMemoryContent,
+  normalizeMessageAddress,
+  parseFiveFieldCron,
+  parseFixedIntervalMs,
+  registerAiAudioController,
+  registerApprovalsDraftsController,
+  registerFormsWidgetsController,
+  registerFtsSearchController,
+  registerMemoryController,
+  registerReactionsController,
+  registerRoutinesController,
+  sanitizeAttachmentSourceUrl,
+  signContinuationCursor,
+  validateGrokBotSecretName,
+  validateGrokBotSecretValue,
+  verifyContinuationCursor,
+  type AiAudioController,
+  type AiAudioControllerOptions,
+  type AppendFeedbackPromptInput,
+  type ApplyAgentReactionInput,
+  type ApplyAgentReactionResult,
+  type ApprovalsDraftsControllerDeps,
+  type ApprovalsDraftsControllerHandle,
+  type ApprovalsDraftsMountTarget,
+  type AutomationRoutineRecord,
+  type AutomationRunHistoryEntry,
+  type BrowserFormFillerPort,
+  type BuildReactToMessageMcpToolOptions,
+  type ContinuationWakeRequest,
+  type CreateAutomationRoutineInput,
+  type DraftExecutionOutcome,
+  type DraftSendExecutor,
+  type FeedbackReportAuditRecord,
+  type FormsWidgetsControllerDeps,
+  type FormsWidgetsControllerHandle,
+  type FormsWidgetsTurnWakePort,
+  type FormsWidgetsVaultPort,
+  type FtsSearchController,
+  type FtsSearchControllerDeps,
+  type FtsSearchRollBackParams,
+  type FtsSearchStartFreshParams,
+  type GrokBotServiceAdapterDeps,
+  type GrokBotTranscriptFileMatchWire,
+  type GrokBotTranscriptMessageMatchWire,
+  type GroupRoomsControllerDeps,
+  type MemoryControllerDeps,
+  type MemoryControllerHandle,
+  type ParsedFiveFieldCron,
+  type PendingCardRegistrationResult,
+  type ReactableTranscriptEntryKind,
+  type ReactionsController,
+  type ReactionsControllerDeps,
+  type RegisterAiAudioControllerParams,
+  type ResolvedAutoReviewDecision,
+  type ResolvedConnectorGrantDecision,
+  type ResolvedLocalToolPermissionDecision,
+  type RoutinePurchaseRecord,
+  type RoutineTriggerSource,
+  type RoutineTurnCallback,
+  type RoutineTurnExecutionArgs,
+  type RoutineTurnExecutionOutcome,
+  type RoutinesControllerDeps,
+  type RunningSubagentSnapshot,
+  type SandFeedbackEntryState,
+  type SandFeedbackSentiment,
+  type SandFeedbackTranscriptEntry,
+  type SandMessageReaction,
+  type SandUserFormTranscriptEntry,
+  type SandWidgetTranscriptEntry,
+  type SearchGrokBotTranscriptsResult,
+  type SecretRouteResult,
+  type SecretTargetRouter,
+  type SetGrokBotAgentVoiceInput,
+  type TextToSpeechInput,
+  type TextToSpeechOutput,
+  type TranscribeAudioInput,
+  type TranscribeAudioOutput,
+  type TurnWakeDispatcher,
+  type UpdateAutomationRoutinePatch,
+  type UpdateStateRoutineAction,
+  type UpdateStateRoutineInput,
+  type UpdateStateRoutineResult,
+  type UpdateStateToolActionInput,
+  type UserFormField,
+  type UserFormFieldOutcome,
+  type UserFormRequestPayload,
+  type UserFormResolution,
 };
 
 export interface RunningOpenGrokBotService {
@@ -113,6 +403,7 @@ export async function bootOpenGrokBotService(
   runtimeConfig.sandboxEnabled = workerPool.isEnabled();
 
   let host: BootedOpenSandHost | undefined;
+  let serviceAdapter: GrokBotServiceAdapter | undefined;
   let httpServer: HttpEdgeServer | undefined;
   let boxProxy: BoxVncGatewayProxy | undefined;
   let routingSandBox: RoutingWorkerSandBox | undefined;
@@ -160,7 +451,7 @@ export async function bootOpenGrokBotService(
       });
     }
 
-    const serviceAdapter = new GrokBotServiceAdapter({
+    serviceAdapter = new GrokBotServiceAdapter({
       config: runtimeConfig,
       auth,
       host,
@@ -170,6 +461,11 @@ export async function bootOpenGrokBotService(
       fileBox: candidateFileBox,
       fileBridge,
       userComputerHeartbeatMs: options?.userComputerHeartbeatMs,
+      maxBotChainHops: options?.maxBotChainHops,
+      draftExecutor: options?.draftExecutor,
+      secretRouter: options?.secretRouter,
+      memorySynthesisDebounceMs: options?.memorySynthesisDebounceMs,
+      routinesSchedulerTickMs: options?.routinesSchedulerTickMs,
     });
 
     const codec = new ConnectCodec();
@@ -198,8 +494,10 @@ export async function bootOpenGrokBotService(
       }
       isShutDown = true;
 
+      const activeAdapter = serviceAdapter;
       await httpServer?.close();
       boxProxy?.close();
+      await activeAdapter?.close();
       await watchHub.close();
       await host?.acpSupervisor.closeAll();
       await host?.internalMcpBridge.close();
@@ -232,6 +530,7 @@ export async function bootOpenGrokBotService(
   } catch (err) {
     try { await httpServer?.close(); } catch {}
     try { boxProxy?.close(); } catch {}
+    try { await serviceAdapter?.close(); } catch {}
     try { await watchHub.close(); } catch {}
     try { await host?.acpSupervisor.closeAll(); } catch {}
     try { await host?.internalMcpBridge.close(); } catch {}
@@ -251,7 +550,7 @@ export async function shutdownService(service: RunningOpenGrokBotService): Promi
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const running = await bootOpenGrokBotService();
   console.log(
-    `[OpenGrokBotService] v0.4.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
+    `[OpenGrokBotService] v0.5.0 listening on ${running.listenUrl} (dataDir=${running.config.dataDir})`,
   );
 
   const onSignal = async (sig: string) => {

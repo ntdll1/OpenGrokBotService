@@ -1653,7 +1653,7 @@ export class HttpEdgeServer {
       const body = JSON.stringify({
         ok: true,
         service: "open-grokbot-service",
-        version: "0.4.0",
+        version: "0.5.0",
         sandboxEnabled: this.config.sandboxEnabled,
       });
       res.writeHead(200, {

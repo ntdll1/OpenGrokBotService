@@ -1,6 +1,6 @@
 {
   "name": "open-grokbot-service",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Self-hosted reconstruction of GrokBotService for unmodified Grok Bot 1.17+ desktop clients and sand workers",
   "license": "MIT",
   "type": "module",

@@ -1728,7 +1728,7 @@ export async function bootOpenSandHost(
   const internalMcpBridge =
     options?.internalMcpBridge ??
     new InternalMcpToolBridge({
-      serverVersion: "0.4.0",
+      serverVersion: "0.5.0",
       ...options?.internalMcpBridgeOptions,
     });
   if (!internalMcpBridge.getSteerDrainHandler()) {

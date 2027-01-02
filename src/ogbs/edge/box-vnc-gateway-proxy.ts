@@ -161,6 +161,7 @@ export class InProcessGatewayHttpError extends Error {
 export interface ScreenSeatReservation {
   readonly workerId: string;
   readonly userId: string;
+  readonly boxId?: string;
   readonly kind: string;
   readonly reservationId: string;
   readonly updatedAtMs: number;
@@ -211,7 +212,7 @@ export interface InProcessBoxGatewayBackend {
     ctx: InProcessGatewayRequestContext,
   ): Promise<null>;
   setScreenSeat(
-    args: { id: string },
+    args: { id: string; boxId?: string },
     ctx: InProcessGatewayRequestContext,
   ): Promise<boolean>;
   getHostSettings(
@@ -229,6 +230,7 @@ export interface CreateOpenSandHostGatewayBackendOptions {
   readonly host: BootedOpenSandHost;
   readonly config: OpenGrokBotConfig;
   readonly workerPool?: WorkerPoolRegistry;
+  readonly resolveAgentOwnerUserId?: (agentId: string) => string | undefined;
   /** Short `:1337` reachability probe timeout in ms (defaults to `1500`). */
   readonly probeTimeoutMs?: number;
   /** Micro-cache TTL in ms for healthy `:1337` reachability results (defaults to `400`). */
@@ -1342,12 +1344,78 @@ export function createOpenSandHostGatewayBackend(
     return options.workerPool ?? resolveForeverBoxApi()?.pool;
   };
 
-  const assertAgentAccessibleByUser = (agentId: string, userId: number | string): void => {
-    const pool = resolvePool();
-    if (!pool) {
-      return;
+  const controlPlaneStatePath = path.join(config.dataDir, "control-plane-state.json");
+  let cachedStateMtimeMs = -1;
+  let cachedAgentOwners: Record<string, string> = {};
+  let cachedAgentIdByLegacyId: Record<string, string> = {};
+
+  const readControlPlaneAgentMaps = (): {
+    agentOwners: Record<string, string>;
+    agentIdByLegacyId: Record<string, string>;
+  } => {
+    try {
+      const stat = fs.statSync(controlPlaneStatePath);
+      if (stat.mtimeMs !== cachedStateMtimeMs) {
+        const parsed = JSON.parse(fs.readFileSync(controlPlaneStatePath, "utf8")) as Record<
+          string,
+          unknown
+        >;
+        cachedAgentOwners = isPlainRecord(parsed.agentOwners)
+          ? (Object.fromEntries(
+              Object.entries(parsed.agentOwners).filter(
+                ([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0,
+              ),
+            ) as Record<string, string>)
+          : {};
+        cachedAgentIdByLegacyId = isPlainRecord(parsed.agentIdByLegacyAgentId)
+          ? (Object.fromEntries(
+              Object.entries(parsed.agentIdByLegacyAgentId).filter(
+                ([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "string" && v.length > 0,
+              ),
+            ) as Record<string, string>)
+          : {};
+        cachedStateMtimeMs = stat.mtimeMs;
+      }
+    } catch {
+      // Non-fatal when control-plane-state.json has not been written yet
     }
-    const boundOwner = pool.getBoundUserForAgent(agentId);
+    return {
+      agentOwners: cachedAgentOwners,
+      agentIdByLegacyId: cachedAgentIdByLegacyId,
+    };
+  };
+
+  const resolveBoundOwnerForAgent = (agentId: string): string | undefined => {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return undefined;
+    }
+    const pool = resolvePool();
+    const poolBound = pool?.getBoundUserForAgent(trimmed);
+    if (poolBound !== undefined) {
+      return poolBound;
+    }
+    const customBound = options.resolveAgentOwnerUserId?.(trimmed);
+    if (customBound !== undefined) {
+      return customBound;
+    }
+    const { agentOwners, agentIdByLegacyId } = readControlPlaneAgentMaps();
+    if (agentOwners[trimmed] !== undefined) {
+      return agentOwners[trimmed];
+    }
+    const mappedAgentId = agentIdByLegacyId[trimmed];
+    if (mappedAgentId !== undefined) {
+      return (
+        pool?.getBoundUserForAgent(mappedAgentId) ??
+        options.resolveAgentOwnerUserId?.(mappedAgentId) ??
+        agentOwners[mappedAgentId]
+      );
+    }
+    return undefined;
+  };
+
+  const assertAgentAccessibleByUser = (agentId: string, userId: number | string): void => {
+    const boundOwner = resolveBoundOwnerForAgent(agentId);
     if (boundOwner !== undefined && boundOwner !== String(userId)) {
       throw new InProcessGatewayHttpError(
         403,
@@ -1358,11 +1426,7 @@ export function createOpenSandHostGatewayBackend(
   };
 
   const canUserReceiveAgentEvent = (agentId: string, userId: number | string): boolean => {
-    const pool = resolvePool();
-    if (!pool) {
-      return true;
-    }
-    const boundOwner = pool.getBoundUserForAgent(agentId);
+    const boundOwner = resolveBoundOwnerForAgent(agentId);
     return boundOwner === undefined || boundOwner === String(userId);
   };
 
@@ -1691,7 +1755,7 @@ export function createOpenSandHostGatewayBackend(
     },
 
     async setScreenSeat(
-      args: { id: string },
+      args: { id: string; boxId?: string },
       ctx: InProcessGatewayRequestContext,
     ): Promise<boolean> {
       const rawSeat = args.id.trim();
@@ -1700,11 +1764,20 @@ export function createOpenSandHostGatewayBackend(
           errorCode: "invalid_gateway_args",
         });
       }
-      const nowMs = now();
-      pruneExpiredScreenSeats(nowMs);
+      const boxId =
+        typeof args.boxId === "string" && args.boxId.trim().length > 0
+          ? args.boxId.trim()
+          : undefined;
+      if (boxId !== undefined && boxId.length > 256) {
+        throw new InProcessGatewayHttpError(400, "setScreenSeat: invalid boxId", {
+          errorCode: "invalid_gateway_args",
+        });
+      }
 
       const isRelease = rawSeat.startsWith("-");
-      const stripped = rawSeat.startsWith("+") || rawSeat.startsWith("-") ? rawSeat.slice(1) : rawSeat;
+      const stripped = (
+        rawSeat.startsWith("+") || rawSeat.startsWith("-") ? rawSeat.slice(1) : rawSeat
+      ).trim();
       const colonIdx = stripped.indexOf(":");
       const kind = colonIdx > 0 ? stripped.slice(0, colonIdx).trim() : "interactive";
       const reservationId = (colonIdx > 0 ? stripped.slice(colonIdx + 1) : stripped).trim();
@@ -1714,22 +1787,36 @@ export function createOpenSandHostGatewayBackend(
         });
       }
 
+      // Enforce cross-tenant isolation on `boxId` and any known agent-bound `stripped` / `reservationId`
+      // while allowing uncontested random seat UUIDs (`+control:<randomSeatUuid>`) for valid tenants.
+      if (boxId !== undefined) {
+        assertAgentAccessibleByUser(boxId, ctx.userId);
+      }
+      assertAgentAccessibleByUser(stripped, ctx.userId);
+      if (reservationId !== stripped) {
+        assertAgentAccessibleByUser(reservationId, ctx.userId);
+      }
+
+      const nowMs = now();
+      pruneExpiredScreenSeats(nowMs);
+
       const userKey = String(ctx.userId);
       const mapKey = `${ctx.worker.workerId}|${userKey}|${kind}|${reservationId}`;
       if (isRelease) {
         screenSeats.delete(mapKey);
-        return true;
+        return false;
       }
 
       screenSeats.set(mapKey, {
         workerId: ctx.worker.workerId,
         userId: userKey,
+        ...(boxId !== undefined ? { boxId } : {}),
         kind,
         reservationId,
         updatedAtMs: nowMs,
         expiresAtMs: nowMs + screenSeatTtlMs,
       });
-      return true;
+      return false;
     },
 
     async getHostSettings(ctx: InProcessGatewayRequestContext): Promise<Record<string, unknown>> {
@@ -2528,8 +2615,28 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
           return;
         }
         const parsedBody = await readGatewayJsonBody(req);
-        const { id } = extractRequiredIdArg("setScreenSeat", parsedBody, queryParams);
-        const result = await backend.setScreenSeat({ id }, ctx);
+        const { id, argsRecord } = extractRequiredIdArg("setScreenSeat", parsedBody, queryParams);
+        const rawBoxId =
+          argsRecord.boxId ??
+          argsRecord.box_id ??
+          queryParams.get("boxId") ??
+          queryParams.get("box_id");
+        if (rawBoxId !== undefined && rawBoxId !== null && typeof rawBoxId !== "string") {
+          throw new InProcessGatewayHttpError(400, "setScreenSeat: boxId must be a string", {
+            errorCode: "invalid_gateway_args",
+          });
+        }
+        const boxId =
+          typeof rawBoxId === "string" && rawBoxId.trim().length > 0
+            ? rawBoxId.trim()
+            : undefined;
+        const result = await backend.setScreenSeat(
+          {
+            id,
+            ...(boxId !== undefined ? { boxId } : {}),
+          },
+          ctx,
+        );
         writeGatewayJson(res, 200, result);
         return;
       }

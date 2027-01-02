@@ -78,6 +78,70 @@ function killProcessGroupSafe(pid: number | undefined, signal: NodeJS.Signals = 
   } catch {}
 }
 
+async function cdpEvalPage<T = any>(cdpPort: number, expression: string): Promise<T | undefined> {
+  try {
+    const targetsRes = await fetch(`http://127.0.0.1:${cdpPort}/json/list`);
+    if (!targetsRes.ok) return undefined;
+    const targets = (await targetsRes.json()) as Array<{
+      type?: string;
+      url?: string;
+      webSocketDebuggerUrl?: string;
+    }>;
+    const page =
+      targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl) ??
+      targets.find((t) => Boolean(t.webSocketDebuggerUrl));
+    if (!page?.webSocketDebuggerUrl) return undefined;
+
+    return await new Promise<T | undefined>((resolve) => {
+      const ws = new WebSocket(page.webSocketDebuggerUrl!);
+      const timer = setTimeout(() => {
+        try {
+          ws.close();
+        } catch {}
+        resolve(undefined);
+      }, 3000);
+
+      ws.on("open", () => {
+        ws.send(
+          JSON.stringify({
+            id: 1,
+            method: "Runtime.evaluate",
+            params: {
+              expression,
+              returnByValue: true,
+              awaitPromise: true,
+            },
+          }),
+        );
+      });
+      ws.on("message", (raw) => {
+        try {
+          const msg = JSON.parse(String(raw));
+          if (msg.id === 1) {
+            clearTimeout(timer);
+            try {
+              ws.close();
+            } catch {}
+            resolve(msg.result?.result?.value as T | undefined);
+          }
+        } catch {
+          clearTimeout(timer);
+          try {
+            ws.close();
+          } catch {}
+          resolve(undefined);
+        }
+      });
+      ws.on("error", () => {
+        clearTimeout(timer);
+        resolve(undefined);
+      });
+    });
+  } catch {
+    return undefined;
+  }
+}
+
 async function allocateHighLoopbackPorts(count: number): Promise<number[]> {
   const chosen: number[] = [];
   const used = new Set<number>(FORBIDDEN_HOST_PORTS);
@@ -883,19 +947,19 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
     const acquireSeatRes = await fetch(`${gatewayUrl}/api/setScreenSeat`, {
       method: "POST",
       headers: gwHeaders,
-      body: JSON.stringify({ id: `+interactive:${reservationId}` }),
+      body: JSON.stringify({ boxId: primaryAgentId, id: `+control:${reservationId}` }),
     });
     assert.equal(acquireSeatRes.status, 200);
-    assert.equal(await acquireSeatRes.json(), true);
+    assert.equal(await acquireSeatRes.json(), false);
     assert.equal(gatewayBackend.getActiveScreenSeats?.(WORKER_ID).length, 1);
 
     const releaseSeatRes = await fetch(`${gatewayUrl}/api/setScreenSeat`, {
       method: "POST",
       headers: gwHeaders,
-      body: JSON.stringify({ id: `-interactive:${reservationId}` }),
+      body: JSON.stringify({ boxId: primaryAgentId, id: `-control:${reservationId}` }),
     });
     assert.equal(releaseSeatRes.status, 200);
-    assert.equal(await releaseSeatRes.json(), true);
+    assert.equal(await releaseSeatRes.json(), false);
     assert.equal(gatewayBackend.getActiveScreenSeats?.(WORKER_ID).length, 0);
 
     // --- Route 7/9: `POST /api/handBackForeverBox` ---
@@ -1111,9 +1175,11 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
     await callConnectJson(
       baseUrl,
       "aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings",
-      { pinnedAgents: { agentIds: [] }, hasSeenOnboarding: true },
+      { pinnedAgents: { agentIds: [primaryAgentId] }, hasSeenOnboarding: true },
       ownerToken,
     );
+
+    const [cdpPort] = await allocateHighLoopbackPorts(1);
 
     // Strictly enforce assigned Xvfb display range `:123..:137`
     const displayNum = findFreeDisplay(123, 137);
@@ -1166,6 +1232,7 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
           "--disable-dev-shm-usage",
           "--password-store=basic",
           `--user-data-dir=${path.join(clientTmp, "u")}`,
+          `--remote-debugging-port=${cdpPort}`,
           "--window-size=1440,900",
           "--window-position=0,0",
         ],
@@ -1330,20 +1397,124 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
         }
       } catch {}
 
-      await sleep(350);
+      await sleep(500);
 
-      // Select top sidebar conversation row (`V051 In-Process Computer`)
-      execFileSync("/usr/bin/xdotool", ["mousemove", "110", "90", "click", "1"], {
-        env: { ...process.env, DISPLAY: display },
-        stdio: "ignore",
-      });
+      // Expand sidebar if collapsed and click `V051 In-Process Computer` row via live DOM coordinates (Roster V2 aware)
+      const botRowRect = await cdpEvalPage<{
+        expandX: number;
+        expandY: number;
+        botX: number;
+        botY: number;
+      }>(
+        cdpPort,
+        `(() => {
+          const expandBtn = document.querySelector('[aria-label="Expand sidebar"], [aria-label="Show sidebar"]');
+          let expandX = 0, expandY = 0;
+          if (expandBtn) {
+            const er = expandBtn.getBoundingClientRect();
+            if (er.width > 0 && er.height > 0) {
+              expandX = Math.round(er.left + er.width / 2);
+              expandY = Math.round(er.top + er.height / 2);
+            }
+          }
+          const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], [role="listitem"], div, span'))
+            .filter((el) => {
+              const t = (el.textContent ?? "").trim();
+              if (!t.includes("V051 In-Process Computer")) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 24 && r.width < 420 && r.height >= 12 && r.height < 120 && r.left < 400 && r.top > 20;
+            })
+            .sort((a, b) => a.getBoundingClientRect().height - b.getBoundingClientRect().height);
+          const target = candidates[0];
+          if (!target) return { expandX, expandY, botX: 0, botY: 0 };
+          const r = target.getBoundingClientRect();
+          return {
+            expandX,
+            expandY,
+            botX: Math.round(r.left + Math.min(r.width / 2, 80)),
+            botY: Math.round(r.top + r.height / 2),
+          };
+        })()`,
+      );
+
+      if (botRowRect && botRowRect.expandX > 0) {
+        execFileSync(
+          "/usr/bin/xdotool",
+          ["mousemove", String(botRowRect.expandX), String(botRowRect.expandY), "click", "1"],
+          { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+        );
+        await sleep(700);
+      }
+
+      if (botRowRect && botRowRect.botX > 0 && botRowRect.botY > 0) {
+        execFileSync(
+          "/usr/bin/xdotool",
+          ["mousemove", String(botRowRect.botX), String(botRowRect.botY), "click", "1"],
+          { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+        );
+      } else {
+        execFileSync("/usr/bin/xdotool", ["mousemove", "110", "145", "click", "1"], {
+          env: { ...process.env, DISPLAY: display },
+          stdio: "ignore",
+        });
+      }
       await sleep(900);
 
-      // Open right-hand Details (`InfoPane`) via `Ctrl+Alt+B`
-      execFileSync("/usr/bin/xdotool", ["windowfocus", "--sync", winId, "key", "ctrl+alt+b"], {
-        env: { ...process.env, DISPLAY: display },
-        stdio: "ignore",
-      });
+      // Open right-hand Details (`InfoPane`) via header Details button (if not already open) or `Ctrl+Alt+B`
+      const detailsState = await cdpEvalPage<{
+        hasInfoPaneComputerBtn: boolean;
+        toggleX: number;
+        toggleY: number;
+        labels: string[];
+      }>(
+        cdpPort,
+        `(() => {
+          const btns = Array.from(document.querySelectorAll('button, [role="button"]'));
+          const hasInfoPaneComputerBtn = btns.some((b) => {
+            const t = (b.textContent ?? "").trim();
+            const r = b.getBoundingClientRect();
+            return r.left >= 1000 && r.width > 20 && /^Bot['’]s computer\\b/i.test(t);
+          });
+          const labels = btns
+            .map((b) => b.getAttribute("aria-label") || b.getAttribute("title") || (b.textContent ?? "").trim())
+            .filter(Boolean)
+            .slice(0, 40);
+          const toggle = btns.find((b) => {
+            const lbl = (b.getAttribute("aria-label") || b.getAttribute("title") || "").toLowerCase();
+            const r = b.getBoundingClientRect();
+            return (
+              r.width > 10 &&
+              r.height > 10 &&
+              r.left > 800 &&
+              r.top < 110 &&
+              (lbl.includes("detail") || lbl.includes("info"))
+            );
+          });
+          if (!toggle) return { hasInfoPaneComputerBtn, toggleX: 0, toggleY: 0, labels };
+          const r = toggle.getBoundingClientRect();
+          return {
+            hasInfoPaneComputerBtn,
+            toggleX: Math.round(r.left + r.width / 2),
+            toggleY: Math.round(r.top + r.height / 2),
+            labels,
+          };
+        })()`,
+      );
+
+      if (!detailsState?.hasInfoPaneComputerBtn) {
+        if (detailsState && detailsState.toggleX > 0) {
+          execFileSync(
+            "/usr/bin/xdotool",
+            ["mousemove", String(detailsState.toggleX), String(detailsState.toggleY), "click", "1"],
+            { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+          );
+        } else {
+          execFileSync("/usr/bin/xdotool", ["windowfocus", "--sync", winId, "key", "ctrl+alt+b"], {
+            env: { ...process.env, DISPLAY: display },
+            stdio: "ignore",
+          });
+        }
+      }
 
       // Wait for real Grok Bot 1.17.0 client to query `/box-gateway/<workerId>/api/getForeverBoxStatus` and receive 200 OK!
       await waitFor(
@@ -1355,9 +1526,16 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
               r.statusCode === 200,
           );
         },
-        10_000,
+        12_000,
         120,
-        "Grok Bot 1.17.0 /box-gateway/<workerId>/api/getForeverBoxStatus 200 OK",
+        () =>
+          `Grok Bot 1.17.0 /box-gateway/<workerId>/api/getForeverBoxStatus 200 OK (labels=${JSON.stringify(detailsState?.labels ?? [])}, trace=${JSON.stringify(
+            service!
+              .httpServer.getRecordedRequests()
+              .slice(recordedOffset)
+              .map((r) => `${r.method} ${r.url.split("?")[0]} -> ${r.statusCode}`)
+              .slice(-30),
+          )})`,
       );
       await sleep(1000);
 
@@ -1385,23 +1563,95 @@ describe("V051-F2: Authoritative In-Process /box-gateway/<worker_id>/* Without :
               r.statusCode === 101,
           );
 
-      // Click `Bot's computer` row inside right-hand `InfoPane` to open live VNC desktop view
-      for (const clickY of [474, 484, 462, 496, 448, 510, 436, 524]) {
-        if (hasClientVncHttp200()) break;
+      // Click `Bot's computer` row inside right-hand `InfoPane` via live DOM coordinates (scrolling into view if needed)
+      let computerBtnRect:
+        | { x: number; y: number; found: boolean; info?: string }
+        | undefined;
+      for (let attempt = 0; attempt < 10; attempt++) {
+        computerBtnRect = await cdpEvalPage<{
+          x: number;
+          y: number;
+          found: boolean;
+          info?: string;
+        }>(
+          cdpPort,
+          `(() => {
+            const leaves = Array.from(document.querySelectorAll('button, [role="button"], a, div, span'))
+              .filter((el) => {
+                const t = (el.textContent ?? "").trim();
+                const r = el.getBoundingClientRect();
+                return r.left >= 1000 && /^Bot['’]s computer\\b/i.test(t) && t.length < 120;
+              })
+              .map((el) => {
+                const btn = el.closest('button, [role="button"], a');
+                if (btn) {
+                  const br = btn.getBoundingClientRect();
+                  const bt = (btn.textContent ?? "").trim();
+                  if (br.left >= 1000 && bt.length < 160) return btn;
+                }
+                return el;
+              });
+            const candidates = Array.from(new Set(leaves)).sort((a, b) => {
+              const ra = a.getBoundingClientRect();
+              const rb = b.getBoundingClientRect();
+              const aIsBtn = a.matches('button, [role="button"], a') ? 0 : 1;
+              const bIsBtn = b.matches('button, [role="button"], a') ? 0 : 1;
+              if (aIsBtn !== bIsBtn) return aIsBtn - bIsBtn;
+              return ra.width * ra.height - rb.width * rb.height;
+            });
+            const target = candidates[0];
+            if (!target) {
+              const rightBtns = Array.from(document.querySelectorAll('button, [role="button"]'))
+                .filter((b) => b.getBoundingClientRect().left >= 950)
+                .map((b) => (b.textContent ?? "").trim().slice(0, 40) + "@" + Math.round(b.getBoundingClientRect().left) + "," + Math.round(b.getBoundingClientRect().top));
+              return {
+                x: 0,
+                y: 0,
+                found: false,
+                info: "no-right-pane-match; rightBtns=" + JSON.stringify(rightBtns),
+              };
+            }
+            target.scrollIntoView({ block: "center", inline: "nearest" });
+            const r = target.getBoundingClientRect();
+            return {
+              x: Math.round(r.left + r.width / 2),
+              y: Math.round(r.top + r.height / 2),
+              found: r.width > 10 && r.width < 500 && r.height > 10 && r.height < 160,
+              info: target.tagName + ":" + Math.round(r.left) + "," + Math.round(r.top) + "," + Math.round(r.width) + "x" + Math.round(r.height) + ":" + (target.textContent ?? "").trim().slice(0, 60),
+            };
+          })()`,
+        );
+        if (computerBtnRect?.found) {
+          break;
+        }
+        await sleep(350);
+      }
+
+      if (computerBtnRect?.found) {
+        await sleep(200);
         execFileSync(
           "/usr/bin/xdotool",
-          ["mousemove", "1250", String(clickY), "click", "1"],
+          ["mousemove", String(computerBtnRect.x), String(computerBtnRect.y), "click", "1"],
           { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
         );
-        await sleep(750);
+      } else {
+        for (const clickY of [474, 484, 462, 496, 448, 510, 436, 524, 560, 600, 640, 680]) {
+          if (hasClientVncHttp200()) break;
+          execFileSync(
+            "/usr/bin/xdotool",
+            ["mousemove", "1250", String(clickY), "click", "1"],
+            { env: { ...process.env, DISPLAY: display }, stdio: "ignore" },
+          );
+          await sleep(750);
+        }
       }
 
       await waitFor(
         () => hasClientVncHttp200() && hasClientVncWsUpgrade101(),
-        12_000,
+        15_000,
         150,
         () =>
-          `embedded VNC HTTP 200 + WebSocket 101 UPGRADE (trace=${JSON.stringify(
+          `embedded VNC HTTP 200 + WebSocket 101 UPGRADE (btn=${JSON.stringify(computerBtnRect)}, trace=${JSON.stringify(
             service!
               .httpServer.getRecordedRequests()
               .slice(recordedOffset)

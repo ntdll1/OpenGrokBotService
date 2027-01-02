@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 
@@ -32,6 +33,7 @@ const {
   HostExtensions,
   LoopbackSandBox,
   SharedDesktopSandBox,
+  computerUseExecutorResource,
   createBoxRemoteResourceAccessor,
   createBoxTransport,
   defineHostExtension,
@@ -51,6 +53,9 @@ export const SAND_BOX_WINDOW_OWNER_HEADER = "x-sand-window-owner";
 
 /** Container-side directory holding bound fork-window owner tokens (`/tmp/sand-window-tokens.d/<display>`). */
 export const DEFAULT_WINDOW_TOKEN_DIR = "/tmp/sand-window-tokens.d";
+
+/** Virtual seat-table box path used internally by `e4c9fc7`'s `SharedDesktopSandBox`. */
+export const SHARED_DESKTOP_ASSIGNMENTS_BOX_PATH = "/home/box/.sand-window-assignments.json";
 
 /** Container-side browser driver runtime directory. */
 export const SAND_BROWSER_DRIVER_BOX_DIR = "/tmp/.sand-browser";
@@ -80,6 +85,14 @@ const FORK_ENV_PUSH_CONCURRENCY = 8;
 const DEFAULT_PRIMARY_READY_TIMEOUT_MS = 15_000;
 const DEFAULT_FORK_READY_TIMEOUT_MS = 5_000;
 const DEFAULT_POLL_INTERVAL_MS = 100;
+
+const WINDOW_LOCK_DIR = "/tmp/sand-window-locks.d";
+const WINDOW_OWNER_TOKEN_PATTERN = /^[A-Za-z0-9_-]+$/;
+const POSIX_SAFE_PATH_PATTERN = /^\/[A-Za-z0-9._/-]+$/;
+const WINDOW_LOCK_WAIT_SECONDS = 70;
+const WINDOW_LOCK_BUSY_EXIT_CODE = 77;
+const WINDOW_SCRIPT_TIMEOUT_MS = 150_000;
+const FORK_EXEC_DAEMON_PORT_BASE = 14000;
 
 const MODEL_READABLE_STORE_TREES = new Set<string>([
   "skills",
@@ -119,10 +132,21 @@ class FallbackSandProtectedPathError extends Error {
   }
 }
 
+class FallbackSandBoxNoMonitorAvailableError extends Error {
+  constructor(
+    message = "No private desktop monitor is available on the shared box.",
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
+    this.name = "SandBoxNoMonitorAvailableError";
+  }
+}
+
 interface NativeBoxErrorClasses {
   BoxFileUnreadableError: ErrorConstructor;
   BoxFileTooLargeError: ErrorConstructor;
   SandProtectedPathError: ErrorConstructor;
+  SandBoxNoMonitorAvailableError: ErrorConstructor;
 }
 
 let cachedNativeErrorClassesPromise: Promise<NativeBoxErrorClasses> | undefined;
@@ -140,6 +164,7 @@ async function resolveNativeBoxErrorClasses(): Promise<NativeBoxErrorClasses> {
     let UnreadableCls: ErrorConstructor = FallbackBoxFileUnreadableError;
     let TooLargeCls: ErrorConstructor = FallbackBoxFileTooLargeError;
     let ProtectedCls: ErrorConstructor = FallbackSandProtectedPathError;
+    let NoMonitorCls: ErrorConstructor = FallbackSandBoxNoMonitorAvailableError;
 
     try {
       const probe = new LoopbackSandBox({
@@ -182,6 +207,29 @@ async function resolveNativeBoxErrorClasses(): Promise<NativeBoxErrorClasses> {
           ProtectedCls = err.constructor as ErrorConstructor;
         }
       }
+
+      try {
+        const probeShared = new SharedDesktopSandBox(
+          {
+            maxWindows: () => 1,
+            ensureReady: async () => ({
+              remoteAccessor: { get: () => undefined },
+              vncUrl: "",
+              terminalsFolder: "",
+            }),
+          } as any,
+          { persistAssignments: false },
+        );
+        const gated = await probeShared.ensureReady(
+          createDetachedSandContext("probeNoMonitorError"),
+          "probe-agent",
+        );
+        await (gated.remoteAccessor as any).get(computerUseExecutorResource).execute();
+      } catch (err) {
+        if (err instanceof Error && typeof err.constructor === "function") {
+          NoMonitorCls = err.constructor as ErrorConstructor;
+        }
+      }
     } catch {
       // Retain clean fallback constructors if probe environment restricts local stat.
     }
@@ -190,6 +238,7 @@ async function resolveNativeBoxErrorClasses(): Promise<NativeBoxErrorClasses> {
       BoxFileUnreadableError: UnreadableCls,
       BoxFileTooLargeError: TooLargeCls,
       SandProtectedPathError: ProtectedCls,
+      SandBoxNoMonitorAvailableError: NoMonitorCls,
     };
   })();
 
@@ -221,6 +270,50 @@ export async function createSandProtectedPathError(
 ): Promise<Error> {
   const { SandProtectedPathError } = await resolveNativeBoxErrorClasses();
   return new SandProtectedPathError(message, options);
+}
+
+export async function createSandBoxNoMonitorAvailableError(
+  message?: string,
+  options?: ErrorOptions,
+): Promise<Error> {
+  const { SandBoxNoMonitorAvailableError } = await resolveNativeBoxErrorClasses();
+  return new SandBoxNoMonitorAvailableError(
+    message ?? "No private desktop monitor is available on the shared box.",
+    options,
+  );
+}
+
+function sanitizeWorkerIdForFilename(workerId: string): string {
+  const cleaned = String(workerId ?? "")
+    .trim()
+    .replace(/[^A-Za-z0-9._-]/g, "_");
+  return cleaned.length > 0 ? cleaned : "default";
+}
+
+function isOwnerTokenMismatchError(err: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = err;
+  while (current != null && !seen.has(current)) {
+    seen.add(current);
+    if (typeof current === "object" && (current as { code?: unknown }).code === 7) {
+      return true;
+    }
+    const msg =
+      current instanceof Error
+        ? `${current.name}: ${current.message}`
+        : typeof current === "string"
+          ? current
+          : String((current as { message?: unknown })?.message ?? "");
+    if (
+      /owner-token mismatch|sand-window-router:\s*forbidden|\[permission_denied\]\s*HTTP\s*403\b/i.test(
+        msg,
+      )
+    ) {
+      return true;
+    }
+    current = (current as { cause?: unknown })?.cause;
+  }
+  return false;
 }
 
 // ============================================================================
@@ -482,6 +575,12 @@ export interface RemoteWorkerSandBoxOptions extends LoopbackSandBoxOptions {
   browserDriverSourceModulePath?: string;
   /** Maximum virtual desktop windows per worker (default `100`). */
   maxWindows?: number;
+  /**
+   * Host-A directory storing isolated per-worker seat assignments
+   * (`window-assignments-<workerId>.json`), never touching `/home/box/.sand-window-assignments.json`.
+   * Defaults to `cursorDataDir` when configured.
+   */
+  seatAssignmentsDir?: string;
 }
 
 /**
@@ -493,11 +592,18 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
   public worker: WorkerEndpoint;
 
   private readonly forkWindowOwnerTokens = new Map<number, string>();
+  private readonly activeForkEndpoints = new Map<number, Set<BoxTransportEndpoint>>();
+  private readonly forkReconcileInFlight = new Map<number, Promise<string | undefined>>();
   private readonly forkReadyTimeoutMs: number;
   private readonly remoteWindowTokenDir: string;
   private readonly bootstrapBrowserDriver: boolean;
   private readonly browserDriverSourceModulePath: string;
   private readonly configuredMaxWindows: number | undefined;
+  private readonly hasCustomRunStartWindow: boolean;
+  private readonly hasCustomRunStopWindow: boolean;
+  private readonly localSeatAssignmentsPath: string | undefined;
+  private inMemorySeatAssignmentsBytes: Buffer | undefined;
+  private seatAssignmentsLockChain: Promise<void> = Promise.resolve();
   private browserDriverBootstrapped = false;
   private browserDriverBootstrapInFlight: Promise<void> | undefined;
 
@@ -528,6 +634,20 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     this.browserDriverSourceModulePath =
       options?.browserDriverSourceModulePath ?? CONTAINER_BROWSER_DRIVER_SOURCE_MODULE;
     this.configuredMaxWindows = options?.maxWindows;
+    this.hasCustomRunStartWindow = typeof (options as any)?.runStartWindow === "function";
+    this.hasCustomRunStopWindow = typeof (options as any)?.runStopWindow === "function";
+
+    const rawSeatDir =
+      options?.seatAssignmentsDir !== undefined
+        ? options.seatAssignmentsDir.trim()
+        : options?.cursorDataDir?.trim();
+    this.localSeatAssignmentsPath =
+      rawSeatDir && rawSeatDir.length > 0
+        ? path.join(
+            path.resolve(rawSeatDir),
+            `window-assignments-${sanitizeWorkerIdForFilename(worker.workerId)}.json`,
+          )
+        : undefined;
   }
 
   /** Updates live worker metadata (tokens, ports, enabled/healthy flags) in place. */
@@ -535,6 +655,68 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     this.worker = { ...next };
     this.host = next.host;
     this.authToken = next.execToken;
+    const peerHeaders = this.peerAuthHeaders();
+    for (const [display, endpoints] of this.activeForkEndpoints) {
+      const ownerToken = this.forkWindowOwnerTokens.get(display);
+      for (const ep of endpoints) {
+        ep.host = next.host;
+        ep.port = next.windowRouterPort;
+        ep.authToken = next.execToken;
+        const headers = (ep.headers ??= {});
+        delete headers[EXEC_PEER_TOKEN_HEADER];
+        Object.assign(headers, peerHeaders);
+        headers[SAND_BOX_DISPLAY_HEADER] = String(display);
+        if (ownerToken !== undefined) {
+          headers[SAND_BOX_WINDOW_OWNER_HEADER] = ownerToken;
+        }
+      }
+    }
+  }
+
+  /** Returns the Host-A local seat-assignment file path for this worker, when configured. */
+  public getLocalSeatAssignmentsPath(): string | undefined {
+    return this.localSeatAssignmentsPath;
+  }
+
+  /** Returns `true` when per-`cursorDataDir` Host-A seat persistence is configured. */
+  public hasLocalSeatAssignmentsStore(): boolean {
+    return this.localSeatAssignmentsPath !== undefined;
+  }
+
+  private setForkWindowOwnerToken(display: number, token: string | undefined): void {
+    const normalized =
+      typeof token === "string" && token.trim().length > 0 ? token.trim() : undefined;
+    if (normalized !== undefined) {
+      this.forkWindowOwnerTokens.set(display, normalized);
+    } else {
+      this.forkWindowOwnerTokens.delete(display);
+    }
+
+    const endpoints = this.activeForkEndpoints.get(display);
+    if (endpoints !== undefined) {
+      for (const ep of endpoints) {
+        const headers = (ep.headers ??= {});
+        if (normalized !== undefined) {
+          headers[SAND_BOX_WINDOW_OWNER_HEADER] = normalized;
+        } else {
+          delete headers[SAND_BOX_WINDOW_OWNER_HEADER];
+        }
+      }
+    }
+
+    const windowConnections: Map<string, any> | undefined = (this as any).windowConnections;
+    if (windowConnections instanceof Map) {
+      const suffix = `#${display}`;
+      for (const [key, entry] of windowConnections.entries()) {
+        if (key.endsWith(suffix) && entry && typeof entry === "object") {
+          if (normalized !== undefined) {
+            entry.ownerToken = normalized;
+          } else {
+            windowConnections.delete(key);
+          }
+        }
+      }
+    }
   }
 
   /**
@@ -630,12 +812,102 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       ...(token !== undefined ? { [SAND_BOX_WINDOW_OWNER_HEADER]: token } : {}),
     };
 
-    return {
+    const endpoint: BoxTransportEndpoint = {
       host: this.worker.host,
       port: this.worker.windowRouterPort,
       authToken: this.worker.execToken,
       headers,
     };
+
+    if (display >= FIRST_FORK_WINDOW_INDEX) {
+      let set = this.activeForkEndpoints.get(display);
+      if (set === undefined) {
+        set = new Set<BoxTransportEndpoint>();
+        this.activeForkEndpoints.set(display, set);
+      }
+      set.add(endpoint);
+    }
+
+    return endpoint;
+  }
+
+  private withSeatAssignmentsLock<T>(work: () => T | Promise<T>): Promise<T> {
+    const run = this.seatAssignmentsLockChain.then(() => work());
+    this.seatAssignmentsLockChain = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private readLocalSeatAssignmentsRaw(): Buffer | undefined {
+    if (this.localSeatAssignmentsPath !== undefined) {
+      try {
+        if (!fs.existsSync(this.localSeatAssignmentsPath)) {
+          return undefined;
+        }
+        const bytes = fs.readFileSync(this.localSeatAssignmentsPath);
+        if (bytes.byteLength === 0) {
+          return undefined;
+        }
+        const parsed = JSON.parse(bytes.toString("utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return undefined;
+        }
+        return bytes;
+      } catch {
+        return undefined;
+      }
+    }
+    return this.inMemorySeatAssignmentsBytes
+      ? Buffer.from(this.inMemorySeatAssignmentsBytes)
+      : undefined;
+  }
+
+  private writeLocalSeatAssignmentsRaw(data: Uint8Array): void {
+    const buf = Buffer.from(data);
+    if (this.localSeatAssignmentsPath !== undefined) {
+      const dir = path.dirname(this.localSeatAssignmentsPath);
+      fs.mkdirSync(dir, { recursive: true });
+      const tmpPath = `${this.localSeatAssignmentsPath}.tmp.${process.pid}.${Date.now()}.${crypto
+        .randomBytes(4)
+        .toString("hex")}`;
+      fs.writeFileSync(tmpPath, buf, { mode: 0o600 });
+      fs.renameSync(tmpPath, this.localSeatAssignmentsPath);
+      return;
+    }
+    this.inMemorySeatAssignmentsBytes = buf;
+  }
+
+  private readParsedLocalSeatAssignments():
+    | {
+        assignments: Record<string, number>;
+        tokens: Record<string, string>;
+        unstarted: Record<string, number>;
+      }
+    | undefined {
+    const raw = this.readLocalSeatAssignmentsRaw();
+    if (raw === undefined) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+      const assignments =
+        parsed && typeof parsed.assignments === "object" && parsed.assignments !== null
+          ? (parsed.assignments as Record<string, number>)
+          : {};
+      const tokens =
+        parsed && typeof parsed.tokens === "object" && parsed.tokens !== null
+          ? (parsed.tokens as Record<string, string>)
+          : {};
+      const unstarted =
+        parsed && typeof parsed.unstarted === "object" && parsed.unstarted !== null
+          ? (parsed.unstarted as Record<string, number>)
+          : {};
+      return { assignments, tokens, unstarted };
+    } catch {
+      return undefined;
+    }
   }
 
   /**
@@ -739,6 +1011,13 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     const effectiveCtx = ensureSandContext(ctx, "uploadFile");
     const resolvedPath = resolveRemoteBoxPath(boxPath);
 
+    if (resolvedPath === SHARED_DESKTOP_ASSIGNMENTS_BOX_PATH) {
+      await this.withSeatAssignmentsLock(() => {
+        this.writeLocalSeatAssignmentsRaw(data);
+      });
+      return;
+    }
+
     if (
       resolvedPath === E4C9FC7_BROWSER_DRIVER_BOX_PATH &&
       isStrippedBrowserDriverPlaceholder(data)
@@ -752,6 +1031,57 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     }
 
     await super.uploadFile(effectiveCtx, agentId, resolvedPath, data);
+  }
+
+  /**
+   * Intercepts `SharedDesktopSandBox` seat-table CAS writes on `/home/box/.sand-window-assignments.json`
+   * so seat assignments persist atomically inside Host-A's isolated `cursorDataDir`
+   * (`window-assignments-<workerId>.json`), never polluting `/home/box/.sand-window-assignments.json`
+   * on Host A or colliding with container-internal desktop viewer state.
+   */
+  public async compareAndSetFile(
+    ctx: SandContext,
+    agentId: string,
+    boxPath: string,
+    expected: { kind: "absent" } | { kind: "sha256"; sha256: string },
+    data: Uint8Array,
+  ): Promise<boolean> {
+    const effectiveCtx = ensureSandContext(ctx, "compareAndSetFile");
+    const resolvedPath = resolveRemoteBoxPath(boxPath);
+
+    if (resolvedPath === SHARED_DESKTOP_ASSIGNMENTS_BOX_PATH) {
+      return await this.withSeatAssignmentsLock(() => {
+        const current = this.readLocalSeatAssignmentsRaw();
+        const currentSha =
+          current === undefined
+            ? undefined
+            : crypto.createHash("sha256").update(current).digest("hex");
+
+        if (expected?.kind === "absent") {
+          if (currentSha !== undefined) {
+            return false;
+          }
+        } else if (expected?.kind === "sha256") {
+          if (currentSha === undefined || currentSha !== expected.sha256) {
+            return false;
+          }
+        } else {
+          return false;
+        }
+
+        this.writeLocalSeatAssignmentsRaw(data);
+        return true;
+      });
+    }
+
+    return await (LoopbackSandBox.prototype as any).compareAndSetFile.call(
+      this,
+      effectiveCtx,
+      agentId,
+      resolvedPath,
+      expected,
+      data,
+    );
   }
 
   /**
@@ -799,6 +1129,21 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       if (typeof maxBytes !== "number" || !Number.isFinite(maxBytes) || maxBytes < 0) {
         throw new Error(`Invalid downloadFile maxBytes option: ${String(maxBytes)}`);
       }
+    }
+
+    if (resolvedPath === SHARED_DESKTOP_ASSIGNMENTS_BOX_PATH) {
+      const bytes = await this.withSeatAssignmentsLock(() => this.readLocalSeatAssignmentsRaw());
+      if (bytes === undefined) {
+        throw await createBoxFileUnreadableError(
+          `download from box ${resolvedPath} failed (file missing)`,
+        );
+      }
+      if (maxBytes !== undefined && bytes.byteLength > maxBytes) {
+        throw await createBoxFileTooLargeError(
+          `download from box ${resolvedPath} refused: ${bytes.byteLength} bytes is over the ${maxBytes}-byte limit`,
+        );
+      }
+      return bytes;
     }
 
     const connection = await this.ensureReady(effectiveCtx, agentId);
@@ -1018,13 +1363,287 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
             : "";
       const token = rawText.trim();
       if (token.length > 0) {
-        this.forkWindowOwnerTokens.set(display, token);
+        this.setForkWindowOwnerToken(display, token);
         return token;
       }
       return undefined;
     } catch {
       return undefined;
     }
+  }
+
+  private assertValidForkWindowScriptInputs(windowIndex: number, ownerToken?: string): void {
+    if (!Number.isInteger(windowIndex) || windowIndex < FIRST_FORK_WINDOW_INDEX) {
+      throw new Error(`Invalid fork windowIndex: ${String(windowIndex)}`);
+    }
+    if (!POSIX_SAFE_PATH_PATTERN.test(this.remoteWindowTokenDir)) {
+      throw new Error(`Unsafe remoteWindowTokenDir: ${this.remoteWindowTokenDir}`);
+    }
+    if (ownerToken !== undefined && !WINDOW_OWNER_TOKEN_PATTERN.test(ownerToken)) {
+      throw new Error(`Malformed fork window owner token for display :${windowIndex}`);
+    }
+  }
+
+  private buildAtomicTokenBindSnippet(windowIndex: number, ownerToken: string): string {
+    const tokenDir = this.remoteWindowTokenDir;
+    const tmpTokenFile = `${tokenDir}/.${windowIndex}.ogbs.$$`;
+    const destTokenFile = `${tokenDir}/${windowIndex}`;
+    const boundFile = `${WINDOW_LOCK_DIR}/${windowIndex}.bound`;
+    return (
+      `mkdir -p ${tokenDir} && ` +
+      `printf '%s' '${ownerToken}' > ${tmpTokenFile} && ` +
+      `mv -f ${tmpTokenFile} ${destTokenFile} && ` +
+      `{ { read -r up _ </proc/uptime && printf '%s' "\${up%.*}" > ${boundFile}; } 2>/dev/null || rm -f ${boundFile}; }`
+    );
+  }
+
+  private buildReconciledStartWindowCommand(
+    windowIndex: number,
+    ownerToken: string,
+    opts?: { forceReap?: boolean },
+  ): string {
+    this.assertValidForkWindowScriptInputs(windowIndex, ownerToken);
+    const lockFile = `${WINDOW_LOCK_DIR}/${windowIndex}`;
+    const reapFile = `${WINDOW_LOCK_DIR}/${windowIndex}.reap`;
+    const execPort = FORK_EXEC_DAEMON_PORT_BASE + windowIndex;
+    const atomicBind = this.buildAtomicTokenBindSnippet(windowIndex, ownerToken);
+    const stopAndWait =
+      `xp="$(tr -dc 0-9 2>/dev/null < /tmp/.X${windowIndex}-lock)"; ` +
+      `setpriv --pdeathsig KILL -- /usr/local/bin/stop-window ${windowIndex} 9>&-; ` +
+      `if [ -n "$xp" ]; then for _ in $(seq 1 50); do kill -0 "$xp" 2>/dev/null || break; sleep 0.1; done; fi`;
+    const lockHeader =
+      `mkdir -p ${WINDOW_LOCK_DIR} && exec 9>>${lockFile} && ` +
+      `flock -w ${WINDOW_LOCK_WAIT_SECONDS} 9 || exit ${WINDOW_LOCK_BUSY_EXIT_CODE}; `;
+
+    if (opts?.forceReap === true) {
+      return (
+        lockHeader +
+        `: > ${reapFile}; { ${stopAndWait}; } >/dev/null 2>&1; ` +
+        `${atomicBind} && rm -f ${reapFile} && ` +
+        `setpriv --pdeathsig KILL -- /usr/local/bin/start-window ${windowIndex} ${ownerToken} 9>&-`
+      );
+    }
+
+    const killOrphanDaemonIfXDead =
+      `if ! xdpyinfo -display :${windowIndex} >/dev/null 2>&1; then ` +
+      `for p in $(ss -lptnH "sport = :${execPort}" 2>/dev/null | grep -oE 'pid=[0-9]+' | cut -d= -f2 | sort -u); do kill -9 "$p" 2>/dev/null || true; done; ` +
+      `fi`;
+
+    return (
+      lockHeader +
+      `if [ -e ${reapFile} ]; then { ${stopAndWait}; } >/dev/null 2>&1; rm -f ${reapFile}; fi; ` +
+      `${killOrphanDaemonIfXDead}; ` +
+      `${atomicBind} && ` +
+      `setpriv --pdeathsig KILL -- /usr/local/bin/start-window ${windowIndex} ${ownerToken} 9>&-`
+    );
+  }
+
+  private buildReconciledStopWindowCommand(windowIndex: number): string {
+    this.assertValidForkWindowScriptInputs(windowIndex);
+    const lockFile = `${WINDOW_LOCK_DIR}/${windowIndex}`;
+    const boundFile = `${WINDOW_LOCK_DIR}/${windowIndex}.bound`;
+    const reapFile = `${WINDOW_LOCK_DIR}/${windowIndex}.reap`;
+    return (
+      `mkdir -p ${WINDOW_LOCK_DIR} && exec 9>>${lockFile} && ` +
+      `flock -w ${WINDOW_LOCK_WAIT_SECONDS} 9 || exit ${WINDOW_LOCK_BUSY_EXIT_CODE}; ` +
+      `xp="$(tr -dc 0-9 2>/dev/null < /tmp/.X${windowIndex}-lock)"; ` +
+      `setpriv --pdeathsig KILL -- /usr/local/bin/stop-window ${windowIndex} 9>&-; sx=$?; ` +
+      `if [ -n "$xp" ]; then for _ in $(seq 1 50); do kill -0 "$xp" 2>/dev/null || break; sleep 0.1; done; fi; ` +
+      `rm -f ${boundFile} ${reapFile}; exit "$sx"`
+    );
+  }
+
+  private async bindRemoteWindowOwnerToken(
+    ctx: SandContext,
+    accessor: ExecutorResourceAccessor,
+    windowIndex: number,
+    ownerToken: string,
+  ): Promise<void> {
+    this.assertValidForkWindowScriptInputs(windowIndex, ownerToken);
+    const lockFile = `${WINDOW_LOCK_DIR}/${windowIndex}`;
+    const command =
+      `mkdir -p ${WINDOW_LOCK_DIR} && exec 9>>${lockFile} && ` +
+      `flock -w ${WINDOW_LOCK_WAIT_SECONDS} 9 || exit ${WINDOW_LOCK_BUSY_EXIT_CODE}; ` +
+      this.buildAtomicTokenBindSnippet(windowIndex, ownerToken);
+    const shell = accessor.get(shellExecutorResource);
+    const res = await shell.execute(
+      ctx,
+      buildShellExecArgs({
+        command,
+        name: "bind-window-token",
+        workingDirectory: "/workspace",
+        toolCallId: `ogbs-bind-window-token-${windowIndex}`,
+        timeoutMs: 15_000,
+      }),
+    );
+    if (res?.result?.case === "success" && res.result.value?.exitCode === 0) {
+      this.setForkWindowOwnerToken(windowIndex, ownerToken);
+    }
+  }
+
+  private async startOrReconcileForkWindow(
+    ctx: SandContext,
+    primaryAccessor: ExecutorResourceAccessor,
+    windowIndex: number,
+    ownerToken: string,
+    opts?: {
+      forceReap?: boolean;
+      newSeat?: boolean;
+      seatTablePath?: string;
+    },
+  ): Promise<void> {
+    if (this.hasCustomRunStartWindow) {
+      await (this as any).runStartWindow(ctx, primaryAccessor, windowIndex, ownerToken, {
+        newSeat: opts?.newSeat === true,
+        seatTablePath:
+          opts?.seatTablePath === SHARED_DESKTOP_ASSIGNMENTS_BOX_PATH
+            ? undefined
+            : opts?.seatTablePath,
+      });
+      return;
+    }
+
+    const command = this.buildReconciledStartWindowCommand(windowIndex, ownerToken, {
+      forceReap: opts?.forceReap === true,
+    });
+    const shell = primaryAccessor.get(shellExecutorResource);
+    const result = await shell.execute(
+      ctx,
+      buildShellExecArgs({
+        command,
+        name: "start-window",
+        workingDirectory: "/workspace",
+        toolCallId: "sand-start-window",
+        timeoutMs: WINDOW_SCRIPT_TIMEOUT_MS,
+      }),
+    );
+    if (result?.result?.case !== "success") {
+      throw new Error(`start-window failed (${String(result?.result?.case ?? "unknown")})`);
+    }
+    const { exitCode, stderr } = result.result.value as { exitCode: number; stderr?: string };
+    if (exitCode !== 0) {
+      throw new Error(
+        `start-window exited ${exitCode} on display :${windowIndex}: ${String(stderr ?? "").trim()}`,
+      );
+    }
+  }
+
+  private async reconcileForkWindowOwnerTokenOnMismatch(
+    ctx: SandContext,
+    agentId: string,
+    windowIndex: number,
+    expectedOwnerToken: string | undefined,
+  ): Promise<string | undefined> {
+    const existingTask = this.forkReconcileInFlight.get(windowIndex);
+    if (existingTask !== undefined) {
+      return await existingTask;
+    }
+
+    const task = (async (): Promise<string | undefined> => {
+      const primary = await this.ensureReady(ctx, agentId);
+      const primaryAccessor = primary.remoteAccessor as ExecutorResourceAccessor;
+      const remoteToken = await this.readRemoteWindowOwnerToken(ctx, primaryAccessor, windowIndex);
+      const targetToken =
+        expectedOwnerToken ??
+        remoteToken ??
+        this.forkWindowOwnerTokens.get(windowIndex) ??
+        crypto.randomUUID();
+
+      try {
+        await this.startOrReconcileForkWindow(ctx, primaryAccessor, windowIndex, targetToken, {
+          forceReap: false,
+        });
+        const verifiedToken =
+          (await this.readRemoteWindowOwnerToken(ctx, primaryAccessor, windowIndex)) ??
+          targetToken;
+        const alignedToken = expectedOwnerToken ?? verifiedToken;
+        if (verifiedToken !== alignedToken) {
+          await this.bindRemoteWindowOwnerToken(ctx, primaryAccessor, windowIndex, alignedToken);
+        }
+        this.setForkWindowOwnerToken(windowIndex, alignedToken);
+        const probeEp = this.forkRouterEndpoint(windowIndex, alignedToken);
+        await (this as any).waitUntilReady(ctx, probeEp, this.forkReadyTimeoutMs);
+        return alignedToken;
+      } catch {
+        await this.startOrReconcileForkWindow(ctx, primaryAccessor, windowIndex, targetToken, {
+          forceReap: true,
+        });
+        const verifiedRetry =
+          (await this.readRemoteWindowOwnerToken(ctx, primaryAccessor, windowIndex)) ??
+          targetToken;
+        const alignedRetry = expectedOwnerToken ?? verifiedRetry;
+        if (verifiedRetry !== alignedRetry) {
+          await this.bindRemoteWindowOwnerToken(ctx, primaryAccessor, windowIndex, alignedRetry);
+        }
+        this.setForkWindowOwnerToken(windowIndex, alignedRetry);
+        const probeEp = this.forkRouterEndpoint(windowIndex, alignedRetry);
+        await (this as any).waitUntilReady(
+          ctx,
+          probeEp,
+          Math.max(this.forkReadyTimeoutMs, DEFAULT_PRIMARY_READY_TIMEOUT_MS),
+        );
+        return alignedRetry;
+      }
+    })();
+
+    this.forkReconcileInFlight.set(windowIndex, task);
+    try {
+      return await task;
+    } finally {
+      if (this.forkReconcileInFlight.get(windowIndex) === task) {
+        this.forkReconcileInFlight.delete(windowIndex);
+      }
+    }
+  }
+
+  private attachSelfHealingExecManager(
+    accessor: ExecutorResourceAccessor,
+    agentId: string,
+    windowIndex: number,
+    expectedOwnerToken: string | undefined,
+  ): ExecutorResourceAccessor {
+    const baseManager = (accessor as any)?.remoteExecManager;
+    if (!baseManager || typeof baseManager.createExecInstance !== "function") {
+      return accessor;
+    }
+    if ((baseManager as any).__ogbsSelfHealingWrapped === true) {
+      return accessor;
+    }
+
+    const self = this;
+    const wrappedManager = {
+      __ogbsSelfHealingWrapped: true,
+      async *createExecInstance(
+        execCtx: SandContext,
+        argsSerializer: (id: number) => unknown,
+      ): AsyncGenerator<unknown> {
+        let yieldedAny = false;
+        try {
+          for await (const msg of baseManager.createExecInstance(execCtx, argsSerializer)) {
+            yieldedAny = true;
+            yield msg;
+          }
+          return;
+        } catch (err) {
+          if (yieldedAny || !isOwnerTokenMismatchError(err)) {
+            throw err;
+          }
+        }
+
+        await self.reconcileForkWindowOwnerTokenOnMismatch(
+          ensureSandContext(execCtx, "forkExecSelfHeal"),
+          agentId,
+          windowIndex,
+          expectedOwnerToken,
+        );
+        for await (const msg of baseManager.createExecInstance(execCtx, argsSerializer)) {
+          yield msg;
+        }
+      },
+    };
+
+    (accessor as any).remoteExecManager = wrappedManager;
+    return accessor;
   }
 
   /**
@@ -1140,33 +1759,108 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 
     const primary = await this.ensureReady(effectiveCtx, agentId);
     const primaryAccessor = primary.remoteAccessor as ExecutorResourceAccessor;
-    await (this as any).runStartWindow(
-      effectiveCtx,
-      primaryAccessor,
-      windowIndex,
-      requestedOwnerToken,
-      {
-        newSeat: (options as any)?.newSeat === true,
-        seatTablePath: (options as any)?.seatTablePath,
-      },
-    );
 
-    const remoteOwnerToken = await this.readRemoteWindowOwnerToken(
+    // Pre-read remote `/tmp/sand-window-tokens.d/<windowIndex>` over `:1337` so an already-bound
+    // display's token is adopted when `options.ownerToken` is omitted, or aligned cleanly when
+    // `SharedDesktopSandBox` supplies its authoritative `requestedOwnerToken`.
+    const preExistingRemoteToken = await this.readRemoteWindowOwnerToken(
       effectiveCtx,
       primaryAccessor,
       windowIndex,
     );
-    const resolvedOwnerToken =
-      remoteOwnerToken ??
+    const targetOwnerToken =
       requestedOwnerToken ??
-      this.forkWindowOwnerTokens.get(windowIndex);
+      preExistingRemoteToken ??
+      this.forkWindowOwnerTokens.get(windowIndex) ??
+      crypto.randomUUID();
 
-    if (resolvedOwnerToken !== undefined) {
-      this.forkWindowOwnerTokens.set(windowIndex, resolvedOwnerToken);
+    let resolvedOwnerToken: string | undefined;
+    let routerEndpoint: BoxTransportEndpoint;
+
+    try {
+      await this.startOrReconcileForkWindow(
+        effectiveCtx,
+        primaryAccessor,
+        windowIndex,
+        targetOwnerToken,
+        {
+          forceReap: false,
+          newSeat: (options as any)?.newSeat === true,
+          seatTablePath: (options as any)?.seatTablePath,
+        },
+      );
+
+      const remoteOwnerToken = await this.readRemoteWindowOwnerToken(
+        effectiveCtx,
+        primaryAccessor,
+        windowIndex,
+      );
+      if (
+        requestedOwnerToken !== undefined &&
+        remoteOwnerToken !== undefined &&
+        remoteOwnerToken !== requestedOwnerToken
+      ) {
+        await this.bindRemoteWindowOwnerToken(
+          effectiveCtx,
+          primaryAccessor,
+          windowIndex,
+          requestedOwnerToken,
+        );
+        resolvedOwnerToken = requestedOwnerToken;
+      } else {
+        resolvedOwnerToken =
+          (requestedOwnerToken ?? remoteOwnerToken) ??
+          this.forkWindowOwnerTokens.get(windowIndex) ??
+          targetOwnerToken;
+      }
+
+      this.setForkWindowOwnerToken(windowIndex, resolvedOwnerToken);
+      routerEndpoint = this.forkRouterEndpoint(windowIndex, resolvedOwnerToken);
+      await (this as any).waitUntilReady(effectiveCtx, routerEndpoint, this.forkReadyTimeoutMs);
+    } catch {
+      // Self-heal fallback: clean reap + fresh start of orphaned/wedged fork display and retry once.
+      await this.startOrReconcileForkWindow(
+        effectiveCtx,
+        primaryAccessor,
+        windowIndex,
+        targetOwnerToken,
+        {
+          forceReap: true,
+          newSeat: true,
+          seatTablePath: (options as any)?.seatTablePath,
+        },
+      );
+
+      const remoteRetryToken = await this.readRemoteWindowOwnerToken(
+        effectiveCtx,
+        primaryAccessor,
+        windowIndex,
+      );
+      if (
+        requestedOwnerToken !== undefined &&
+        remoteRetryToken !== undefined &&
+        remoteRetryToken !== requestedOwnerToken
+      ) {
+        await this.bindRemoteWindowOwnerToken(
+          effectiveCtx,
+          primaryAccessor,
+          windowIndex,
+          requestedOwnerToken,
+        );
+        resolvedOwnerToken = requestedOwnerToken;
+      } else {
+        resolvedOwnerToken = requestedOwnerToken ?? remoteRetryToken ?? targetOwnerToken;
+      }
+
+      this.setForkWindowOwnerToken(windowIndex, resolvedOwnerToken);
+      routerEndpoint = this.forkRouterEndpoint(windowIndex, resolvedOwnerToken);
+      await (this as any).waitUntilReady(
+        effectiveCtx,
+        routerEndpoint,
+        Math.max(this.forkReadyTimeoutMs, DEFAULT_PRIMARY_READY_TIMEOUT_MS),
+      );
     }
 
-    const routerEndpoint = this.forkRouterEndpoint(windowIndex, resolvedOwnerToken);
-    await (this as any).waitUntilReady(effectiveCtx, routerEndpoint, this.forkReadyTimeoutMs);
     await this.ensureForkWindowBrowserCdpReadyBestEffort(
       effectiveCtx,
       primaryAccessor,
@@ -1177,7 +1871,12 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       (((this as any).createRemoteAccessor?.(ep) ??
         createBoxRemoteResourceAccessor(ep)) as ExecutorResourceAccessor);
 
-    const rawRouterAccessor = createAccessor(routerEndpoint);
+    const rawRouterAccessor = this.attachSelfHealingExecManager(
+      createAccessor(routerEndpoint),
+      agentId,
+      windowIndex,
+      requestedOwnerToken,
+    );
     const protectedRouterAccessor = ((this as any).protectRemoteAccessor?.(rawRouterAccessor) ??
       rawRouterAccessor) as ExecutorResourceAccessor;
 
@@ -1186,7 +1885,11 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       windowIndex,
       computerUse: protectedRouterAccessor,
       vncUrl: `${this.worker.forkVncBaseUrl}/vnc.html?path=${encodeURIComponent(wsQuery)}`,
-      mcp: this.buildWindowMcpHost(routerEndpoint),
+      mcp: this.buildWindowMcpHost(routerEndpoint, {
+        agentId,
+        windowIndex,
+        expectedOwnerToken: requestedOwnerToken,
+      }),
     };
 
     windowConnections.set(cacheKey, {
@@ -1237,26 +1940,102 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     }
   }
 
-  private buildWindowMcpHost(endpoint: BoxTransportEndpoint): Record<string, unknown> {
-    const createAccessor = (ep: BoxTransportEndpoint): ExecutorResourceAccessor =>
-      (((this as any).createRemoteAccessor?.(ep) ??
+  private buildWindowMcpHost(
+    endpoint: BoxTransportEndpoint,
+    forkHealInfo?: {
+      agentId: string;
+      windowIndex: number;
+      expectedOwnerToken: string | undefined;
+    },
+  ): Record<string, unknown> {
+    const createAccessor = (ep: BoxTransportEndpoint): ExecutorResourceAccessor => {
+      const acc = (((this as any).createRemoteAccessor?.(ep) ??
         createBoxRemoteResourceAccessor(ep)) as ExecutorResourceAccessor);
+      if (forkHealInfo !== undefined) {
+        return this.attachSelfHealingExecManager(
+          acc,
+          forkHealInfo.agentId,
+          forkHealInfo.windowIndex,
+          forkHealInfo.expectedOwnerToken,
+        );
+      }
+      return acc;
+    };
 
     return {
       loadMcpServers: async (loadCtx: SandContext, configJson: string) => {
         const effectiveCtx = ensureSandContext(loadCtx, "windowLoadMcpServers");
-        // Use primary `LoopbackSandBox` helper protocol via transport bound to `endpoint`
-        const tempBox = Object.create(this) as RemoteWorkerSandBox;
-        tempBox.primaryEndpoint = () => endpoint;
-        (tempBox as any).waitUntilReady = async () => {};
-        return await LoopbackSandBox.prototype.loadMcpServers.call(
-          tempBox,
-          effectiveCtx,
-          configJson,
-        );
+        const runLoad = async () => {
+          const tempBox = Object.create(this) as RemoteWorkerSandBox;
+          tempBox.primaryEndpoint = () => endpoint;
+          (tempBox as any).waitUntilReady = async () => {};
+          return await LoopbackSandBox.prototype.loadMcpServers.call(
+            tempBox,
+            effectiveCtx,
+            configJson,
+          );
+        };
+        try {
+          return await runLoad();
+        } catch (err) {
+          if (forkHealInfo === undefined || !isOwnerTokenMismatchError(err)) {
+            throw err;
+          }
+          await this.reconcileForkWindowOwnerTokenOnMismatch(
+            effectiveCtx,
+            forkHealInfo.agentId,
+            forkHealInfo.windowIndex,
+            forkHealInfo.expectedOwnerToken,
+          );
+          return await runLoad();
+        }
       },
       mcpResourceAccessor: async () => createAccessor(endpoint),
     };
+  }
+
+  public async windowOwnedBy(
+    ctx: SandContext,
+    agentId: string,
+    windowIndex: number,
+    ownerToken: string,
+  ): Promise<boolean> {
+    const effectiveCtx = ensureSandContext(ctx, "windowOwnedBy");
+    const baseWindowOwnedBy = (LoopbackSandBox.prototype as any).windowOwnedBy as (
+      ctxArg: SandContext,
+      agentIdArg: string,
+      winIdxArg: number,
+      tokArg: string,
+    ) => Promise<boolean>;
+    const owned = await baseWindowOwnedBy.call(
+      this,
+      effectiveCtx,
+      agentId,
+      windowIndex,
+      ownerToken,
+    );
+    if (owned) {
+      return true;
+    }
+    if (
+      windowIndex >= FIRST_FORK_WINDOW_INDEX &&
+      this.forkWindowOwnerTokens.get(windowIndex) === ownerToken
+    ) {
+      try {
+        const primary = await this.ensureReady(effectiveCtx, agentId);
+        const primaryAccessor = primary.remoteAccessor as ExecutorResourceAccessor;
+        await this.bindRemoteWindowOwnerToken(
+          effectiveCtx,
+          primaryAccessor,
+          windowIndex,
+          ownerToken,
+        );
+        return await baseWindowOwnedBy.call(this, effectiveCtx, agentId, windowIndex, ownerToken);
+      } catch {
+        return false;
+      }
+    }
+    return false;
   }
 
   override async releaseWindow(
@@ -1266,10 +2045,86 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     options?: Record<string, unknown>,
   ): Promise<void> {
     const effectiveCtx = ensureSandContext(ctx, "releaseWindow");
-    await (super.releaseWindow as any)(effectiveCtx, agentId, windowIndex, options);
-    if (typeof windowIndex === "number" && windowIndex >= FIRST_FORK_WINDOW_INDEX) {
-      this.forkWindowOwnerTokens.delete(windowIndex);
+    if (typeof windowIndex !== "number" || windowIndex < FIRST_FORK_WINDOW_INDEX) {
+      return;
     }
+
+    const reqOwnerToken =
+      typeof options?.ownerToken === "string" && options.ownerToken.trim().length > 0
+        ? options.ownerToken.trim()
+        : undefined;
+    const onlyIfUnstarted = options?.onlyIfUnstarted === true;
+
+    // Validate ownership against Host-A's authoritative local seat table rather than
+    // container-internal `/home/box/.sand-window-assignments.json` or tampered `/tmp/sand-window-tokens.d/*`.
+    const localTable = this.readParsedLocalSeatAssignments();
+    if (localTable !== undefined && reqOwnerToken !== undefined) {
+      if (
+        onlyIfUnstarted &&
+        !Object.prototype.hasOwnProperty.call(localTable.unstarted, reqOwnerToken)
+      ) {
+        throw await createSandBoxNoMonitorAvailableError(
+          `stop-window skipped display :${windowIndex}: token is already started`,
+        );
+      }
+      for (const [otherAgent, assignedWin] of Object.entries(localTable.assignments)) {
+        const otherToken = localTable.tokens[otherAgent];
+        if (
+          assignedWin === windowIndex &&
+          typeof otherToken === "string" &&
+          otherToken.length > 0 &&
+          otherToken !== reqOwnerToken
+        ) {
+          throw await createSandBoxNoMonitorAvailableError(
+            `stop-window refused display :${windowIndex}: owned by another active seat`,
+          );
+        }
+      }
+    }
+
+    const windowConnections: Map<string, any> | undefined = (this as any).windowConnections;
+    if (windowConnections instanceof Map) {
+      windowConnections.delete(`${agentId}#${windowIndex}`);
+    }
+
+    if (this.hasCustomRunStopWindow) {
+      await (super.releaseWindow as any)(effectiveCtx, agentId, windowIndex, {
+        ...(reqOwnerToken !== undefined ? { ownerToken: reqOwnerToken } : {}),
+        ...(onlyIfUnstarted ? { onlyIfUnstarted: true } : {}),
+      });
+    } else {
+      try {
+        const primary = await this.ensureReady(effectiveCtx, agentId);
+        const primaryAccessor = primary.remoteAccessor as ExecutorResourceAccessor;
+        const shell = primaryAccessor.get(shellExecutorResource);
+        const res = await shell.execute(
+          effectiveCtx,
+          buildShellExecArgs({
+            command: this.buildReconciledStopWindowCommand(windowIndex),
+            name: "stop-window",
+            workingDirectory: "/workspace",
+            toolCallId: "sand-stop-window",
+            timeoutMs: WINDOW_SCRIPT_TIMEOUT_MS,
+          }),
+        );
+        if (res?.result?.case !== "success" || res.result.value?.exitCode !== 0) {
+          if (reqOwnerToken !== undefined) {
+            const detail =
+              res?.result?.case === "success"
+                ? `exit ${String(res.result.value?.exitCode)}: ${String(res.result.value?.stderr ?? "").trim()}`
+                : String(res?.result?.case ?? "unknown");
+            throw new Error(`stop-window failed on display :${windowIndex} (${detail})`);
+          }
+        }
+      } catch (err) {
+        if (reqOwnerToken !== undefined) {
+          throw err;
+        }
+      }
+    }
+
+    this.setForkWindowOwnerToken(windowIndex, undefined);
+    this.activeForkEndpoints.delete(windowIndex);
   }
 
   /**
@@ -1291,19 +2146,32 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       boundDisplays,
       FORK_ENV_PUSH_CONCURRENCY,
       async (display) => {
+        const getPrimaryAccessor = (): ExecutorResourceAccessor =>
+          (((this as any).createRemoteAccessor?.(this.primaryEndpoint()) ??
+            createBoxRemoteResourceAccessor(this.primaryEndpoint())) as ExecutorResourceAccessor);
+
         let ownerToken = this.forkWindowOwnerTokens.get(display);
         if (ownerToken === undefined) {
-          const primaryAccessor = (((this as any).createRemoteAccessor?.(this.primaryEndpoint()) ??
-            createBoxRemoteResourceAccessor(this.primaryEndpoint())) as ExecutorResourceAccessor);
           ownerToken = await this.readRemoteWindowOwnerToken(
             effectiveCtx,
-            primaryAccessor,
+            getPrimaryAccessor(),
             display,
           );
         }
 
-        const endpoint = this.forkRouterEndpoint(display, ownerToken);
-        const pingResult = await (this as any).pingBoxClassified(effectiveCtx, endpoint);
+        let endpoint = this.forkRouterEndpoint(display, ownerToken);
+        let pingResult = await (this as any).pingBoxClassified(effectiveCtx, endpoint);
+        if (pingResult?.outcome !== "ok") {
+          const refreshedToken = await this.readRemoteWindowOwnerToken(
+            effectiveCtx,
+            getPrimaryAccessor(),
+            display,
+          );
+          if (refreshedToken !== undefined && refreshedToken !== ownerToken) {
+            endpoint = this.forkRouterEndpoint(display, refreshedToken);
+            pingResult = await (this as any).pingBoxClassified(effectiveCtx, endpoint);
+          }
+        }
         if (pingResult?.outcome !== "ok") {
           return;
         }
@@ -1322,6 +2190,8 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 // ============================================================================
 
 export interface RoutingWorkerSandBoxOptions {
+  /** Optional `cursorDataDir` propagated to per-worker `RemoteWorkerSandBox` and seat-assignment persistence. */
+  cursorDataDir?: string;
   /** Options forwarded to each per-worker `RemoteWorkerSandBox`. */
   remoteBoxOptions?: RemoteWorkerSandBoxOptions;
   /** Options forwarded to each per-worker `SharedDesktopSandBox<RemoteWorkerSandBox>`. */
@@ -1368,6 +2238,27 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
     return this.pool.resolveWorkerForAgent(agentId, this.options.fallbackUserId);
   }
 
+  private resolveEffectiveSeatAssignmentsDir(): string | undefined {
+    const explicitSeatDir = this.options.remoteBoxOptions?.seatAssignmentsDir;
+    if (explicitSeatDir !== undefined) {
+      const trimmed = explicitSeatDir.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    }
+    const explicitCursorDir =
+      this.options.cursorDataDir !== undefined
+        ? this.options.cursorDataDir
+        : this.options.remoteBoxOptions?.cursorDataDir;
+    if (explicitCursorDir !== undefined) {
+      const trimmed = explicitCursorDir.trim();
+      return trimmed.length > 0 ? trimmed : undefined;
+    }
+    const poolDbPath = (this.pool as unknown as { dbPath?: string }).dbPath;
+    if (typeof poolDbPath === "string" && poolDbPath.length > 0 && poolDbPath !== ":memory:") {
+      return path.join(path.dirname(poolDbPath), "cursor-seat-assignments");
+    }
+    return undefined;
+  }
+
   private getOrCreateWorkerEntry(worker: WorkerEndpoint): CachedWorkerBoxEntry {
     const existing = this.workerBoxes.get(worker.workerId);
     if (existing !== undefined) {
@@ -1375,10 +2266,22 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
       return existing;
     }
 
-    const remoteBox = new RemoteWorkerSandBox(worker, this.options.remoteBoxOptions);
+    const effectiveCursorDir =
+      this.options.cursorDataDir ?? this.options.remoteBoxOptions?.cursorDataDir;
+    const seatAssignmentsDir = this.resolveEffectiveSeatAssignmentsDir();
+    const remoteBox = new RemoteWorkerSandBox(worker, {
+      ...this.options.remoteBoxOptions,
+      ...(effectiveCursorDir !== undefined ? { cursorDataDir: effectiveCursorDir } : {}),
+      ...(seatAssignmentsDir !== undefined ? { seatAssignmentsDir } : {}),
+    });
+
+    const persistAssignments =
+      this.options.sharedDesktopOptions?.persistAssignments ??
+      remoteBox.hasLocalSeatAssignmentsStore();
+
     const sharedBox = new SharedDesktopSandBox(remoteBox, {
       sharedBoxId: worker.workerId,
-      persistAssignments: this.options.sharedDesktopOptions?.persistAssignments ?? false,
+      persistAssignments,
       ...(this.options.sharedDesktopOptions?.findDeletedAgents !== undefined
         ? { findDeletedAgents: this.options.sharedDesktopOptions.findDeletedAgents }
         : {}),
@@ -1392,6 +2295,13 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
         ? { now: this.options.sharedDesktopOptions.now }
         : {}),
     });
+
+    const localSeatPath = remoteBox.getLocalSeatAssignmentsPath();
+    if (persistAssignments && localSeatPath && fs.existsSync(localSeatPath)) {
+      void (sharedBox as any)
+        .ensureAssignmentsLoaded?.(createDetachedSandContext("preloadSeatAssignments"))
+        ?.catch?.(() => {});
+    }
 
     const entry: CachedWorkerBoxEntry = {
       workerId: worker.workerId,
@@ -1506,7 +2416,20 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
   }
 
   public async releaseWindow(ctx: SandContext, agentId: string): Promise<void> {
-    const entry = this.lookupExistingEntryForAgent(agentId);
+    let entry = this.lookupExistingEntryForAgent(agentId);
+    if (entry === undefined && typeof agentId === "string" && agentId.trim().length > 0) {
+      const boundUser = this.pool.getBoundUserForAgent(agentId);
+      if (boundUser !== undefined) {
+        const leases = this.pool.listLeases({ userId: boundUser });
+        const exact = leases.find((l) => l.agentId === agentId.trim()) ?? leases[0];
+        if (exact !== undefined) {
+          const worker = this.pool.getWorker(exact.workerId);
+          if (worker && worker.enabled) {
+            entry = this.getOrCreateWorkerEntry(worker);
+          }
+        }
+      }
+    }
     if (entry === undefined) {
       return;
     }
@@ -1642,6 +2565,21 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
 
   public async refreshAssignedWindows(ctx: SandContext): Promise<void> {
     const effectiveCtx = ensureSandContext(ctx, "routingRefreshAssignedWindows");
+    const seatDir = this.resolveEffectiveSeatAssignmentsDir();
+    if (seatDir !== undefined) {
+      for (const worker of this.pool.listWorkers()) {
+        if (!worker.enabled || this.workerBoxes.has(worker.workerId)) {
+          continue;
+        }
+        const candidatePath = path.join(
+          path.resolve(seatDir),
+          `window-assignments-${sanitizeWorkerIdForFilename(worker.workerId)}.json`,
+        );
+        if (fs.existsSync(candidatePath)) {
+          this.getOrCreateWorkerEntry(worker);
+        }
+      }
+    }
     await Promise.all(
       [...this.workerBoxes.values()].map((entry) =>
         (entry.sharedBox as any).refreshAssignedWindows?.(effectiveCtx),
@@ -1654,7 +2592,9 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
     if (firstCached !== undefined) {
       return firstCached.remoteBox.getTerminalsFolder();
     }
-    const cursorDataDir = this.options.remoteBoxOptions?.cursorDataDir?.trim();
+    const cursorDataDir = (
+      this.options.cursorDataDir ?? this.options.remoteBoxOptions?.cursorDataDir
+    )?.trim();
     if (cursorDataDir) {
       return path.join(cursorDataDir, "projects", "workspace", "terminals");
     }

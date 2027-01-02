@@ -167,7 +167,7 @@ test("Mode A full PKCE handshake, verification, expiry, 60s concurrent refresh g
   assert.equal(sotRes.status, 200);
   assert.deepEqual(await sotRes.json(), { enabled: false });
 
-  // 3. GET /loginDeepControl registers pending PKCE session & renders dark HTML login form
+  // 3. GET /loginDeepControl registers pending PKCE session & renders clean pure-white minimalist HTML login form
   const pkce = makePkcePair();
   const loginPageRes = await fetch(
     `${srv.baseUrl}/loginDeepControl?challenge=${encodeURIComponent(pkce.challenge)}&uuid=${encodeURIComponent(pkce.uuid)}&mode=login&redirectTarget=sand`,
@@ -178,6 +178,15 @@ test("Mode A full PKCE handshake, verification, expiry, 60s concurrent refresh g
   assert.ok(loginHtml.includes(config.publicBaseUrl));
   assert.ok(loginHtml.includes(pkce.uuid));
   assert.ok(!loginHtml.includes("https://fonts.googleapis.com"), "must not reference external static resources");
+  assert.match(loginHtml, /color-scheme:\s*light/);
+  assert.match(loginHtml, /background:\s*#ffffff/i);
+  assert.ok(!/linear-gradient|radial-gradient|conic-gradient/i.test(loginHtml));
+  assert.ok(!/box-shadow\s*:(?!\s*none)/i.test(loginHtml));
+  assert.ok(!/border-radius\s*:\s*[1-9]/i.test(loginHtml));
+  assert.ok(
+    !/class="(?:shell|card|meta-grid|pill|brand-icon|dot|alert-dot)"/.test(loginHtml),
+    "must not wrap login page in nested bordered boxes or pills",
+  );
 
   const pendingList = controller.listPendingChallenges();
   assert.equal(pendingList.length, 1);
@@ -201,6 +210,9 @@ test("Mode A full PKCE handshake, verification, expiry, 60s concurrent refresh g
     }).toString(),
   });
   assert.equal(badPassRes.status, 401);
+  const badPassHtml = await badPassRes.text();
+  assert.match(badPassHtml, /border-left:\s*2px solid #dc2626/i);
+  assert.ok(!/alert-dot/.test(badPassHtml));
 
   const badPassJsonRes = await fetch(`${srv.baseUrl}/loginDeepControl`, {
     method: "POST",
@@ -228,6 +240,12 @@ test("Mode A full PKCE handshake, verification, expiry, 60s concurrent refresh g
   assert.equal(approveRes.status, 200);
   const approveHtml = await approveRes.text();
   assert.match(approveHtml, /Desktop Sign-In Approved — Return to Grok Bot/);
+  assert.match(approveHtml, /color-scheme:\s*light/);
+  assert.match(approveHtml, /background:\s*#ffffff/i);
+  assert.ok(!/linear-gradient|radial-gradient|conic-gradient/i.test(approveHtml));
+  assert.ok(!/box-shadow\s*:(?!\s*none)/i.test(approveHtml));
+  assert.ok(!/border-radius\s*:\s*[1-9]/i.test(approveHtml));
+  assert.ok(!/class="card"/.test(approveHtml));
 
   // 7. GET /auth/poll with WRONG verifier -> HTTP 403 Forbidden (does NOT burn approved session)
   const wrongVerifierRes = await fetch(

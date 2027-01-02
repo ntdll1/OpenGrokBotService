@@ -1390,10 +1390,7 @@ export class PkceAuthController {
     const safeAuthId = escapeHtml(DEFAULT_OWNER_AUTH_ID);
 
     const errorBanner = opts.errorMessage
-      ? `<div class="alert-error" role="alert">
-           <span class="alert-dot"></span>
-           <span>${escapeHtml(opts.errorMessage)}</span>
-         </div>`
+      ? `<div class="error-notice" role="alert">${escapeHtml(opts.errorMessage)}</div>`
       : "";
 
     return `<!DOCTYPE html>
@@ -1401,298 +1398,162 @@ export class PkceAuthController {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>OpenGrokBotService · Desktop PKCE Sign-In</title>
+  <title>OpenGrokBotService · Desktop Client Sign-In</title>
   <style>
     :root {
-      color-scheme: dark;
-      --bg-0: #070b14;
-      --bg-1: #0d1424;
-      --card: #111a2e;
-      --card-elev: #0b1222;
-      --border: #233252;
-      --border-hi: #3b82f6;
-      --text-primary: #f1f5f9;
-      --text-secondary: #94a3b8;
-      --text-muted: #64748b;
-      --accent: #38bdf8;
-      --accent-btn: #2563eb;
-      --accent-btn-hover: #1d4ed8;
-      --emerald: #10b981;
-      --danger-bg: rgba(239, 68, 68, 0.14);
-      --danger-border: rgba(248, 113, 113, 0.45);
-      --danger-text: #fecaca;
+      color-scheme: light;
     }
-    * { box-sizing: border-box; }
-    body {
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
       margin: 0;
+      padding: 0;
+      background: #ffffff;
+      color: #111111;
+    }
+    body {
       min-height: 100vh;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
-      background:
-        radial-gradient(900px 480px at 18% 12%, rgba(56, 189, 248, 0.13), transparent 60%),
-        radial-gradient(820px 460px at 84% 88%, rgba(37, 99, 235, 0.15), transparent 62%),
-        linear-gradient(165deg, var(--bg-0) 0%, var(--bg-1) 100%);
-      color: var(--text-primary);
+      -webkit-font-smoothing: antialiased;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 32px 20px;
+      padding: 48px 24px;
     }
-    .shell {
+    .container {
       width: 100%;
-      max-width: 660px;
-      background: linear-gradient(180deg, rgba(17, 26, 46, 0.97), rgba(12, 19, 35, 0.98));
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      box-shadow: 0 28px 70px rgba(0, 0, 0, 0.58), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-      padding: 34px 36px 30px;
+      max-width: 440px;
     }
-    .topbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-      margin-bottom: 22px;
+    .header {
+      padding-bottom: 20px;
+      margin-bottom: 24px;
+      border-bottom: 1px solid #e5e5e5;
     }
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-    }
-    .brand-icon {
-      width: 42px;
-      height: 42px;
-      border-radius: 11px;
-      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(37, 99, 235, 0.32));
-      border: 1px solid rgba(56, 189, 248, 0.42);
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--accent);
-      flex-shrink: 0;
-    }
-    .brand-title {
-      font-size: 18px;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-      margin: 0;
-    }
-    .brand-sub {
-      font-size: 12.5px;
-      color: var(--text-secondary);
-      margin: 2px 0 0;
-    }
-    .badges {
-      display: flex;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      padding: 5px 11px;
-      border-radius: 999px;
-      font-size: 11.5px;
+    .wordmark {
+      margin: 0 0 10px;
+      font-size: 11px;
       font-weight: 600;
-      letter-spacing: 0.01em;
-      background: rgba(16, 185, 129, 0.12);
-      color: #6ee7b7;
-      border: 1px solid rgba(16, 185, 129, 0.35);
-    }
-    .pill-mode {
-      background: rgba(56, 189, 248, 0.12);
-      color: #7dd3fc;
-      border-color: rgba(56, 189, 248, 0.34);
-    }
-    .dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--emerald);
-      box-shadow: 0 0 8px var(--emerald);
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #737373;
     }
     h1 {
-      font-size: 22px;
-      font-weight: 700;
       margin: 0 0 8px;
-      letter-spacing: -0.015em;
+      font-size: 24px;
+      font-weight: 600;
+      letter-spacing: -0.02em;
+      line-height: 1.25;
+      color: #111111;
     }
     .lead {
-      margin: 0 0 22px;
+      margin: 0;
       font-size: 14px;
       line-height: 1.55;
-      color: var(--text-secondary);
+      color: #525252;
     }
-    .meta-grid {
-      background: var(--card-elev);
-      border: 1px solid rgba(51, 65, 85, 0.72);
-      border-radius: 12px;
-      padding: 16px 18px;
-      margin-bottom: 22px;
-      display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 13px 18px;
-    }
-    .meta-item.full {
-      grid-column: 1 / -1;
-    }
-    .meta-label {
-      font-size: 11px;
-      text-transform: uppercase;
-      letter-spacing: 0.06em;
-      color: var(--text-muted);
-      margin-bottom: 4px;
-      font-weight: 600;
-    }
-    .meta-value {
-      font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-      font-size: 12.5px;
-      color: #e2e8f0;
-      word-break: break-all;
-      line-height: 1.4;
-    }
-    .alert-error {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
-      border-radius: 10px;
-      background: var(--danger-bg);
-      border: 1px solid var(--danger-border);
-      color: var(--danger-text);
+    .error-notice {
+      margin: 0 0 20px;
+      padding: 2px 0 2px 12px;
+      border-left: 2px solid #dc2626;
+      border-radius: 0;
       font-size: 13.5px;
-      margin-bottom: 18px;
-    }
-    .alert-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: #f87171;
-      flex-shrink: 0;
+      line-height: 1.45;
+      color: #b91c1c;
     }
     .field-label {
       display: block;
+      margin: 0 0 8px;
       font-size: 13px;
-      font-weight: 600;
-      color: #cbd5e1;
-      margin-bottom: 8px;
+      font-weight: 500;
+      color: #111111;
     }
     .password-input {
+      display: block;
       width: 100%;
-      padding: 13px 15px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: #080e1c;
-      color: var(--text-primary);
-      font-size: 14.5px;
+      height: 42px;
+      padding: 0 12px;
+      font-family: inherit;
+      font-size: 14px;
+      color: #111111;
+      background: #ffffff;
+      border: 1px solid #d4d4d4;
+      border-radius: 0;
+      appearance: none;
+      -webkit-appearance: none;
       outline: none;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+      transition: border-color 0.12s ease;
+    }
+    .password-input::placeholder {
+      color: #737373;
     }
     .password-input:focus {
-      border-color: var(--border-hi);
-      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.22);
+      border-color: #111111;
     }
     .actions {
       display: flex;
-      gap: 12px;
-      margin-top: 20px;
+      gap: 10px;
+      margin-top: 16px;
     }
     button {
+      height: 40px;
+      padding: 0 18px;
+      font-family: inherit;
+      font-size: 13.5px;
+      font-weight: 500;
+      border-radius: 0;
+      appearance: none;
+      -webkit-appearance: none;
       cursor: pointer;
-      border-radius: 10px;
-      font-size: 14px;
-      font-weight: 600;
-      padding: 12.5px 18px;
-      transition: background 0.15s ease, border-color 0.15s ease, transform 0.05s ease;
-    }
-    button:active {
-      transform: translateY(1px);
+      transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
     }
     .btn-approve {
       flex: 1;
-      border: 1px solid rgba(96, 165, 250, 0.45);
-      background: linear-gradient(180deg, #3b82f6 0%, var(--accent-btn) 100%);
+      background: #111111;
       color: #ffffff;
-      box-shadow: 0 8px 20px rgba(37, 99, 235, 0.35);
+      border: 1px solid #111111;
     }
     .btn-approve:hover {
-      background: linear-gradient(180deg, #2563eb 0%, var(--accent-btn-hover) 100%);
+      background: #262626;
+      border-color: #262626;
     }
     .btn-deny {
-      border: 1px solid rgba(148, 163, 184, 0.28);
-      background: rgba(15, 23, 42, 0.85);
-      color: #cbd5e1;
-      padding-left: 20px;
-      padding-right: 20px;
+      background: transparent;
+      color: #525252;
+      border: 1px solid #d4d4d4;
     }
     .btn-deny:hover {
-      border-color: rgba(248, 113, 113, 0.5);
-      color: #fecaca;
-      background: rgba(127, 29, 29, 0.28);
+      border-color: #111111;
+      color: #111111;
     }
-    .footer {
-      margin-top: 22px;
-      padding-top: 16px;
-      border-top: 1px solid rgba(51, 65, 85, 0.55);
-      display: flex;
-      justify-content: space-between;
-      flex-wrap: wrap;
-      gap: 8px;
+    .session-summary {
+      margin-top: 28px;
+      padding-top: 18px;
+      border-top: 1px solid #e5e5e5;
+      display: grid;
+      grid-template-columns: 88px 1fr;
+      gap: 6px 12px;
       font-size: 12px;
-      color: var(--text-muted);
+      line-height: 1.5;
+    }
+    .meta-label {
+      color: #737373;
+    }
+    .meta-value {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #525252;
+      overflow-wrap: anywhere;
     }
   </style>
 </head>
 <body>
-  <main class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-icon" aria-hidden="true">
-          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-            <path d="M9 12l2 2 4-4"/>
-          </svg>
-        </div>
-        <div>
-          <p class="brand-title">OpenGrokBotService</p>
-          <p class="brand-sub">Self-Hosted Control Plane · PKCE Deep-Control Handshake</p>
-        </div>
-      </div>
-      <div class="badges">
-        <span class="pill"><span class="dot"></span>SAND_ISOLATED_DEPLOYMENT=1</span>
-        <span class="pill pill-mode">${escapeHtml(modeBadge)}</span>
-      </div>
+  <main class="container">
+    <header class="header">
+      <p class="wordmark">OpenGrokBotService</p>
+      <h1>Desktop Client Sign-In</h1>
+      <p class="lead">Enter the administrator password to authorize this local Grok Bot desktop session.</p>
     </header>
-
-    <h1>Authorize Grok Bot Desktop Client</h1>
-    <p class="lead">
-      A local Grok Bot 1.17 desktop session is requesting authenticated access to this self-hosted instance.
-      Verify the PKCE session parameters below and enter the administrator password to approve sign-in.
-    </p>
-
-    <section class="meta-grid" aria-label="PKCE Session Details">
-      <div class="meta-item">
-        <div class="meta-label">Instance Public Base URL</div>
-        <div class="meta-value">${safeBaseUrl}</div>
-      </div>
-      <div class="meta-item">
-        <div class="meta-label">Owner Account (${safeOwner})</div>
-        <div class="meta-value">${safeAuthId}</div>
-      </div>
-      <div class="meta-item">
-        <div class="meta-label">Session UUID</div>
-        <div class="meta-value">${safeUuid}</div>
-      </div>
-      <div class="meta-item">
-        <div class="meta-label">Target &amp; Flow</div>
-        <div class="meta-value">${safeRedirectTarget} · mode=${safeMode} · status=${escapeHtml(opts.status)}</div>
-      </div>
-      <div class="meta-item full">
-        <div class="meta-label">PKCE S256 Code Challenge</div>
-        <div class="meta-value">${safeChallenge}</div>
-      </div>
-    </section>
 
     ${errorBanner}
 
@@ -1709,24 +1570,34 @@ export class PkceAuthController {
         name="password"
         type="password"
         autocomplete="current-password"
-        placeholder="Enter ADMIN_LOGIN_PASSWORD to authorize session"
+        placeholder="Enter ADMIN_LOGIN_PASSWORD"
         autofocus
       />
 
       <div class="actions">
         <button type="submit" name="action" value="approve" class="btn-approve">
-          Approve Desktop Sign-In
+          Approve Sign-In
         </button>
         <button type="submit" name="action" value="deny" formnovalidate class="btn-deny">
-          Deny Request
+          Deny
         </button>
       </div>
     </form>
 
-    <footer class="footer">
-      <span>Zero vendor cloud telemetry · Offline SQLite WAL authority</span>
-      <span>One-time PKCE TTL: 5 minutes</span>
-    </footer>
+    <section class="session-summary" aria-label="PKCE Session Summary">
+      <div class="meta-label">Instance</div>
+      <div class="meta-value">${safeBaseUrl}</div>
+      <div class="meta-label">Account</div>
+      <div class="meta-value">${safeOwner} (${safeAuthId})</div>
+      <div class="meta-label">Session</div>
+      <div class="meta-value">${safeUuid}</div>
+      <div class="meta-label">State</div>
+      <div class="meta-value">${safeRedirectTarget} · mode=${safeMode} · status=${escapeHtml(opts.status)}</div>
+      <div class="meta-label">Protocol</div>
+      <div class="meta-value">${escapeHtml(modeBadge)}</div>
+      <div class="meta-label">Challenge</div>
+      <div class="meta-value">${safeChallenge}</div>
+    </section>
   </main>
 </body>
 </html>`;
@@ -1740,7 +1611,6 @@ export class PkceAuthController {
     const detail = isApproved
       ? "Your Grok Bot desktop client will automatically complete the PKCE poll handshake within a few seconds. You may safely close this browser window."
       : "The PKCE sign-in session has been marked as denied. The desktop client will abort polling with HTTP 403.";
-    const accentColor = isApproved ? "#10b981" : "#f87171";
 
     return `<!DOCTYPE html>
 <html lang="en">
@@ -1749,43 +1619,68 @@ export class PkceAuthController {
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>${escapeHtml(heading)}</title>
   <style>
-    body {
+    :root {
+      color-scheme: light;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    html, body {
       margin: 0;
+      padding: 0;
+      background: #ffffff;
+      color: #111111;
+    }
+    body {
       min-height: 100vh;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-      background: #070b14;
-      color: #f1f5f9;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, Helvetica, Arial, sans-serif;
+      -webkit-font-smoothing: antialiased;
       display: flex;
       align-items: center;
       justify-content: center;
-      padding: 24px;
+      padding: 48px 24px;
     }
-    .card {
-      max-width: 540px;
+    .container {
       width: 100%;
-      background: #111a2e;
-      border: 1px solid #233252;
-      border-top: 3px solid ${accentColor};
-      border-radius: 16px;
-      padding: 32px 34px;
-      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+      max-width: 440px;
     }
-    h1 { font-size: 21px; margin: 0 0 12px; }
-    p { color: #94a3b8; font-size: 14.5px; line-height: 1.55; margin: 0 0 18px; }
+    .wordmark {
+      margin: 0 0 10px;
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: #737373;
+    }
+    h1 {
+      font-size: 22px;
+      font-weight: 600;
+      letter-spacing: -0.015em;
+      line-height: 1.3;
+      color: #111111;
+      margin: 0 0 12px;
+    }
+    p {
+      color: #525252;
+      font-size: 14px;
+      line-height: 1.55;
+      margin: 0;
+    }
     .meta {
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      color: #cbd5e1;
-      background: #0b1222;
-      border: 1px solid #1e293b;
-      border-radius: 8px;
-      padding: 10px 12px;
-      word-break: break-all;
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid #e5e5e5;
+      border-radius: 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      color: #737373;
+      overflow-wrap: anywhere;
     }
   </style>
 </head>
 <body>
-  <main class="card">
+  <main class="container">
+    <p class="wordmark">OpenGrokBotService</p>
     <h1>${escapeHtml(heading)}</h1>
     <p>${escapeHtml(detail)}</p>
     <div class="meta">Instance: ${escapeHtml(this.config.publicBaseUrl)} · Session UUID: ${escapeHtml(uuid)}</div>

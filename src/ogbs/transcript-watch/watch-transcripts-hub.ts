@@ -192,6 +192,8 @@ export interface BoxStateInput {
 export interface PublishBoxStateInput {
   readonly snapshot?: boolean;
   readonly state: BoxStateInput;
+  readonly ownerUserId?: number;
+  readonly agentId?: string;
 }
 
 export interface PublishPageTitleChangedInput {
@@ -203,6 +205,8 @@ export interface PublishPageTitleChangedInput {
   readonly contentChanged?: boolean;
   readonly dataChangedIds?: readonly string[];
   readonly dataChangedRunId?: string;
+  readonly ownerUserId?: number;
+  readonly agentId?: string;
 }
 
 export interface ClientEventInput {
@@ -215,6 +219,8 @@ export interface ClientEventInput {
 
 export interface PublishClientEventInput {
   readonly event: ClientEventInput;
+  readonly ownerUserId?: number;
+  readonly agentId?: string;
 }
 
 export interface PublishReplyPreviewInput {
@@ -238,6 +244,8 @@ export interface RemoteBrowserEgressWantInput {
 export interface PublishRemoteBrowserEgressInput {
   readonly snapshot?: boolean;
   readonly wants: readonly RemoteBrowserEgressWantInput[];
+  readonly ownerUserId?: number;
+  readonly agentId?: string;
 }
 
 interface SubscribedCursorEntry {
@@ -1362,36 +1370,52 @@ export class WatchGrokBotTranscriptsHub {
     );
   }
 
+  private matchesOptionalTenantScope(
+    sub: WatchSubscriber,
+    scope: { readonly ownerUserId?: number; readonly agentId?: string },
+  ): boolean {
+    if (scope.ownerUserId !== undefined) {
+      return sub.userId === scope.ownerUserId;
+    }
+    if (typeof scope.agentId === "string" && scope.agentId.trim().length > 0) {
+      return this.canSubscriberAccessAgent(sub, scope.agentId.trim());
+    }
+    return true;
+  }
+
   // ==========================================================================
   // Tag 11: `box_state` (`GrokBotTranscriptWatchBoxState`)
   // ==========================================================================
 
   async publishBoxState(input: PublishBoxStateInput): Promise<number> {
     const s = input.state;
-    return await this.broadcastFrame({
-      frame: {
-        case: "boxState",
-        value: {
-          snapshot: Boolean(input.snapshot),
-          state: {
-            runState: s.runState,
-            recreateInFlight: Boolean(s.recreateInFlight),
-            ...(s.imageUpdateAvailable !== undefined ? { imageUpdateAvailable: s.imageUpdateAvailable } : {}),
-            ...(s.hostVersion !== undefined ? { hostVersion: s.hostVersion } : {}),
-            ...(s.hostUpdateAvailable !== undefined ? { hostUpdateAvailable: s.hostUpdateAvailable } : {}),
-            diskPressure: s.diskPressure ?? 0,
-            updatedAtMs: toBigInt(s.updatedAtMs, this.now()),
-            ...(s.imageTag !== undefined ? { imageTag: s.imageTag } : {}),
-            ...(s.staticSnapshotPath !== undefined ? { staticSnapshotPath: s.staticSnapshotPath } : {}),
-            ...(s.imageGitSha !== undefined ? { imageGitSha: s.imageGitSha } : {}),
-            ...(s.staticSnapshotMatchesPin !== undefined
-              ? { staticSnapshotMatchesPin: s.staticSnapshotMatchesPin }
-              : {}),
-            ...(s.staticSnapshotPin !== undefined ? { staticSnapshotPin: s.staticSnapshotPin } : {}),
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "boxState",
+          value: {
+            snapshot: Boolean(input.snapshot),
+            state: {
+              runState: s.runState,
+              recreateInFlight: Boolean(s.recreateInFlight),
+              ...(s.imageUpdateAvailable !== undefined ? { imageUpdateAvailable: s.imageUpdateAvailable } : {}),
+              ...(s.hostVersion !== undefined ? { hostVersion: s.hostVersion } : {}),
+              ...(s.hostUpdateAvailable !== undefined ? { hostUpdateAvailable: s.hostUpdateAvailable } : {}),
+              diskPressure: s.diskPressure ?? 0,
+              updatedAtMs: toBigInt(s.updatedAtMs, this.now()),
+              ...(s.imageTag !== undefined ? { imageTag: s.imageTag } : {}),
+              ...(s.staticSnapshotPath !== undefined ? { staticSnapshotPath: s.staticSnapshotPath } : {}),
+              ...(s.imageGitSha !== undefined ? { imageGitSha: s.imageGitSha } : {}),
+              ...(s.staticSnapshotMatchesPin !== undefined
+                ? { staticSnapshotMatchesPin: s.staticSnapshotMatchesPin }
+                : {}),
+              ...(s.staticSnapshotPin !== undefined ? { staticSnapshotPin: s.staticSnapshotPin } : {}),
+            },
           },
         },
       },
-    });
+      (sub) => this.matchesOptionalTenantScope(sub, input),
+    );
   }
 
   // ==========================================================================
@@ -1403,20 +1427,23 @@ export class WatchGrokBotTranscriptsHub {
       input.page ??
       (input.canvasId !== undefined ? { case: "canvasId" as const, value: input.canvasId } : { case: undefined });
 
-    return await this.broadcastFrame({
-      frame: {
-        case: "pageTitleChanged",
-        value: {
-          storeId: input.storeId,
-          page: pageOneof,
-          title: input.title,
-          changedAtMs: toBigInt(input.changedAtMs, this.now()),
-          contentChanged: Boolean(input.contentChanged),
-          dataChangedIds: input.dataChangedIds ? [...input.dataChangedIds] : [],
-          dataChangedRunId: input.dataChangedRunId ?? "",
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "pageTitleChanged",
+          value: {
+            storeId: input.storeId,
+            page: pageOneof,
+            title: input.title,
+            changedAtMs: toBigInt(input.changedAtMs, this.now()),
+            contentChanged: Boolean(input.contentChanged),
+            dataChangedIds: input.dataChangedIds ? [...input.dataChangedIds] : [],
+            dataChangedRunId: input.dataChangedRunId ?? "",
+          },
         },
       },
-    });
+      (sub) => this.matchesOptionalTenantScope(sub, input),
+    );
   }
 
   // ==========================================================================
@@ -1426,20 +1453,41 @@ export class WatchGrokBotTranscriptsHub {
   async publishClientEvent(input: PublishClientEventInput): Promise<number> {
     const createdAt = toTimestamp(input.event.createdAt);
     const expiresAt = toTimestamp(input.event.expiresAt);
-    return await this.broadcastFrame({
-      frame: {
-        case: "clientEvent",
-        value: {
-          event: {
-            eventId: input.event.eventId,
-            ...(createdAt !== undefined ? { createdAt } : {}),
-            ...(expiresAt !== undefined ? { expiresAt } : {}),
-            ...(input.event.recipient !== undefined ? { recipient: input.event.recipient } : {}),
-            ...(input.event.payload !== undefined ? { payload: input.event.payload } : {}),
+    const recipient = input.event.recipient;
+    const payload = input.event.payload;
+    const inferredOwnerUserId =
+      input.ownerUserId ??
+      (typeof recipient?.userId === "number" && Number.isFinite(recipient.userId)
+        ? recipient.userId
+        : undefined);
+    const inferredAgentId =
+      input.agentId ??
+      (typeof recipient?.agentId === "string" && recipient.agentId.trim().length > 0
+        ? recipient.agentId.trim()
+        : typeof payload?.agentId === "string" && payload.agentId.trim().length > 0
+          ? payload.agentId.trim()
+          : undefined);
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "clientEvent",
+          value: {
+            event: {
+              eventId: input.event.eventId,
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              ...(expiresAt !== undefined ? { expiresAt } : {}),
+              ...(input.event.recipient !== undefined ? { recipient: input.event.recipient } : {}),
+              ...(input.event.payload !== undefined ? { payload: input.event.payload } : {}),
+            },
           },
         },
       },
-    });
+      (sub) =>
+        this.matchesOptionalTenantScope(sub, {
+          ...(inferredOwnerUserId !== undefined ? { ownerUserId: inferredOwnerUserId } : {}),
+          ...(inferredAgentId !== undefined ? { agentId: inferredAgentId } : {}),
+        }),
+    );
   }
 
   // ==========================================================================
@@ -1495,20 +1543,23 @@ export class WatchGrokBotTranscriptsHub {
   // ==========================================================================
 
   async publishRemoteBrowserEgress(input: PublishRemoteBrowserEgressInput): Promise<number> {
-    return await this.broadcastFrame({
-      frame: {
-        case: "remoteBrowserEgress",
-        value: {
-          snapshot: Boolean(input.snapshot),
-          wants: input.wants.map((w) => ({
-            browserId: w.browserId,
-            ownerHash: w.ownerHash,
-            seq: toBigInt(w.seq, 0),
-            computer: w.computer,
-          })),
+    return await this.broadcastFrame(
+      {
+        frame: {
+          case: "remoteBrowserEgress",
+          value: {
+            snapshot: Boolean(input.snapshot),
+            wants: input.wants.map((w) => ({
+              browserId: w.browserId,
+              ownerHash: w.ownerHash,
+              seq: toBigInt(w.seq, 0),
+              computer: w.computer,
+            })),
+          },
         },
       },
-    });
+      (sub) => this.matchesOptionalTenantScope(sub, input),
+    );
   }
 
   /**

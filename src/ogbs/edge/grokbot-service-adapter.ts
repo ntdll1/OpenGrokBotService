@@ -409,6 +409,36 @@ function healStrandedTranscriptObject(
   return { changed, healed: copy };
 }
 
+export interface PersistedMachineEntry {
+  machineId: string;
+  label: string;
+  localToolPermission: string;
+  messagesEnabled: boolean;
+  kind: string;
+  lastRegisteredAtMs: number;
+  lastHeartbeatAtMs: number;
+  credential: string;
+  ownerUserId?: number;
+}
+
+export interface PersistedMcpSettings {
+  servers: unknown[];
+  customInstructionsByName: Record<string, unknown>;
+}
+
+export interface PersistedPerUserRuntimeSettings {
+  pinnedAgentIds: string[];
+  xChatPinnedAgentIds: string[];
+  sidebarSectionsJson: unknown[];
+  hasSeenOnboarding: boolean;
+  termsSeenAtMs: number;
+  autoReviewInstructions: Record<string, unknown>;
+  jobRole: string;
+  userTimeZone: string;
+  userTimeZoneOverride: string;
+  updatedAtMs: number;
+}
+
 export interface PersistedUserControlState {
   termsSeenAtMs: number;
   hasSeenOnboarding: boolean;
@@ -422,19 +452,9 @@ export interface PersistedUserControlState {
   jobRole: string;
   autoReviewInstructions: Record<string, unknown>;
   mcpSettings: Record<string, unknown>;
-  machines: Record<
-    string,
-    {
-      machineId: string;
-      label: string;
-      localToolPermission: string;
-      messagesEnabled: boolean;
-      kind: string;
-      lastRegisteredAtMs: number;
-      lastHeartbeatAtMs: number;
-      credential: string;
-    }
-  >;
+  mcpSettingsByUser?: Record<string, PersistedMcpSettings>;
+  userSettingsByUser?: Record<string, PersistedPerUserRuntimeSettings>;
+  machines: Record<string, PersistedMachineEntry>;
   sendAcceptances?: Record<string, PersistedSendAcceptanceRecord>;
   agentOwners?: Record<string, string>;
   agentVoices?: Record<
@@ -560,14 +580,29 @@ export class GrokBotServiceAdapter {
     this.stateFilePath = path.join(deps.config.dataDir, "control-plane-state.json");
     this.state = this.loadOrInitState();
     this.state.mainAgentIdByUser = this.state.mainAgentIdByUser ?? {};
+    this.state.mcpSettingsByUser = this.state.mcpSettingsByUser ?? {};
+    this.state.userSettingsByUser = this.state.userSettingsByUser ?? {};
     const defaultOwnerUid = this.getDefaultOwnerUserIdStr();
     if (this.state.mainAgentId && !this.state.mainAgentIdByUser[defaultOwnerUid]) {
       this.state.mainAgentIdByUser[defaultOwnerUid] = this.state.mainAgentId;
     }
+    this.getUserRuntimeSettings(defaultOwnerUid);
+    this.getMcpSettingsForUser(defaultOwnerUid);
     if (this.state.agentOwners) {
       for (const [aid, uid] of Object.entries(this.state.agentOwners)) {
         if (typeof aid === "string" && aid.length > 0 && typeof uid === "string" && uid.length > 0) {
           this.agentOwners.set(aid, uid);
+          if (this.deps.workerPool) {
+            try {
+              const parsedUid = Number.parseInt(uid, 10);
+              this.deps.workerPool.bindAgentToUser(
+                aid,
+                Number.isFinite(parsedUid) && String(parsedUid) === uid ? parsedUid : uid,
+              );
+            } catch {
+              // Non-fatal: keep booting even if an archived tenant binding cannot be restored
+            }
+          }
         }
       }
     }
@@ -874,8 +909,178 @@ export class GrokBotServiceAdapter {
     throw err;
   }
 
+  private getDefaultOwnerUserIdNum(): number {
+    return this.deps.auth.getDefaultOwnerProfile().userId;
+  }
+
   private getDefaultOwnerUserIdStr(): string {
-    return String(this.deps.auth.getDefaultOwnerProfile().userId);
+    return String(this.getDefaultOwnerUserIdNum());
+  }
+
+  private rawAgentExistsInHost(agentId: string): boolean {
+    const trimmed = agentId.trim();
+    if (!trimmed) {
+      return false;
+    }
+    const tm = this.deps.host.sandHost.transcript as any;
+    return Boolean(tm?.sessionStore?.agentExists?.(trimmed));
+  }
+
+  private resolveMachineOwnerUserId(entry: PersistedMachineEntry): number {
+    if (typeof entry.ownerUserId === "number" && Number.isFinite(entry.ownerUserId)) {
+      return entry.ownerUserId;
+    }
+    return this.getDefaultOwnerUserIdNum();
+  }
+
+  private normalizeMcpSettings(raw: unknown): PersistedMcpSettings {
+    const obj = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+    return {
+      servers: Array.isArray(obj.servers) ? [...obj.servers] : [],
+      customInstructionsByName:
+        typeof obj.customInstructionsByName === "object" &&
+        obj.customInstructionsByName !== null &&
+        !Array.isArray(obj.customInstructionsByName)
+          ? { ...(obj.customInstructionsByName as Record<string, unknown>) }
+          : {},
+    };
+  }
+
+  private getMcpSettingsForUser(userId: number | string): PersistedMcpSettings {
+    const uid = String(userId);
+    if (!this.state.mcpSettingsByUser) {
+      this.state.mcpSettingsByUser = {};
+    }
+    const existing = this.state.mcpSettingsByUser[uid];
+    if (existing) {
+      return existing;
+    }
+    const initialized =
+      uid === this.getDefaultOwnerUserIdStr()
+        ? this.normalizeMcpSettings(this.state.mcpSettings)
+        : { servers: [], customInstructionsByName: {} };
+    this.state.mcpSettingsByUser[uid] = initialized;
+    if (uid === this.getDefaultOwnerUserIdStr()) {
+      this.state.mcpSettings = { ...initialized };
+    }
+    return initialized;
+  }
+
+  private setMcpSettingsForUser(userId: number | string, raw: unknown): PersistedMcpSettings {
+    const uid = String(userId);
+    if (!this.state.mcpSettingsByUser) {
+      this.state.mcpSettingsByUser = {};
+    }
+    const normalized = this.normalizeMcpSettings(raw);
+    this.state.mcpSettingsByUser[uid] = normalized;
+    if (uid === this.getDefaultOwnerUserIdStr()) {
+      this.state.mcpSettings = { ...normalized };
+    }
+    return normalized;
+  }
+
+  private normalizePerUserRuntimeSettings(
+    raw: Partial<PersistedPerUserRuntimeSettings> | undefined,
+    isDefaultOwner: boolean,
+  ): PersistedPerUserRuntimeSettings {
+    const now = Date.now();
+    return {
+      pinnedAgentIds: Array.isArray(raw?.pinnedAgentIds) ? raw.pinnedAgentIds.map(String) : [],
+      xChatPinnedAgentIds: Array.isArray(raw?.xChatPinnedAgentIds)
+        ? raw.xChatPinnedAgentIds.map(String)
+        : [],
+      sidebarSectionsJson: Array.isArray(raw?.sidebarSectionsJson) ? [...raw.sidebarSectionsJson] : [],
+      hasSeenOnboarding:
+        typeof raw?.hasSeenOnboarding === "boolean" ? raw.hasSeenOnboarding : isDefaultOwner,
+      termsSeenAtMs: typeof raw?.termsSeenAtMs === "number" ? raw.termsSeenAtMs : 0,
+      autoReviewInstructions:
+        typeof raw?.autoReviewInstructions === "object" && raw.autoReviewInstructions !== null
+          ? { ...raw.autoReviewInstructions }
+          : { isEnabled: false, allowInstructions: [], blockInstructions: [] },
+      jobRole: typeof raw?.jobRole === "string" ? raw.jobRole : "",
+      userTimeZone: typeof raw?.userTimeZone === "string" && raw.userTimeZone ? raw.userTimeZone : "UTC",
+      userTimeZoneOverride:
+        typeof raw?.userTimeZoneOverride === "string" ? raw.userTimeZoneOverride : "",
+      updatedAtMs: typeof raw?.updatedAtMs === "number" ? raw.updatedAtMs : now,
+    };
+  }
+
+  private getUserRuntimeSettings(userId: number | string): PersistedPerUserRuntimeSettings {
+    const uid = String(userId);
+    if (!this.state.userSettingsByUser) {
+      this.state.userSettingsByUser = {};
+    }
+    const existing = this.state.userSettingsByUser[uid];
+    if (existing) {
+      return existing;
+    }
+    const isDefaultOwner = uid === this.getDefaultOwnerUserIdStr();
+    const initialized = isDefaultOwner
+      ? this.normalizePerUserRuntimeSettings(
+          {
+            pinnedAgentIds: this.state.pinnedAgentIds,
+            xChatPinnedAgentIds: this.state.xChatPinnedAgentIds,
+            sidebarSectionsJson: this.state.sidebarSectionsJson,
+            hasSeenOnboarding: this.state.hasSeenOnboarding,
+            termsSeenAtMs: this.state.termsSeenAtMs,
+            autoReviewInstructions: this.state.autoReviewInstructions,
+            jobRole: this.state.jobRole,
+            userTimeZone: this.state.userTimeZone,
+            userTimeZoneOverride: this.state.userTimeZoneOverride,
+            updatedAtMs: this.state.updatedAtMs,
+          },
+          true,
+        )
+      : this.normalizePerUserRuntimeSettings(undefined, false);
+    this.state.userSettingsByUser[uid] = initialized;
+    return initialized;
+  }
+
+  private mutateUserRuntimeSettings(
+    userId: number | string,
+    mutator: (settings: PersistedPerUserRuntimeSettings) => void,
+  ): PersistedPerUserRuntimeSettings {
+    const uid = String(userId);
+    const entry = this.getUserRuntimeSettings(uid);
+    mutator(entry);
+    if (uid === this.getDefaultOwnerUserIdStr()) {
+      this.state.pinnedAgentIds = [...entry.pinnedAgentIds];
+      this.state.xChatPinnedAgentIds = [...entry.xChatPinnedAgentIds];
+      this.state.sidebarSectionsJson = [...entry.sidebarSectionsJson];
+      this.state.hasSeenOnboarding = entry.hasSeenOnboarding;
+      this.state.termsSeenAtMs = entry.termsSeenAtMs;
+      this.state.autoReviewInstructions = { ...entry.autoReviewInstructions };
+      this.state.jobRole = entry.jobRole;
+      this.state.userTimeZone = entry.userTimeZone;
+      this.state.userTimeZoneOverride = entry.userTimeZoneOverride;
+      this.state.updatedAtMs = entry.updatedAtMs;
+    }
+    return entry;
+  }
+
+  private authorizeSandBoxExplicitAgent(
+    explicitAgentId: string,
+    principal: AuthenticatedPrincipal,
+  ): WorkerEndpoint | undefined {
+    const trimmed = explicitAgentId.trim();
+    const callerUid = String(principal.userId);
+    const existingOwner = this.getBoundOwnerForAgent(trimmed);
+    if (existingOwner !== undefined && existingOwner !== callerUid) {
+      throw ConnectRpcError.permissionDenied(
+        `Agent "${trimmed}" is bound to another user`,
+      );
+    }
+    if (existingOwner !== callerUid) {
+      if (callerUid !== this.getDefaultOwnerUserIdStr()) {
+        throw ConnectRpcError.permissionDenied(
+          `Agent "${trimmed}" is not owned by user "${callerUid}"`,
+        );
+      }
+      if (!this.rawAgentExistsInHost(trimmed)) {
+        throw ConnectRpcError.notFound(`agent not found: ${trimmed}`);
+      }
+    }
+    return this.ensurePrincipalWorkerForAgent(trimmed, principal);
   }
 
   private getBoundOwnerForAgent(agentId: string): string | undefined {
@@ -1065,6 +1270,28 @@ export class GrokBotServiceAdapter {
             typeof parsed.mcpSettings === "object" && parsed.mcpSettings !== null
               ? parsed.mcpSettings
               : { servers: [], customInstructionsByName: {} },
+          mcpSettingsByUser:
+            typeof parsed.mcpSettingsByUser === "object" && parsed.mcpSettingsByUser !== null
+              ? Object.fromEntries(
+                  Object.entries(parsed.mcpSettingsByUser)
+                    .filter(([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "object" && v !== null)
+                    .map(([k, v]) => [k, this.normalizeMcpSettings(v)]),
+                )
+              : {},
+          userSettingsByUser:
+            typeof parsed.userSettingsByUser === "object" && parsed.userSettingsByUser !== null
+              ? Object.fromEntries(
+                  Object.entries(parsed.userSettingsByUser)
+                    .filter(([k, v]) => typeof k === "string" && k.length > 0 && typeof v === "object" && v !== null)
+                    .map(([k, v]) => [
+                      k,
+                      this.normalizePerUserRuntimeSettings(
+                        v as Partial<PersistedPerUserRuntimeSettings>,
+                        k === String(this.deps.auth.getDefaultOwnerProfile().userId),
+                      ),
+                    ]),
+                )
+              : {},
           machines:
             typeof parsed.machines === "object" && parsed.machines !== null
               ? parsed.machines
@@ -1102,6 +1329,8 @@ export class GrokBotServiceAdapter {
       jobRole: "",
       autoReviewInstructions: { isEnabled: false, allowInstructions: [], blockInstructions: [] },
       mcpSettings: { servers: [], customInstructionsByName: {} },
+      mcpSettingsByUser: {},
+      userSettingsByUser: {},
       machines: {},
       sendAcceptances: {},
       agentOwners: {},
@@ -2237,8 +2466,11 @@ export class GrokBotServiceAdapter {
     fs.renameSync(tmp, this.stateFilePath);
   }
 
-  public setTermsSeenAtMs(tsMs: number): void {
-    this.state.termsSeenAtMs = tsMs;
+  public setTermsSeenAtMs(tsMs: number, userId: number = this.getDefaultOwnerUserIdNum()): void {
+    this.mutateUserRuntimeSettings(userId, (s) => {
+      s.termsSeenAtMs = tsMs;
+      s.updatedAtMs = Date.now();
+    });
     this.saveState();
   }
 
@@ -2344,22 +2576,24 @@ export class GrokBotServiceAdapter {
   }
 
   private buildRuntimeSettingsMessage(principal?: AuthenticatedPrincipal): Record<string, unknown> {
+    const targetUserId = principal ? principal.userId : this.getDefaultOwnerUserIdNum();
+    const userSettings = this.getUserRuntimeSettings(targetUserId);
     const effectiveMainAgentId = principal
       ? this.getMainAgentIdForUser(principal.userId)
       : this.state.mainAgentId;
     const filterPinned = (ids: readonly string[]) =>
       principal ? ids.filter((id) => this.canUserAccessAgent(principal.userId, id)) : [...ids];
     return {
-      updatedAtMs: toBigIntMs(this.state.updatedAtMs, Date.now()),
-      pinnedAgents: { agentIds: filterPinned(this.state.pinnedAgentIds) },
-      sidebarSections: { sections: [...this.state.sidebarSectionsJson] },
-      hasSeenOnboarding: this.state.hasSeenOnboarding,
+      updatedAtMs: toBigIntMs(userSettings.updatedAtMs, Date.now()),
+      pinnedAgents: { agentIds: filterPinned(userSettings.pinnedAgentIds) },
+      sidebarSections: { sections: [...userSettings.sidebarSectionsJson] },
+      hasSeenOnboarding: userSettings.hasSeenOnboarding,
       mainAgentId: effectiveMainAgentId,
-      termsSeenAtMs: toBigIntMs(this.state.termsSeenAtMs, 0),
-      autoReviewInstructions: this.state.autoReviewInstructions,
-      jobRole: this.state.jobRole,
-      userTimeZoneOverride: this.state.userTimeZoneOverride,
-      xChatPinnedAgents: { agentIds: filterPinned(this.state.xChatPinnedAgentIds) },
+      termsSeenAtMs: toBigIntMs(userSettings.termsSeenAtMs, 0),
+      autoReviewInstructions: userSettings.autoReviewInstructions,
+      jobRole: userSettings.jobRole,
+      userTimeZoneOverride: userSettings.userTimeZoneOverride,
+      xChatPinnedAgents: { agentIds: filterPinned(userSettings.xChatPinnedAgentIds) },
     };
   }
 
@@ -2611,9 +2845,31 @@ export class GrokBotServiceAdapter {
       isUnified: true,
     }));
 
-    registerUnary("aiserver.v1.DashboardService", "RegisterSandMachine", (req) => {
+    registerUnary("aiserver.v1.DashboardService", "RegisterSandMachine", (req, principal) => {
       const now = Date.now();
-      const machineId = String(req?.replacedMachineId || `machine_${crypto.randomUUID().slice(0, 12)}`);
+      const rawReplacedId =
+        typeof req?.replacedMachineId === "string" ? req.replacedMachineId.trim() : "";
+      if (rawReplacedId.length > 0) {
+        const existingMachine = this.state.machines[rawReplacedId];
+        if (
+          existingMachine &&
+          this.resolveMachineOwnerUserId(existingMachine) !== principal.userId
+        ) {
+          throw ConnectRpcError.permissionDenied(
+            `Machine "${rawReplacedId}" belongs to another user`,
+          );
+        }
+      }
+      const machineId = rawReplacedId || `machine_${crypto.randomUUID().slice(0, 12)}`;
+      const existingAtTarget = this.state.machines[machineId];
+      if (
+        existingAtTarget &&
+        this.resolveMachineOwnerUserId(existingAtTarget) !== principal.userId
+      ) {
+        throw ConnectRpcError.permissionDenied(
+          `Machine "${machineId}" belongs to another user`,
+        );
+      }
       const credential = `cred_${crypto.randomBytes(24).toString("base64url")}`;
       this.state.machines[machineId] = {
         machineId,
@@ -2624,6 +2880,7 @@ export class GrokBotServiceAdapter {
         lastRegisteredAtMs: now,
         lastHeartbeatAtMs: now,
         credential,
+        ownerUserId: principal.userId,
       };
       this.saveState();
       return {
@@ -2633,17 +2890,19 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.DashboardService", "ListSandMachines", () => ({
-      machines: Object.values(this.state.machines).map((m) => ({
-        machineId: m.machineId,
-        label: m.label,
-        localToolPermission: m.localToolPermission,
-        messagesEnabled: m.messagesEnabled,
-        kind: m.kind,
-        connected: false,
-        lastHeartbeatAtMs: BigInt(m.lastHeartbeatAtMs),
-        lastRegisteredAtMs: BigInt(m.lastRegisteredAtMs),
-      })),
+    registerUnary("aiserver.v1.DashboardService", "ListSandMachines", (_req, principal) => ({
+      machines: Object.values(this.state.machines)
+        .filter((m) => this.resolveMachineOwnerUserId(m) === principal.userId)
+        .map((m) => ({
+          machineId: m.machineId,
+          label: m.label,
+          localToolPermission: m.localToolPermission,
+          messagesEnabled: m.messagesEnabled,
+          kind: m.kind,
+          connected: false,
+          lastHeartbeatAtMs: BigInt(m.lastHeartbeatAtMs),
+          lastRegisteredAtMs: BigInt(m.lastRegisteredAtMs),
+        })),
       currentMachineRemoved: false,
     }));
 
@@ -2668,14 +2927,20 @@ export class GrokBotServiceAdapter {
       },
     }));
 
-    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotTermsSeen", () => ({
-      termsSeenAtMs: toBigIntMs(this.state.termsSeenAtMs, 0),
-      coveredByPaperAddendum: true,
-    }));
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotTermsSeen", (_req, principal) => {
+      const userSettings = this.getUserRuntimeSettings(principal.userId);
+      return {
+        termsSeenAtMs: toBigIntMs(userSettings.termsSeenAtMs, 0),
+        coveredByPaperAddendum: true,
+      };
+    });
 
-    registerUnary("aiserver.v1.GrokBotService", "MarkGrokBotTermsSeen", () => {
+    registerUnary("aiserver.v1.GrokBotService", "MarkGrokBotTermsSeen", (_req, principal) => {
       const now = Date.now();
-      this.state.termsSeenAtMs = now;
+      this.mutateUserRuntimeSettings(principal.userId, (s) => {
+        s.termsSeenAtMs = now;
+        s.updatedAtMs = now;
+      });
       this.saveState();
       return {
         termsSeenAtMs: BigInt(now),
@@ -2705,29 +2970,70 @@ export class GrokBotServiceAdapter {
     });
 
     registerUnary("aiserver.v1.GrokBotService", "UpdateGrokBotUserRuntimeSettings", async (req, principal) => {
-      if (req?.pinnedAgents?.agentIds) {
-        this.state.pinnedAgentIds = [...req.pinnedAgents.agentIds].map(String);
-      }
-      if (req?.xChatPinnedAgents?.agentIds) {
-        this.state.xChatPinnedAgentIds = [...req.xChatPinnedAgents.agentIds].map(String);
-      }
-      if (req?.sidebarSections?.sections) {
-        this.state.sidebarSectionsJson = [...req.sidebarSections.sections];
-      }
-      if (typeof req?.hasSeenOnboarding === "boolean") {
-        this.state.hasSeenOnboarding = req.hasSeenOnboarding;
-      }
-      if (typeof req?.userTimeZone === "string" && req.userTimeZone.length > 0) {
-        this.state.userTimeZone = req.userTimeZone;
-      }
-      if (typeof req?.userTimeZoneOverride === "string") {
-        this.state.userTimeZoneOverride = req.userTimeZoneOverride;
-      }
+      const sanitizePinnedAgentIds = (rawIds: readonly unknown[]): string[] => {
+        const ids = rawIds.map((x) => String(x ?? "").trim()).filter((x) => x.length > 0);
+        for (const id of ids) {
+          const boundOwner = this.getBoundOwnerForAgent(id);
+          if (boundOwner !== undefined && boundOwner !== String(principal.userId)) {
+            throw ConnectRpcError.permissionDenied(
+              `Agent "${id}" belongs to another user`,
+            );
+          }
+          if (!this.canUserAccessAgent(principal.userId, id) && this.rawAgentExistsInHost(id)) {
+            throw ConnectRpcError.permissionDenied(
+              `Agent "${id}" belongs to another user`,
+            );
+          }
+        }
+        return ids.filter((id) => this.canUserAccessAgent(principal.userId, id));
+      };
+
+      const nextPinned = req?.pinnedAgents?.agentIds
+        ? sanitizePinnedAgentIds(req.pinnedAgents.agentIds)
+        : undefined;
+      const nextXChatPinned = req?.xChatPinnedAgents?.agentIds
+        ? sanitizePinnedAgentIds(req.xChatPinnedAgents.agentIds)
+        : undefined;
+
+      const now = Date.now();
+      this.mutateUserRuntimeSettings(principal.userId, (s) => {
+        if (nextPinned !== undefined) {
+          s.pinnedAgentIds = nextPinned;
+        }
+        if (nextXChatPinned !== undefined) {
+          s.xChatPinnedAgentIds = nextXChatPinned;
+        }
+        if (req?.sidebarSections?.sections) {
+          s.sidebarSectionsJson = [...req.sidebarSections.sections];
+        }
+        if (typeof req?.hasSeenOnboarding === "boolean") {
+          s.hasSeenOnboarding = req.hasSeenOnboarding;
+        }
+        if (typeof req?.userTimeZone === "string" && req.userTimeZone.length > 0) {
+          s.userTimeZone = req.userTimeZone;
+        }
+        if (typeof req?.userTimeZoneOverride === "string") {
+          s.userTimeZoneOverride = req.userTimeZoneOverride;
+        }
+        if (
+          typeof req?.autoReviewInstructions === "object" &&
+          req.autoReviewInstructions !== null
+        ) {
+          s.autoReviewInstructions = {
+            ...s.autoReviewInstructions,
+            ...(req.autoReviewInstructions as Record<string, unknown>),
+          };
+        }
+        if (typeof req?.jobRole === "string") {
+          s.jobRole = req.jobRole;
+        }
+        s.updatedAtMs = now;
+      });
       this.saveState();
       await this.deps.watchHub.publishRosterChanged({
         kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
         agentId: this.getMainAgentIdForUser(principal.userId) || "",
-        changedAtMs: Date.now(),
+        changedAtMs: now,
         ownerUserId: principal.userId,
       });
       return {
@@ -2816,32 +3122,44 @@ export class GrokBotServiceAdapter {
       };
     });
 
-    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserMcpSettings", () => ({
-      settings: {
-        ...this.state.mcpSettings,
-        userTimeZone: this.state.userTimeZone,
-        userTimeZoneOverride: this.state.userTimeZoneOverride,
-        updatedAtMs: toBigIntMs(this.state.updatedAtMs, Date.now()),
-      },
-    }));
+    registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserMcpSettings", (_req, principal) => {
+      const mcp = this.getMcpSettingsForUser(principal.userId);
+      const userSettings = this.getUserRuntimeSettings(principal.userId);
+      return {
+        settings: {
+          ...mcp,
+          userTimeZone: userSettings.userTimeZone,
+          userTimeZoneOverride: userSettings.userTimeZoneOverride,
+          updatedAtMs: toBigIntMs(userSettings.updatedAtMs, Date.now()),
+        },
+      };
+    });
 
-    registerUnary("aiserver.v1.GrokBotService", "SetGrokBotUserMcpSettings", (req) => {
-      if (req?.settings) {
-        this.state.mcpSettings = {
-          servers: Array.isArray(req.settings.servers) ? req.settings.servers : [],
-          customInstructionsByName:
-            typeof req.settings.customInstructionsByName === "object" && req.settings.customInstructionsByName !== null
-              ? req.settings.customInstructionsByName
-              : {},
-        };
-      }
+    registerUnary("aiserver.v1.GrokBotService", "SetGrokBotUserMcpSettings", (req, principal) => {
+      const now = Date.now();
+      const mcp = req?.settings
+        ? this.setMcpSettingsForUser(principal.userId, req.settings)
+        : this.getMcpSettingsForUser(principal.userId);
+      const userSettings = this.mutateUserRuntimeSettings(principal.userId, (s) => {
+        if (typeof req?.settings?.userTimeZone === "string" && req.settings.userTimeZone.length > 0) {
+          s.userTimeZone = req.settings.userTimeZone;
+        }
+        if (
+          !req?.keepUserTimeZoneOverride &&
+          typeof req?.settings?.userTimeZoneOverride === "string" &&
+          req.settings.userTimeZoneOverride.length > 0
+        ) {
+          s.userTimeZoneOverride = req.settings.userTimeZoneOverride;
+        }
+        s.updatedAtMs = now;
+      });
       this.saveState();
       return {
         settings: {
-          ...this.state.mcpSettings,
-          userTimeZone: this.state.userTimeZone,
-          userTimeZoneOverride: this.state.userTimeZoneOverride,
-          updatedAtMs: toBigIntMs(this.state.updatedAtMs, Date.now()),
+          ...mcp,
+          userTimeZone: userSettings.userTimeZone,
+          userTimeZoneOverride: userSettings.userTimeZoneOverride,
+          updatedAtMs: toBigIntMs(userSettings.updatedAtMs, now),
         },
       };
     });
@@ -4559,25 +4877,19 @@ export class GrokBotServiceAdapter {
       if (this.deps.ensureSandBoxOverride) {
         return await this.deps.ensureSandBoxOverride(req, principal, ctx);
       }
+      const explicitAgentId =
+        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
+          ? req.teamBotAgentId.trim()
+          : undefined;
+      if (explicitAgentId) {
+        this.authorizeSandBoxExplicitAgent(explicitAgentId, principal);
+      }
       const pool = this.deps.workerPool;
       if (!pool || !pool.isEnabled()) {
         return {
           runState: SAND_BOX_RUN_STATE_ABSENT,
           vncDisabled: true,
         };
-      }
-
-      const explicitAgentId =
-        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
-          ? req.teamBotAgentId.trim()
-          : undefined;
-      if (explicitAgentId) {
-        const existingOwner = pool.getBoundUserForAgent(explicitAgentId);
-        if (existingOwner !== undefined && existingOwner !== String(principal.userId)) {
-          throw ConnectRpcError.permissionDenied(
-            `Agent "${explicitAgentId}" is bound to another user`,
-          );
-        }
       }
 
       try {
@@ -4587,11 +4899,9 @@ export class GrokBotServiceAdapter {
           publicBaseUrl: this.deps.config.publicBaseUrl,
         });
 
-        if (this.state.mainAgentId) {
-          const mainOwner = pool.getBoundUserForAgent(this.state.mainAgentId);
-          if (mainOwner === undefined || mainOwner === String(principal.userId)) {
-            pool.assignWorkerForUser(principal.userId, this.state.mainAgentId);
-          }
+        const userMainId = this.getMainAgentIdForUser(principal.userId);
+        if (userMainId && this.canUserAccessAgent(principal.userId, userMainId)) {
+          pool.assignWorkerForUser(principal.userId, userMainId);
         }
 
         return {
@@ -4620,6 +4930,13 @@ export class GrokBotServiceAdapter {
       if (this.deps.getSandBoxRunStateOverride) {
         return await this.deps.getSandBoxRunStateOverride(req, principal, ctx);
       }
+      const explicitAgentId =
+        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
+          ? req.teamBotAgentId.trim()
+          : undefined;
+      if (explicitAgentId) {
+        this.authorizeSandBoxExplicitAgent(explicitAgentId, principal);
+      }
       const pool = this.deps.workerPool;
       if (!pool || !pool.isEnabled()) {
         return {
@@ -4627,24 +4944,16 @@ export class GrokBotServiceAdapter {
           imageUpdateAvailable: false,
         };
       }
-      const explicitAgentId =
-        typeof req?.teamBotAgentId === "string" && req.teamBotAgentId.trim().length > 0
-          ? req.teamBotAgentId.trim()
-          : undefined;
-      if (explicitAgentId) {
-        const existingOwner = pool.getBoundUserForAgent(explicitAgentId);
-        if (existingOwner !== undefined && existingOwner !== String(principal.userId)) {
-          throw ConnectRpcError.permissionDenied(
-            `Agent "${explicitAgentId}" is bound to another user`,
-          );
-        }
+      try {
+        const worker = pool.assignWorkerForUser(principal.userId, explicitAgentId);
+        return {
+          state: worker ? SAND_BOX_RUN_STATE_RUNNING : SAND_BOX_RUN_STATE_ABSENT,
+          imageUpdateAvailable: false,
+          egressTunnelOwnership: false,
+        };
+      } catch (err) {
+        return this.mapWorkerErrorToConnect(err);
       }
-      const worker = pool.assignWorkerForUser(principal.userId, explicitAgentId);
-      return {
-        state: worker ? SAND_BOX_RUN_STATE_RUNNING : SAND_BOX_RUN_STATE_ABSENT,
-        imageUpdateAvailable: false,
-        egressTunnelOwnership: false,
-      };
     });
 
     registerStream(
@@ -4665,11 +4974,24 @@ export class GrokBotServiceAdapter {
     // -------------------------------------------------------------------------
     // 7. GrokBotService — 5 Idle `local-exec-daemon` Safe Stubs
     // -------------------------------------------------------------------------
-    registerUnary("aiserver.v1.GrokBotService", "IssueGrokBotUserComputerCredential", (req) => {
+    registerUnary("aiserver.v1.GrokBotService", "IssueGrokBotUserComputerCredential", (req, principal) => {
       const now = Date.now();
-      const machineId = String(req?.machineId || "default-machine");
-      const existing = this.state.machines[machineId]?.credential;
-      const credential = existing || `uc_cred_${crypto.randomBytes(24).toString("base64url")}`;
+      const rawMachineId = typeof req?.machineId === "string" ? req.machineId.trim() : "";
+      let credential = "";
+      if (rawMachineId.length > 0) {
+        const entry = this.state.machines[rawMachineId];
+        if (entry) {
+          if (this.resolveMachineOwnerUserId(entry) !== principal.userId) {
+            throw ConnectRpcError.permissionDenied(
+              `Machine "${rawMachineId}" belongs to another user`,
+            );
+          }
+          credential = entry.credential;
+        }
+      }
+      if (!credential) {
+        credential = `uc_cred_${crypto.randomBytes(24).toString("base64url")}`;
+      }
       return {
         credential,
         expiresAtMs: BigInt(now + 3600_000),
@@ -5196,17 +5518,25 @@ export class GrokBotServiceAdapter {
       },
       draftExecutor: this.deps.draftExecutor ?? defaultSelfHostedDraftExecutor,
       secretRouter: this.deps.secretRouter ?? this.secretVault,
-      persistAutoReviewAlwaysRule: ({ proposedRule }) => {
+      persistAutoReviewAlwaysRule: ({ agentId, proposedRule }) => {
         const trimmedRule = proposedRule.trim();
         if (!trimmedRule) return;
-        const currentAllow = Array.isArray(this.state.autoReviewInstructions?.allowInstructions)
-          ? (this.state.autoReviewInstructions.allowInstructions as string[])
-          : [];
-        if (!currentAllow.includes(trimmedRule)) {
-          this.state.autoReviewInstructions = {
-            ...this.state.autoReviewInstructions,
-            allowInstructions: [...currentAllow, trimmedRule],
-          };
+        const ownerUid = this.resolveEffectiveOwnerUserId(agentId);
+        let changed = false;
+        this.mutateUserRuntimeSettings(ownerUid, (s) => {
+          const currentAllow = Array.isArray(s.autoReviewInstructions?.allowInstructions)
+            ? (s.autoReviewInstructions.allowInstructions as string[])
+            : [];
+          if (!currentAllow.includes(trimmedRule)) {
+            s.autoReviewInstructions = {
+              ...s.autoReviewInstructions,
+              allowInstructions: [...currentAllow, trimmedRule],
+            };
+            s.updatedAtMs = Date.now();
+            changed = true;
+          }
+        });
+        if (changed) {
           this.saveState();
         }
       },

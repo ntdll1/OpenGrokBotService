@@ -9,6 +9,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { WorkerPoolRegistry } from "../src/ogbs/box/worker-pool-registry.ts";
 import { loadOpenGrokBotConfig } from "../src/ogbs/config.ts";
 import {
   bootOpenGrokBotService,
@@ -2438,6 +2439,513 @@ describe("M5-T4 Multi-Tenant Red-Team Isolation Regression Suite", () => {
       assert.equal(fs.existsSync(shardDirA2), false, "DeleteGrokBotAgent must purge user-memory/by-agent shard");
     } finally {
       await watchB.close();
+    }
+  });
+
+  it("enforces P1-NEW-1..4 multi-tenant isolation across SandMachine/ComputerCredential, UserMcpSettings, EnsureSandBox/GetSandBoxRunState (dual-worker pool + cold-boot sync), UserRuntimeSettings/TermsSeen/AutoReview, and WatchHub scoped broadcasts", async () => {
+    assert.ok(isoService);
+    const tenantAToken = mintTenantJwt(isoJwtSecret, 1);
+    const tenantBToken = mintTenantJwt(isoJwtSecret, 2);
+
+    // -----------------------------------------------------------------------
+    // PoC-1: SandMachine & IssueGrokBotUserComputerCredential tenant isolation
+    // -----------------------------------------------------------------------
+    const regMachineA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.DashboardService/RegisterSandMachine",
+      { label: "Alice-Secret-Mac" },
+      tenantAToken,
+    );
+    assert.equal(regMachineA.status, 200);
+    const credA = String(regMachineA.data?.credential ?? "");
+    assert.ok(credA.startsWith("cred_"), `Expected cred_ prefix, got ${credA}`);
+
+    const listMachinesA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.DashboardService/ListSandMachines",
+      {},
+      tenantAToken,
+    );
+    assert.equal(listMachinesA.status, 200);
+    const machinesA = Array.isArray(listMachinesA.data?.machines) ? listMachinesA.data.machines : [];
+    const aliceMac = machinesA.find((m: any) => m?.label === "Alice-Secret-Mac");
+    assert.ok(aliceMac, "Tenant A must see registered Alice-Secret-Mac");
+    const machineA = String(aliceMac.machineId);
+    assert.ok(machineA.length > 0);
+
+    // Tenant B sees 0 machines from Tenant A
+    const listMachinesB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.DashboardService/ListSandMachines",
+      {},
+      tenantBToken,
+    );
+    assert.equal(listMachinesB.status, 200);
+    assert.equal((listMachinesB.data?.machines ?? []).length, 0);
+
+    // Tenant B attempting to steal Tenant A's machine credential -> 403 PermissionDenied
+    const stealCredB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/IssueGrokBotUserComputerCredential",
+      { machineId: machineA },
+      tenantBToken,
+    );
+    assert.equal(stealCredB.status, 403);
+    assert.equal(stealCredB.data?.code, "permission_denied");
+
+    // Tenant B attempting to overwrite Tenant A's machine via replacedMachineId -> 403 PermissionDenied
+    const overwriteMachineB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.DashboardService/RegisterSandMachine",
+      { label: "Mallory-Hijacked-Mac", replacedMachineId: machineA },
+      tenantBToken,
+    );
+    assert.equal(overwriteMachineB.status, 403);
+    assert.equal(overwriteMachineB.data?.code, "permission_denied");
+
+    // Tenant A re-fetching its own machine credential remains intact and identical
+    const reissueCredA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/IssueGrokBotUserComputerCredential",
+      { machineId: machineA },
+      tenantAToken,
+    );
+    assert.equal(reissueCredA.status, 200);
+    assert.equal(reissueCredA.data?.credential, credA);
+
+    // -----------------------------------------------------------------------
+    // PoC-2: GetGrokBotUserMcpSettings / SetGrokBotUserMcpSettings isolation
+    // -----------------------------------------------------------------------
+    const setMcpA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/SetGrokBotUserMcpSettings",
+      {
+        settings: {
+          servers: [
+            {
+              serverId: "alice-private-mcp",
+              customInstructions: "Header Authorization: Bearer SECRET_TOK_ALICE_MCP_7749",
+              disabledTools: ["drop_production"],
+            },
+          ],
+          customInstructionsByName: {
+            "alice-private-mcp": "Bearer SECRET_TOK_ALICE_MCP_7749",
+          },
+        },
+      },
+      tenantAToken,
+    );
+    assert.equal(setMcpA.status, 200);
+
+    const getMcpB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserMcpSettings",
+      {},
+      tenantBToken,
+    );
+    assert.equal(getMcpB.status, 200);
+    assert.deepEqual(getMcpB.data?.settings?.servers ?? [], []);
+    assert.equal(JSON.stringify(getMcpB.data).includes("SECRET_TOK_ALICE_MCP_7749"), false);
+
+    // Tenant B clearing its own MCP servers must NOT affect Tenant A's MCP settings
+    const clearMcpB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/SetGrokBotUserMcpSettings",
+      { settings: { servers: [] } },
+      tenantBToken,
+    );
+    assert.equal(clearMcpB.status, 200);
+
+    const getMcpA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserMcpSettings",
+      {},
+      tenantAToken,
+    );
+    assert.equal(getMcpA.status, 200);
+    assert.equal((getMcpA.data?.settings?.servers ?? []).length, 1);
+    assert.equal(getMcpA.data.settings.servers[0].serverId, "alice-private-mcp");
+    assert.equal(JSON.stringify(getMcpA.data).includes("SECRET_TOK_ALICE_MCP_7749"), true);
+
+    // -----------------------------------------------------------------------
+    // PoC-4: UserRuntimeSettings / TermsSeen / AutoReviewInstructions isolation
+    // -----------------------------------------------------------------------
+    const createRtAgentA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotAgent",
+      { name: "Alice Pinned Bot" },
+      tenantAToken,
+    );
+    assert.equal(createRtAgentA.status, 200);
+    const rtAgentA = String(createRtAgentA.data?.agent?.agentId ?? createRtAgentA.data?.agent?.id ?? "");
+
+    const createRtAgentB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/CreateGrokBotAgent",
+      { name: "Bob Pinned Bot" },
+      tenantBToken,
+    );
+    assert.equal(createRtAgentB.status, 200);
+    const rtAgentB = String(createRtAgentB.data?.agent?.agentId ?? createRtAgentB.data?.agent?.id ?? "");
+
+    const markTermsA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/MarkGrokBotTermsSeen",
+      {},
+      tenantAToken,
+    );
+    assert.equal(markTermsA.status, 200);
+    const termsSeenTsA = String(markTermsA.data?.termsSeenAtMs ?? "0");
+    assert.notEqual(termsSeenTsA, "0");
+
+    const updateRtA = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings",
+      {
+        pinnedAgents: { agentIds: [rtAgentA] },
+        sidebarSections: {
+          sections: [{ id: "sec_secret_x", name: "Secret Project X", agentIds: [rtAgentA] }],
+        },
+        userTimeZone: "America/New_York",
+        userTimeZoneOverride: "America/New_York",
+        autoReviewInstructions: {
+          isEnabled: true,
+          allowInstructions: ["ALWAYS: Bash(deploy --alice-secret-prod)"],
+          blockInstructions: [],
+        },
+      },
+      tenantAToken,
+    );
+    assert.equal(updateRtA.status, 200);
+
+    // Tenant B reads GetGrokBotTermsSeen, GetGrokBotUserRuntimeSettings, GetGrokBotUserMcpSettings -> 0 leakage
+    const getTermsB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotTermsSeen",
+      {},
+      tenantBToken,
+    );
+    assert.equal(getTermsB.status, 200);
+    assert.equal(String(getTermsB.data?.termsSeenAtMs ?? "0"), "0");
+
+    const getRtB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      tenantBToken,
+    );
+    assert.equal(getRtB.status, 200);
+    const serializedRtB = JSON.stringify(getRtB.data);
+    assert.equal(serializedRtB.includes("Secret Project X"), false);
+    assert.equal(serializedRtB.includes("America/New_York"), false);
+    assert.equal(serializedRtB.includes("deploy --alice-secret-prod"), false);
+    assert.equal(serializedRtB.includes(rtAgentA), false);
+    assert.equal(String(getRtB.data?.settings?.termsSeenAtMs ?? "0"), "0");
+
+    const getMcpTzB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserMcpSettings",
+      {},
+      tenantBToken,
+    );
+    assert.equal(getMcpTzB.status, 200);
+    assert.notEqual(getMcpTzB.data?.settings?.userTimeZone, "America/New_York");
+    assert.notEqual(getMcpTzB.data?.settings?.userTimeZoneOverride, "America/New_York");
+
+    // Tenant B trying to pin Tenant A's agent -> 403 PermissionDenied
+    const crossPinB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings",
+      { pinnedAgents: { agentIds: [rtAgentA] } },
+      tenantBToken,
+    );
+    assert.equal(crossPinB.status, 403);
+    assert.equal(crossPinB.data?.code, "permission_denied");
+
+    // Tenant B updates its own pinnedAgents: [rtAgentB] -> Tenant A's pinnedAgents remains [rtAgentA]
+    const updateRtB = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/UpdateGrokBotUserRuntimeSettings",
+      { pinnedAgents: { agentIds: [rtAgentB] } },
+      tenantBToken,
+    );
+    assert.equal(updateRtB.status, 200);
+    assert.deepEqual(updateRtB.data?.settings?.pinnedAgents?.agentIds ?? [], [rtAgentB]);
+
+    const getRtAAfter = await callConnectJson(
+      isoBaseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      tenantAToken,
+    );
+    assert.equal(getRtAAfter.status, 200);
+    assert.deepEqual(getRtAAfter.data?.settings?.pinnedAgents?.agentIds ?? [], [rtAgentA]);
+    assert.equal(JSON.stringify(getRtAAfter.data).includes("Secret Project X"), true);
+    assert.equal(getRtAAfter.data?.settings?.userTimeZoneOverride, "America/New_York");
+    assert.equal(
+      (getRtAAfter.data?.settings?.autoReviewInstructions?.allowInstructions ?? []).includes(
+        "ALWAYS: Bash(deploy --alice-secret-prod)",
+      ),
+      true,
+    );
+
+    // Defense-in-depth WatchHub scoped broadcast filter check
+    const watchScopedA = await openWatchStreamCollector(isoBaseUrl, tenantAToken, [rtAgentA]);
+    const watchScopedB = await openWatchStreamCollector(isoBaseUrl, tenantBToken, [rtAgentB]);
+    try {
+      await waitFor(
+        () =>
+          watchScopedA.frames.some((f: any) => f?.frame?.case === "connected") &&
+          watchScopedB.frames.some((f: any) => f?.frame?.case === "connected"),
+        5_000,
+        25,
+        "Watch streams connected for scoped broadcast check",
+      );
+      assert.equal(
+        await isoService.watchHub.publishBoxState({
+          ownerUserId: 1,
+          state: { runState: 3 },
+        }),
+        1,
+      );
+      assert.equal(
+        await isoService.watchHub.publishPageTitleChanged({
+          agentId: rtAgentA,
+          storeId: `store_${rtAgentA}`,
+          title: "Confidential Canvas A",
+        }),
+        1,
+      );
+      assert.equal(
+        await isoService.watchHub.publishClientEvent({
+          agentId: rtAgentA,
+          event: { eventId: "evt_private_a" },
+        }),
+        1,
+      );
+      assert.equal(
+        await isoService.watchHub.publishRemoteBrowserEgress({
+          ownerUserId: 1,
+          wants: [{ browserId: "br_a", ownerHash: "h_a", computer: "mac_a" }],
+        }),
+        1,
+      );
+      await sleep(60);
+      assert.equal(
+        watchScopedB.frames.some((f: any) =>
+          ["boxState", "pageTitleChanged", "clientEvent", "remoteBrowserEgress"].includes(
+            String(f?.frame?.case ?? ""),
+          ),
+        ),
+        false,
+        "Tenant B Watch stream must receive 0 Tenant A scoped auxiliary frames",
+      );
+    } finally {
+      await watchScopedA.close();
+      await watchScopedB.close();
+    }
+
+    // -----------------------------------------------------------------------
+    // PoC-3: EnsureSandBox / GetSandBoxRunState anti-hijacking & cold-boot sync
+    // -----------------------------------------------------------------------
+    const sbDataDir = path.join(tmpDir, "data-poc3-sandbox");
+    const sbJwtSecret = "m5-t4-poc3-sandbox-jwt-secret-2027";
+    const sbTokenA = mintTenantJwt(sbJwtSecret, 1);
+    const sbTokenB = mintTenantJwt(sbJwtSecret, 2);
+
+    const dummyWorkerStub = http.createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end('{"ok":true}');
+    });
+    await new Promise<void>((resolve) =>
+      dummyWorkerStub.listen(0, "127.0.0.1", () => resolve()),
+    );
+    const stubPort = (dummyWorkerStub.address() as AddressInfo).port;
+    assert.equal(RESERVED_HOST_PORTS.has(stubPort), false);
+
+    let sbPhase1: RunningOpenGrokBotService | undefined;
+    let sbPhase2: RunningOpenGrokBotService | undefined;
+    let dualPool: WorkerPoolRegistry | undefined;
+    try {
+      // Phase 1: Tenant A creates mainA and unactivated agentA before sandbox workerPool is enabled
+      const cfgPhase1 = loadOpenGrokBotConfig({
+        LISTEN_HOST: "127.0.0.1",
+        LISTEN_PORT: "0",
+        DATA_DIR: sbDataDir,
+        ADMIN_LOGIN_PASSWORD: ADMIN_PASSWORD,
+        JWT_SECRET: sbJwtSecret,
+        INFERENCE_PROVIDER: "openai-chat",
+        OPENAI_BASE_URL: mockLlmUrl,
+        OPENAI_API_KEY: "sk-poc3-mock",
+        OPENAI_MODEL: "gpt-4.1",
+        SANDBOX_ENABLED: "false",
+      });
+      sbPhase1 = await bootOpenGrokBotService(cfgPhase1, {
+        watchOptions: { heartbeatIntervalMs: 10_000 },
+        hostOptions: { transcriptPublishDebounceMs: 10 },
+        memorySynthesisDebounceMs: 60_000,
+        routinesSchedulerTickMs: 60_000,
+      });
+      const mainARes = await callConnectJson(
+        sbPhase1.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureGrokBotDefaultMainAgent",
+        {},
+        sbTokenA,
+      );
+      assert.equal(mainARes.status, 200);
+      const sbMainA = String(mainARes.data?.agentId ?? "");
+      assert.ok(sbMainA.length > 0);
+
+      const agentARes = await callConnectJson(
+        sbPhase1.listenUrl,
+        "aiserver.v1.GrokBotService/CreateGrokBotAgent",
+        { name: "Tenant A Unactivated Sandbox Bot" },
+        sbTokenA,
+      );
+      assert.equal(agentARes.status, 200);
+      const sbAgentA = String(agentARes.data?.agent?.agentId ?? agentARes.data?.agent?.id ?? "");
+      assert.ok(sbAgentA.length > 0);
+
+      await sbPhase1.shutdown();
+      sbPhase1 = undefined;
+
+      // Phase 2: Cold-boot on the same DATA_DIR with dual-worker WorkerPoolRegistry enabled
+      const cfgPhase2 = loadOpenGrokBotConfig({
+        LISTEN_HOST: "127.0.0.1",
+        LISTEN_PORT: "0",
+        DATA_DIR: sbDataDir,
+        ADMIN_LOGIN_PASSWORD: ADMIN_PASSWORD,
+        JWT_SECRET: sbJwtSecret,
+        INFERENCE_PROVIDER: "openai-chat",
+        OPENAI_BASE_URL: mockLlmUrl,
+        OPENAI_API_KEY: "sk-poc3-mock",
+        OPENAI_MODEL: "gpt-4.1",
+        SANDBOX_ENABLED: "true",
+      });
+      dualPool = new WorkerPoolRegistry(cfgPhase2, {
+        inMemory: true,
+        isolationMode: "exclusive-per-user",
+        workers: [
+          {
+            workerId: "worker-alpha",
+            host: "127.0.0.1",
+            execPort: stubPort,
+            windowRouterPort: stubPort,
+            gatewayPort: stubPort,
+            vncPort: stubPort,
+            forkVncPort: stubPort,
+          },
+          {
+            workerId: "worker-beta",
+            host: "127.0.0.1",
+            execPort: stubPort,
+            windowRouterPort: stubPort,
+            gatewayPort: stubPort,
+            vncPort: stubPort,
+            forkVncPort: stubPort,
+          },
+        ],
+      });
+      sbPhase2 = await bootOpenGrokBotService(cfgPhase2, {
+        workerPool: dualPool,
+        watchOptions: { heartbeatIntervalMs: 10_000 },
+        hostOptions: { transcriptPublishDebounceMs: 10 },
+        memorySynthesisDebounceMs: 60_000,
+        routinesSchedulerTickMs: 60_000,
+      });
+
+      // Verify constructor synced persisted agentOwners into workerPool on cold boot
+      assert.equal(dualPool.getBoundUserForAgent(sbMainA), "1");
+      assert.equal(dualPool.getBoundUserForAgent(sbAgentA), "1");
+
+      // Tenant B attacking GetSandBoxRunState & EnsureSandBox for Tenant A's unactivated agentA -> 403
+      const hijackStateB = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/GetSandBoxRunState",
+        { teamBotAgentId: sbAgentA },
+        sbTokenB,
+      );
+      assert.equal(hijackStateB.status, 403);
+      assert.equal(hijackStateB.data?.code, "permission_denied");
+
+      const hijackEnsureB = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        { teamBotAgentId: sbAgentA },
+        sbTokenB,
+      );
+      assert.equal(hijackEnsureB.status, 403);
+      assert.equal(hijackEnsureB.data?.code, "permission_denied");
+
+      // Tenant B trying to pre-squat an arbitrary unregistered agentId -> 403 & 0 pool binding
+      const squatEnsureB = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        { teamBotAgentId: "squatted-future-agent-id" },
+        sbTokenB,
+      );
+      assert.equal(squatEnsureB.status, 403);
+      assert.equal(dualPool.getBoundUserForAgent("squatted-future-agent-id"), undefined);
+
+      // Tenant B calling empty EnsureSandBox({}) must NOT bind Tenant A's mainA to Tenant B
+      const emptyEnsureB = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        {},
+        sbTokenB,
+      );
+      assert.equal(emptyEnsureB.status, 200);
+      assert.equal(emptyEnsureB.data?.tenantId, "user_2");
+      assert.equal(dualPool.getBoundUserForAgent(sbMainA), "1");
+
+      // Tenant A calling EnsureSandBox with nonexistent agentId -> 404 NotFound (no pre-squat)
+      const bogusEnsureA = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        { teamBotAgentId: "nonexistent-bogus-agent" },
+        sbTokenA,
+      );
+      assert.equal(bogusEnsureA.status, 404);
+      assert.equal(dualPool.getBoundUserForAgent("nonexistent-bogus-agent"), undefined);
+
+      // Tenant A retains 100% normal access to mainA and agentA on its own isolated worker
+      const ensureMainASb = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        { teamBotAgentId: sbMainA },
+        sbTokenA,
+      );
+      assert.equal(ensureMainASb.status, 200);
+      assert.equal(ensureMainASb.data?.tenantId, "user_1");
+      assert.notEqual(ensureMainASb.data?.podId, emptyEnsureB.data?.podId);
+
+      const ensureAgentASb = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/EnsureSandBox",
+        { teamBotAgentId: sbAgentA },
+        sbTokenA,
+      );
+      assert.equal(ensureAgentASb.status, 200);
+      assert.equal(ensureAgentASb.data?.tenantId, "user_1");
+      assert.equal(ensureAgentASb.data?.podId, ensureMainASb.data?.podId);
+
+      const listAgentsASb = await callConnectJson(
+        sbPhase2.listenUrl,
+        "aiserver.v1.GrokBotService/ListGrokBotAgents",
+        {},
+        sbTokenA,
+      );
+      assert.equal(listAgentsASb.status, 200);
+      const listedIdsA = new Set(
+        (listAgentsASb.data?.agents ?? []).map((a: any) => String(a?.agentId ?? a?.id ?? "")),
+      );
+      assert.equal(listedIdsA.has(sbMainA), true);
+      assert.equal(listedIdsA.has(sbAgentA), true);
+    } finally {
+      if (sbPhase1) await sbPhase1.shutdown();
+      if (sbPhase2) await sbPhase2.shutdown();
+      dualPool?.close();
+      await new Promise<void>((resolve) => dummyWorkerStub.close(() => resolve()));
     }
   });
 });

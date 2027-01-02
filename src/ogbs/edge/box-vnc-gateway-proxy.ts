@@ -18,11 +18,15 @@ import {
 import {
   WorkerAccessError,
   WorkerPoolRegistry,
+  buildForkWindowVncUrl,
+  buildPrimaryVncUrl,
   formatWorkerHostForUrl,
   isValidWorkerId,
   type WorkerEndpoint,
 } from "../box/worker-pool-registry.ts";
+import type { OpenForeverBoxServiceApi } from "../box/remote-worker-sand-box.ts";
 import type { OpenGrokBotConfig } from "../config.ts";
+import type { BootedOpenSandHost } from "../host/open-extension-registry.ts";
 import { ConnectCodec } from "../proto/connect-framing.ts";
 import type { ConnectRpcDispatcher } from "../proto/connect-framing.ts";
 import type { PkceAuthController } from "./pkce-auth-controller.ts";
@@ -112,6 +116,126 @@ export interface BoxVncGatewayProxyOptions {
   readonly workerPool?: WorkerPoolRegistry;
   readonly auth?: PkceAuthController;
   readonly connectTimeoutMs?: number;
+  /**
+   * Optional authoritative in-process `/box-gateway/<worker_id>/*` controller.
+   * When provided (or synthesized automatically via `host`), all 9 allowlisted
+   * `/box-gateway/<worker_id>/*` routes are served directly by the control-plane
+   * process without dialing `:1340` inside the sandbox container.
+   * When omitted, `BoxVncGatewayProxy` preserves legacy reverse-proxy forwarding to
+   * `worker.host:worker.gatewayPort` (`test/m3-vnc-proxy.test.ts` backward compatibility).
+   */
+  readonly inProcessGateway?: InProcessBoxGatewayBackend;
+  /**
+   * Convenience binding: passing `host` automatically creates an authoritative
+   * in-process gateway backend via `createOpenSandHostGatewayBackend`.
+   */
+  readonly host?: BootedOpenSandHost;
+  readonly inProcessGatewayOptions?: Omit<
+    CreateOpenSandHostGatewayBackendOptions,
+    "host" | "config" | "workerPool"
+  >;
+}
+
+export class InProcessGatewayHttpError extends Error {
+  public readonly statusCode: number;
+  public readonly errorCode: string;
+  public readonly extra?: Record<string, unknown>;
+
+  constructor(
+    statusCode: number,
+    message: string,
+    options?: {
+      errorCode?: string;
+      extra?: Record<string, unknown>;
+      cause?: unknown;
+    },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = "InProcessGatewayHttpError";
+    this.statusCode = statusCode;
+    this.errorCode = options?.errorCode ?? message;
+    this.extra = options?.extra;
+  }
+}
+
+export interface ScreenSeatReservation {
+  readonly workerId: string;
+  readonly userId: string;
+  readonly kind: string;
+  readonly reservationId: string;
+  readonly updatedAtMs: number;
+  readonly expiresAtMs: number;
+}
+
+export interface InProcessGatewayRequestContext {
+  readonly worker: WorkerEndpoint;
+  readonly userId: number | string;
+  readonly networkToken: string;
+  readonly publicBaseUrl: string;
+  readonly queryParams: URLSearchParams;
+  readonly req: IncomingMessage;
+}
+
+export interface InProcessBoxGatewayHealth {
+  readonly ok: true;
+  readonly pid: number;
+  readonly isBusy: boolean;
+  readonly busyOnlyAwaitingApproval?: boolean;
+  readonly activeAgentId: string | null;
+  readonly startedAt: number;
+  readonly lastBusyAtMs: number;
+}
+
+export interface InProcessBoxGatewayEvent {
+  readonly channel: string;
+  readonly payload: unknown;
+}
+
+export interface InProcessBoxGatewayBackend {
+  probeWorkerReachable(worker: WorkerEndpoint, signal?: AbortSignal): Promise<boolean>;
+  getHealth(ctx: InProcessGatewayRequestContext): Promise<InProcessBoxGatewayHealth>;
+  subscribeEvents(
+    ctx: InProcessGatewayRequestContext,
+    onEvent: (event: InProcessBoxGatewayEvent) => void,
+  ): () => void;
+  getForeverBoxStatus(
+    args: { id: string },
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<Record<string, unknown> | null>;
+  ensureForeverBox(
+    args: { id: string },
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<Record<string, unknown> | null>;
+  handBackForeverBox(
+    args: { id: string; trigger?: string; requestId?: string },
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<null>;
+  setScreenSeat(
+    args: { id: string },
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<boolean>;
+  getHostSettings(
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<Record<string, unknown>>;
+  setHostSettings(
+    update: Record<string, unknown>,
+    ctx: InProcessGatewayRequestContext,
+  ): Promise<Record<string, unknown>>;
+  getActiveScreenSeats?(workerId?: string): ReadonlyArray<ScreenSeatReservation>;
+  close?(): Promise<void> | void;
+}
+
+export interface CreateOpenSandHostGatewayBackendOptions {
+  readonly host: BootedOpenSandHost;
+  readonly config: OpenGrokBotConfig;
+  readonly workerPool?: WorkerPoolRegistry;
+  /** Short `:1337` reachability probe timeout in ms (defaults to `1500`). */
+  readonly probeTimeoutMs?: number;
+  /** Micro-cache TTL in ms for healthy `:1337` reachability results (defaults to `400`). */
+  readonly probeCacheTtlMs?: number;
+  /** Human VNC/Teach screen-seat heartbeat lease TTL in ms (defaults to `90_000`). */
+  readonly screenSeatTtlMs?: number;
+  readonly now?: () => number;
 }
 
 type PrefixedRouteKind = "vnc" | "fork-vnc" | "gateway";
@@ -293,12 +417,15 @@ function writeUpgradeErrorAndDestroy(socket: Duplex, statusCode: 400 | 401 | 403
 function resolveForkDisplayTarget(
   params: URLSearchParams,
   forceForkRoute: boolean,
+  fallbackCandidate?: string,
 ): { isFork: boolean; forkToken?: string; invalidDisplay?: boolean } {
   const rawCandidate =
     params.get("token") ??
     params.get("display") ??
     params.get("windowIndex") ??
-    params.get("window");
+    params.get("window") ??
+    fallbackCandidate ??
+    null;
 
   if (rawCandidate === null || rawCandidate.trim().length === 0) {
     return { isFork: forceForkRoute };
@@ -326,6 +453,1292 @@ function resolveForkDisplayTarget(
   return { isFork: true, forkToken: trimmed };
 }
 
+function extractFallbackForkTokenFromUpgrade(
+  rawSubpath: string | undefined,
+  refererHeader: string | string[] | undefined,
+): string | undefined {
+  if (typeof rawSubpath === "string") {
+    const m = /^\/websockify\/([^/?#]+)$/.exec(rawSubpath);
+    if (m?.[1]) {
+      try {
+        return decodeURIComponent(m[1]);
+      } catch {
+        return m[1];
+      }
+    }
+  }
+  const rawRef = Array.isArray(refererHeader) ? refererHeader[0] : refererHeader;
+  if (typeof rawRef === "string" && rawRef.trim().length > 0) {
+    try {
+      const refUrl = new URL(rawRef);
+      const candidate =
+        refUrl.searchParams.get("token") ??
+        refUrl.searchParams.get("display") ??
+        refUrl.searchParams.get("windowIndex") ??
+        refUrl.searchParams.get("window");
+      if (candidate && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    } catch {
+      // Ignore malformed Referer header
+    }
+  }
+  return undefined;
+}
+
+const GATEWAY_ECHO_NONCE_PATTERN = /^[A-Za-z0-9-]{1,64}$/;
+const GATEWAY_SSE_HEARTBEAT_INTERVAL_MS = 15_000;
+const MAX_GATEWAY_COMMAND_BODY_BYTES = 4 * 1024 * 1024;
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function writeGatewayJson(
+  res: ServerResponse,
+  statusCode: number,
+  payload: unknown,
+  headOnly = false,
+): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) {
+      res.end();
+    }
+    return;
+  }
+  const body = Buffer.from(JSON.stringify(payload ?? null), "utf8");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(body.byteLength));
+  res.setHeader("Cache-Control", "no-store");
+  res.setHeader("x-sand-mint-dedupe", "1");
+  res.writeHead(statusCode);
+  res.end(headOnly ? undefined : body);
+}
+
+function writeGatewayJsonError(
+  res: ServerResponse,
+  statusCode: number,
+  error: string,
+  extra?: Record<string, unknown>,
+): void {
+  if (res.headersSent) {
+    if (!res.writableEnded) {
+      res.end();
+    }
+    return;
+  }
+  const body = Buffer.from(JSON.stringify({ error, ...extra }), "utf8");
+  res.setHeader("Content-Type", "application/json; charset=utf-8");
+  res.setHeader("Content-Length", String(body.byteLength));
+  res.setHeader("Cache-Control", "no-store");
+  res.writeHead(statusCode);
+  res.end(body);
+}
+
+async function readGatewayJsonBody(
+  req: IncomingMessage,
+  maxBytes = MAX_GATEWAY_COMMAND_BODY_BYTES,
+): Promise<unknown> {
+  if (req.method === "GET" || req.method === "HEAD" || req.method === "OPTIONS") {
+    req.resume();
+    return {};
+  }
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.byteLength;
+    if (total > maxBytes) {
+      throw new InProcessGatewayHttpError(413, "Request body is too large.", {
+        errorCode: "gateway_body_too_large",
+      });
+    }
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (raw.length === 0) {
+    return {};
+  }
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new InProcessGatewayHttpError(
+      400,
+      `command body is not valid JSON: ${err instanceof Error ? err.message : String(err)}`,
+      { errorCode: "invalid_json_body", cause: err },
+    );
+  }
+}
+
+function unwrapGatewayArgsObject(parsedBody: unknown): Record<string, unknown> {
+  if (!isPlainRecord(parsedBody)) {
+    throw new InProcessGatewayHttpError(400, "command body must be a JSON object", {
+      errorCode: "invalid_gateway_args",
+    });
+  }
+  if (
+    !("id" in parsedBody) &&
+    !("agentId" in parsedBody) &&
+    Object.keys(parsedBody).length === 1 &&
+    isPlainRecord(parsedBody.args)
+  ) {
+    return parsedBody.args;
+  }
+  return parsedBody;
+}
+
+function extractRequiredIdArg(
+  methodName: string,
+  parsedBody: unknown,
+  queryParams: URLSearchParams,
+): { id: string; argsRecord: Record<string, unknown> } {
+  const argsRecord = unwrapGatewayArgsObject(parsedBody);
+  const rawId =
+    argsRecord.id ??
+    argsRecord.agentId ??
+    queryParams.get("id") ??
+    queryParams.get("agentId");
+  if (typeof rawId !== "string" || rawId.trim().length === 0) {
+    throw new InProcessGatewayHttpError(400, `${methodName}: expected non-empty string id`, {
+      errorCode: "invalid_gateway_args",
+    });
+  }
+  return { id: rawId.trim(), argsRecord };
+}
+
+function resolveRequestPublicBaseUrl(config: OpenGrokBotConfig, req: IncomingMessage): string {
+  const configured = typeof config.publicBaseUrl === "string" ? config.publicBaseUrl.trim() : "";
+  if (configured.length > 0 && !configured.endsWith(":0")) {
+    return configured.replace(/\/+$/, "");
+  }
+  const hostHeader = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+  if (hostHeader.length > 0) {
+    const scheme = isEncryptedRequest(req) ? "https" : "http";
+    return `${scheme}://${hostHeader}`;
+  }
+  const fallbackHost =
+    config.listenHost === "0.0.0.0" || config.listenHost === "::"
+      ? "127.0.0.1"
+      : config.listenHost;
+  return `http://${fallbackHost}:${config.listenPort}`;
+}
+
+function parseWindowIndexFromRawVncUrl(
+  rawVncUrl: unknown,
+  worker: WorkerEndpoint,
+): number | undefined {
+  if (typeof rawVncUrl !== "string" || rawVncUrl.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    const u = new URL(rawVncUrl);
+    const directTok =
+      u.searchParams.get("token") ??
+      u.searchParams.get("display") ??
+      u.searchParams.get("windowIndex") ??
+      u.searchParams.get("window");
+    if (directTok && /^\d+$/.test(directTok)) {
+      const idx = Number.parseInt(directTok, 10);
+      if (Number.isInteger(idx) && idx >= 1 && idx <= 999) {
+        return idx;
+      }
+    }
+    const wsPath = u.searchParams.get("path");
+    if (wsPath) {
+      const qPos = wsPath.indexOf("?");
+      if (qPos >= 0) {
+        const inner = new URLSearchParams(wsPath.slice(qPos + 1));
+        const innerTok = inner.get("token") ?? inner.get("display");
+        if (innerTok && /^\d+$/.test(innerTok)) {
+          const idx = Number.parseInt(innerTok, 10);
+          if (Number.isInteger(idx) && idx >= 1 && idx <= 999) {
+            return idx;
+          }
+        }
+      }
+    }
+    const portNum = u.port ? Number.parseInt(u.port, 10) : 0;
+    if (portNum === worker.vncPort || u.pathname.startsWith("/box-vnc/")) {
+      return 1;
+    }
+  } catch {
+    // Ignore unparseable URL
+  }
+  return undefined;
+}
+
+function normalizeHandoffInfo(
+  rawHandoff: unknown,
+): { instruction: string; requestId: string } | null {
+  if (!isPlainRecord(rawHandoff)) {
+    return null;
+  }
+  if (
+    typeof rawHandoff.instruction === "string" &&
+    typeof rawHandoff.requestId === "string"
+  ) {
+    return {
+      instruction: rawHandoff.instruction,
+      requestId: rawHandoff.requestId,
+    };
+  }
+  return null;
+}
+
+function rewriteAuthoritativeForeverBoxStatus(input: {
+  agentId: string;
+  rawStatus: Record<string, unknown> | null | undefined;
+  worker: WorkerEndpoint;
+  publicBaseUrl: string;
+  networkToken: string;
+  assignedWindowIndex?: number;
+  handoff?: unknown;
+  versionState?: { hostVersion?: string | null; hostUpdateAvailable?: boolean | null };
+  diskPressureLevel?: string | null;
+}): Record<string, unknown> {
+  const {
+    agentId,
+    rawStatus,
+    worker,
+    publicBaseUrl,
+    networkToken,
+    assignedWindowIndex,
+    handoff,
+    versionState,
+    diskPressureLevel,
+  } = input;
+
+  if (
+    isPlainRecord(rawStatus?.pull) &&
+    typeof rawStatus.pull.percent === "number" &&
+    Number.isFinite(rawStatus.pull.percent) &&
+    rawStatus?.state !== "running"
+  ) {
+    return {
+      agentId,
+      state: "absent",
+      vncUrl: null,
+      pull: { percent: rawStatus.pull.percent },
+      handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
+    };
+  }
+
+  if (rawStatus?.vncDisabled === true) {
+    return {
+      agentId,
+      state: "running",
+      vncUrl: null,
+      vncDisabled: true,
+      ...(rawStatus.vncDisabledByTeam === true ? { vncDisabledByTeam: true } : {}),
+      ...(rawStatus.isTeamHosted === true ? { isTeamHosted: true } : {}),
+      handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
+    };
+  }
+
+  const primaryVncUrl = buildPrimaryVncUrl(publicBaseUrl, worker.workerId, networkToken);
+  const windowUrls = new Map<number, string>([[1, primaryVncUrl]]);
+
+  if (Array.isArray(rawStatus?.windows)) {
+    for (const entry of rawStatus.windows) {
+      if (!isPlainRecord(entry) || typeof entry.windowIndex !== "number") {
+        continue;
+      }
+      const winIdx = entry.windowIndex;
+      if (!Number.isInteger(winIdx) || winIdx < 1 || winIdx > 999) {
+        continue;
+      }
+      if (winIdx === 1) {
+        windowUrls.set(1, primaryVncUrl);
+      } else {
+        windowUrls.set(
+          winIdx,
+          buildForkWindowVncUrl(publicBaseUrl, worker.workerId, winIdx, networkToken),
+        );
+      }
+    }
+  }
+
+  const parsedRawWinIdx = parseWindowIndexFromRawVncUrl(rawStatus?.vncUrl, worker);
+  if (parsedRawWinIdx !== undefined && parsedRawWinIdx >= 2) {
+    windowUrls.set(
+      parsedRawWinIdx,
+      buildForkWindowVncUrl(publicBaseUrl, worker.workerId, parsedRawWinIdx, networkToken),
+    );
+  }
+
+  if (
+    typeof assignedWindowIndex === "number" &&
+    Number.isInteger(assignedWindowIndex) &&
+    assignedWindowIndex >= 2 &&
+    assignedWindowIndex <= 999
+  ) {
+    windowUrls.set(
+      assignedWindowIndex,
+      buildForkWindowVncUrl(publicBaseUrl, worker.workerId, assignedWindowIndex, networkToken),
+    );
+  }
+
+  const effectiveWindowIndex =
+    typeof assignedWindowIndex === "number" &&
+    Number.isInteger(assignedWindowIndex) &&
+    assignedWindowIndex >= 2
+      ? assignedWindowIndex
+      : parsedRawWinIdx !== undefined && parsedRawWinIdx >= 2
+        ? parsedRawWinIdx
+        : 1;
+
+  const activeVncUrl = windowUrls.get(effectiveWindowIndex) ?? primaryVncUrl;
+  const windows = [...windowUrls.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([windowIndex, vncUrl]) => ({ windowIndex, vncUrl }));
+
+  const out: Record<string, unknown> = {
+    agentId,
+    state: "running",
+    vncUrl: activeVncUrl,
+    windows,
+    handoff: normalizeHandoffInfo(handoff ?? rawStatus?.handoff),
+    imageUpdateAvailable:
+      typeof rawStatus?.imageUpdateAvailable === "boolean" || rawStatus?.imageUpdateAvailable === null
+        ? rawStatus.imageUpdateAvailable
+        : false,
+  };
+
+  if (typeof versionState?.hostVersion === "string" && versionState.hostVersion.length > 0) {
+    out.hostVersion = versionState.hostVersion;
+  } else if (typeof rawStatus?.hostVersion === "string" && rawStatus.hostVersion.length > 0) {
+    out.hostVersion = rawStatus.hostVersion;
+  }
+
+  if (typeof versionState?.hostUpdateAvailable === "boolean") {
+    out.hostUpdateAvailable = versionState.hostUpdateAvailable;
+  } else if (typeof rawStatus?.hostUpdateAvailable === "boolean") {
+    out.hostUpdateAvailable = rawStatus.hostUpdateAvailable;
+  }
+
+  const effectiveDiskPressure =
+    diskPressureLevel ??
+    (isPlainRecord(rawStatus?.diskPressure) ? rawStatus.diskPressure.level : undefined);
+  if (effectiveDiskPressure === "soft" || effectiveDiskPressure === "hard") {
+    out.diskPressure = { level: effectiveDiskPressure };
+  }
+
+  if (rawStatus?.isTeamHosted === true) {
+    out.isTeamHosted = true;
+  }
+
+  return out;
+}
+
+const ALLOWED_HOST_SETTINGS_KEYS: ReadonlySet<string> = new Set<string>([
+  "accountChangedFields",
+  "autoReviewInstructions",
+  "computerUseModel",
+  "effectiveTeamId",
+  "experimentOverrides",
+  "featureFlagOverrides",
+  "hasSeenOnboarding",
+  "hasSeenOnboardingAccountScope",
+  "localToolPermission",
+  "localToolPermissionByMachineId",
+  "mcpBoxServers",
+  "mcpCustomInstructions",
+  "mcpCustomInstructionsAccountScope",
+  "mcpCustomInstructionsByServerId",
+  "mcpDisabledToolsByServerId",
+  "mcpHeldAccountScopes",
+  "messagesEnabled",
+  "notifications",
+  "osLocale",
+  "pinnedAgentIds",
+  "selectedTeam",
+  "selectedTeamId",
+  "selectedWorkspace",
+  "sidebarSections",
+  "toolPermissions",
+  "userTimeZone",
+  "userTimeZoneOverride",
+  "webauthnProxyEnabled",
+]);
+
+function buildDefaultHostSettings(): Record<string, unknown> {
+  return {
+    notifications: {
+      isEnabled: true,
+      allowedApps: [],
+      minIntervalMs: 60_000,
+      maxPerWindow: 5,
+      windowMs: 300_000,
+    },
+    selectedTeam: null,
+    mcpCustomInstructions: {},
+    mcpCustomInstructionsByServerId: {},
+    mcpDisabledToolsByServerId: {},
+    mcpHeldAccountScopes: [],
+    mcpBoxServers: [],
+    autoReviewInstructions: {
+      isEnabled: false,
+      allowInstructions: [],
+      blockInstructions: [],
+    },
+    localToolPermission: "ask",
+    localToolPermissionByMachineId: {},
+    webauthnProxyEnabled: false,
+    messagesEnabled: false,
+    sidebarSections: [],
+    hasSeenOnboardingAccountScope: null,
+  };
+}
+
+function sanitizeHostSettingsSnapshot(raw: unknown): Record<string, unknown> {
+  const base = buildDefaultHostSettings();
+  if (!isPlainRecord(raw)) {
+    return base;
+  }
+  const out: Record<string, unknown> = { ...base };
+  for (const [k, v] of Object.entries(raw)) {
+    if (!ALLOWED_HOST_SETTINGS_KEYS.has(k) || v === undefined) {
+      continue;
+    }
+    if (
+      (k === "computerUseModel" ||
+        k === "userTimeZone" ||
+        k === "userTimeZoneOverride" ||
+        k === "osLocale" ||
+        k === "mcpCustomInstructionsAccountScope" ||
+        k === "selectedTeamId" ||
+        k === "effectiveTeamId") &&
+      v === null
+    ) {
+      delete out[k];
+      continue;
+    }
+    out[k] = structuredClone(v);
+  }
+
+  if (
+    !isPlainRecord(out.notifications) ||
+    typeof out.notifications.isEnabled !== "boolean" ||
+    !Array.isArray(out.notifications.allowedApps) ||
+    typeof out.notifications.minIntervalMs !== "number" ||
+    typeof out.notifications.maxPerWindow !== "number" ||
+    typeof out.notifications.windowMs !== "number"
+  ) {
+    out.notifications = base.notifications;
+  }
+
+  if (
+    !isPlainRecord(out.autoReviewInstructions) ||
+    typeof out.autoReviewInstructions.isEnabled !== "boolean" ||
+    !Array.isArray(out.autoReviewInstructions.allowInstructions) ||
+    !Array.isArray(out.autoReviewInstructions.blockInstructions)
+  ) {
+    out.autoReviewInstructions = base.autoReviewInstructions;
+  }
+
+  if (
+    out.localToolPermission !== "always" &&
+    out.localToolPermission !== "ask" &&
+    out.localToolPermission !== "never"
+  ) {
+    out.localToolPermission = "ask";
+  }
+
+  if (!Array.isArray(out.mcpBoxServers)) {
+    out.mcpBoxServers = [];
+  }
+  if (!isPlainRecord(out.mcpCustomInstructions)) {
+    out.mcpCustomInstructions = {};
+  }
+  if (typeof out.webauthnProxyEnabled !== "boolean") {
+    out.webauthnProxyEnabled = false;
+  }
+  if (Array.isArray(out.sidebarSections)) {
+    out.sidebarSections = out.sidebarSections
+      .filter((s) => isPlainRecord(s) && typeof s.id === "string" && typeof s.name === "string")
+      .map((s: any) => ({
+        id: String(s.id),
+        name: String(s.name),
+        agentIds: Array.isArray(s.agentIds) ? s.agentIds.map((id: unknown) => String(id)) : [],
+        isCollapsed: Boolean(s.isCollapsed),
+      }));
+  }
+  if (isPlainRecord(out.selectedTeam)) {
+    const teamId = out.selectedTeam.teamId;
+    const accountScope = out.selectedTeam.accountScope;
+    if (
+      typeof teamId === "number" &&
+      Number.isSafeInteger(teamId) &&
+      teamId > 0 &&
+      typeof accountScope === "string" &&
+      accountScope.length > 0
+    ) {
+      out.selectedTeam = {
+        accountScope,
+        teamId,
+        ...(out.selectedTeam.kind === "team" ? { kind: "team" } : {}),
+      };
+    } else {
+      out.selectedTeam = null;
+    }
+  } else if (out.selectedTeam !== undefined) {
+    out.selectedTeam = null;
+  }
+
+  return out;
+}
+
+function applyHostSettingsUpdate(
+  current: Record<string, unknown>,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = structuredClone(current);
+
+  if (isPlainRecord(update.notifications)) {
+    const prevNotif = isPlainRecord(next.notifications)
+      ? next.notifications
+      : (buildDefaultHostSettings().notifications as Record<string, unknown>);
+    next.notifications = {
+      isEnabled:
+        typeof update.notifications.isEnabled === "boolean"
+          ? update.notifications.isEnabled
+          : prevNotif.isEnabled,
+      allowedApps: Array.isArray(update.notifications.allowedApps)
+        ? update.notifications.allowedApps.filter((x): x is string => typeof x === "string")
+        : prevNotif.allowedApps,
+      minIntervalMs:
+        typeof update.notifications.minIntervalMs === "number" &&
+        Number.isFinite(update.notifications.minIntervalMs)
+          ? update.notifications.minIntervalMs
+          : prevNotif.minIntervalMs,
+      maxPerWindow:
+        typeof update.notifications.maxPerWindow === "number" &&
+        Number.isFinite(update.notifications.maxPerWindow)
+          ? update.notifications.maxPerWindow
+          : prevNotif.maxPerWindow,
+      windowMs:
+        typeof update.notifications.windowMs === "number" &&
+        Number.isFinite(update.notifications.windowMs)
+          ? update.notifications.windowMs
+          : prevNotif.windowMs,
+    };
+  }
+
+  if ("mcpCustomInstructionsAccountScope" in update) {
+    if (update.mcpCustomInstructionsAccountScope === null) {
+      delete next.mcpCustomInstructionsAccountScope;
+    } else if (typeof update.mcpCustomInstructionsAccountScope === "string") {
+      next.mcpCustomInstructionsAccountScope = update.mcpCustomInstructionsAccountScope;
+    }
+  }
+
+  if ("selectedTeam" in update) {
+    if (update.selectedTeam === null) {
+      next.selectedTeam = null;
+      delete next.selectedTeamId;
+    } else if (
+      isPlainRecord(update.selectedTeam) &&
+      typeof update.selectedTeam.teamId === "number" &&
+      Number.isSafeInteger(update.selectedTeam.teamId) &&
+      update.selectedTeam.teamId > 0 &&
+      typeof update.selectedTeam.accountScope === "string" &&
+      update.selectedTeam.accountScope.length > 0
+    ) {
+      next.selectedTeam = {
+        accountScope: update.selectedTeam.accountScope,
+        teamId: update.selectedTeam.teamId,
+        ...(update.selectedTeam.kind === "team" ? { kind: "team" } : {}),
+      };
+      next.selectedTeamId = update.selectedTeam.teamId;
+    }
+  }
+
+  if ("selectedWorkspace" in update) {
+    if (update.selectedWorkspace === null) {
+      next.selectedWorkspace = null;
+    } else if (
+      isPlainRecord(update.selectedWorkspace) &&
+      typeof update.selectedWorkspace.accountScope === "string"
+    ) {
+      if (update.selectedWorkspace.kind === "personal") {
+        next.selectedWorkspace = {
+          kind: "personal",
+          accountScope: update.selectedWorkspace.accountScope,
+        };
+      } else if (
+        typeof update.selectedWorkspace.teamId === "number" &&
+        Number.isSafeInteger(update.selectedWorkspace.teamId)
+      ) {
+        next.selectedWorkspace = {
+          ...(update.selectedWorkspace.kind === "team" ? { kind: "team" } : {}),
+          accountScope: update.selectedWorkspace.accountScope,
+          teamId: update.selectedWorkspace.teamId,
+        };
+      }
+    }
+  }
+
+  if (isPlainRecord(update.mcpCustomInstructions)) {
+    next.mcpCustomInstructions = Object.fromEntries(
+      Object.entries(update.mcpCustomInstructions).filter(([, v]) => typeof v === "string"),
+    );
+  }
+  if (isPlainRecord(update.mcpCustomInstructionsByServerId)) {
+    next.mcpCustomInstructionsByServerId = Object.fromEntries(
+      Object.entries(update.mcpCustomInstructionsByServerId).filter(
+        ([, v]) => typeof v === "string",
+      ),
+    );
+  }
+  if (isPlainRecord(update.mcpDisabledToolsByServerId)) {
+    next.mcpDisabledToolsByServerId = Object.fromEntries(
+      Object.entries(update.mcpDisabledToolsByServerId)
+        .filter(([, v]) => Array.isArray(v))
+        .map(([k, v]) => [k, (v as unknown[]).filter((x): x is string => typeof x === "string")]),
+    );
+  }
+  if (Array.isArray(update.mcpBoxServers)) {
+    next.mcpBoxServers = update.mcpBoxServers.filter((x): x is string => typeof x === "string");
+  }
+  if (typeof update.userTimeZone === "string") {
+    next.userTimeZone = update.userTimeZone;
+  }
+  if (typeof update.osLocale === "string") {
+    next.osLocale = update.osLocale;
+  }
+  if (typeof update.userTimeZoneOverride === "string") {
+    next.userTimeZoneOverride = update.userTimeZoneOverride;
+  }
+  if (isPlainRecord(update.autoReviewInstructions)) {
+    const ar = update.autoReviewInstructions;
+    if (
+      typeof ar.isEnabled === "boolean" &&
+      Array.isArray(ar.allowInstructions) &&
+      Array.isArray(ar.blockInstructions)
+    ) {
+      next.autoReviewInstructions = {
+        isEnabled: ar.isEnabled,
+        allowInstructions: ar.allowInstructions.filter((x): x is string => typeof x === "string"),
+        blockInstructions: ar.blockInstructions.filter((x): x is string => typeof x === "string"),
+        ...(ar.approvalMode === "auto_review" ||
+        ar.approvalMode === "read_only" ||
+        ar.approvalMode === "run_everything" ||
+        ar.approvalMode === null
+          ? { approvalMode: ar.approvalMode }
+          : {}),
+      };
+    }
+  }
+  if (isPlainRecord(update.toolPermissions) && isPlainRecord(update.toolPermissions.scopes)) {
+    next.toolPermissions = structuredClone(update.toolPermissions);
+  }
+  if (
+    update.localToolPermission === "always" ||
+    update.localToolPermission === "ask" ||
+    update.localToolPermission === "never"
+  ) {
+    next.localToolPermission = update.localToolPermission;
+    if (
+      typeof update.localToolPermissionMachineId === "string" &&
+      update.localToolPermissionMachineId.trim().length > 0
+    ) {
+      const byMachine = isPlainRecord(next.localToolPermissionByMachineId)
+        ? { ...next.localToolPermissionByMachineId }
+        : {};
+      byMachine[update.localToolPermissionMachineId.trim()] = update.localToolPermission;
+      next.localToolPermissionByMachineId = byMachine;
+    }
+  }
+  if (isPlainRecord(update.localToolPermissionByMachineId)) {
+    const byMachine: Record<string, string> = {};
+    for (const [mId, perm] of Object.entries(update.localToolPermissionByMachineId)) {
+      if (perm === "always" || perm === "ask" || perm === "never") {
+        byMachine[mId] = perm;
+      }
+    }
+    next.localToolPermissionByMachineId = byMachine;
+  }
+  if (typeof update.webauthnProxyEnabled === "boolean") {
+    next.webauthnProxyEnabled = update.webauthnProxyEnabled;
+  }
+  if (typeof update.messagesEnabled === "boolean" || update.messagesEnabled === null) {
+    next.messagesEnabled = update.messagesEnabled;
+  }
+  if (Array.isArray(update.pinnedAgentIds)) {
+    next.pinnedAgentIds = update.pinnedAgentIds.filter((x): x is string => typeof x === "string");
+  }
+  if (Array.isArray(update.sidebarSections)) {
+    next.sidebarSections = update.sidebarSections
+      .filter((s) => isPlainRecord(s) && typeof s.id === "string" && typeof s.name === "string")
+      .map((s: any) => ({
+        id: String(s.id),
+        name: String(s.name),
+        agentIds: Array.isArray(s.agentIds) ? s.agentIds.map((id: unknown) => String(id)) : [],
+        isCollapsed: Boolean(s.isCollapsed),
+      }));
+  }
+  if (typeof update.hasSeenOnboarding === "boolean" || update.hasSeenOnboarding === null) {
+    next.hasSeenOnboarding = update.hasSeenOnboarding;
+  }
+  if ("computerUseModel" in update) {
+    if (update.computerUseModel === null) {
+      delete next.computerUseModel;
+    } else if (
+      isPlainRecord(update.computerUseModel) &&
+      typeof update.computerUseModel.modelId === "string" &&
+      typeof update.computerUseModel.maxMode === "boolean" &&
+      Array.isArray(update.computerUseModel.parameters)
+    ) {
+      next.computerUseModel = {
+        modelId: update.computerUseModel.modelId,
+        maxMode: update.computerUseModel.maxMode,
+        parameters: update.computerUseModel.parameters
+          .filter((p) => isPlainRecord(p) && typeof p.id === "string" && typeof p.value === "string")
+          .map((p: any) => ({ id: String(p.id), value: String(p.value) })),
+      };
+    }
+  }
+  if (isPlainRecord(update.featureFlagOverrides)) {
+    next.featureFlagOverrides = Object.fromEntries(
+      Object.entries(update.featureFlagOverrides).filter(([, v]) => typeof v === "boolean"),
+    );
+  }
+  if (isPlainRecord(update.experimentOverrides)) {
+    next.experimentOverrides = structuredClone(update.experimentOverrides);
+  }
+
+  return sanitizeHostSettingsSnapshot(next);
+}
+
+async function probeWorkerExecDaemonOnce(
+  worker: WorkerEndpoint,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (!worker.enabled || !Number.isInteger(worker.execPort) || worker.execPort <= 0) {
+    return false;
+  }
+  if (signal?.aborted) {
+    return false;
+  }
+
+  return await new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (reachable: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+      resolve(reachable);
+    };
+
+    const headers: OutgoingHttpHeaders = {
+      host: `${formatWorkerHostForUrl(worker.host)}:${worker.execPort}`,
+      "content-type": "application/proto",
+      "content-length": "0",
+      "connect-protocol-version": "1",
+      ...(worker.execToken ? { authorization: `Bearer ${worker.execToken}` } : {}),
+      ...(typeof worker.execPeerToken === "string" && worker.execPeerToken.trim().length > 0
+        ? { "x-exec-daemon-peer-token": worker.execPeerToken.trim() }
+        : {}),
+    };
+
+    const req = http.request(
+      {
+        host: worker.host,
+        port: worker.execPort,
+        method: "POST",
+        path: "/agent.v1.ControlService/Ping",
+        headers,
+        agent: false,
+      },
+      (res) => {
+        res.resume();
+        const code = res.statusCode ?? 502;
+        finish(code >= 200 && code < 300);
+      },
+    );
+
+    req.on("socket", (sock: Socket) => {
+      sock.setNoDelay(true);
+    });
+
+    req.on("error", () => {
+      finish(false);
+    });
+
+    const onAbort = () => {
+      if (!req.destroyed) {
+        req.destroy();
+      }
+      finish(false);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      if (!req.destroyed) {
+        req.destroy();
+      }
+      finish(false);
+    }, timeoutMs);
+    timer.unref?.();
+
+    req.end();
+  });
+}
+
+/**
+ * Factory creating the authoritative in-process `/box-gateway/<worker_id>/*` controller
+ * backed directly by `OpenGrokBotService`'s `BootedOpenSandHost` (`ForeverBoxService`,
+ * `RoutingWorkerSandBox`, `session` handoff controller, and per-tenant `SandHostSettings`).
+ *
+ * Eliminates all network dependencies on container `:1340` (`SAND_SUPERVISOR_ENABLED=0` ready)
+ * and prevents split-brain window owner-token collisions even if `:1340` is open in a container.
+ */
+export function createOpenSandHostGatewayBackend(
+  options: CreateOpenSandHostGatewayBackendOptions,
+): InProcessBoxGatewayBackend {
+  const { host, config } = options;
+  const now = options.now ?? (() => Date.now());
+  const startedAt = now();
+  const probeTimeoutMs = Math.max(100, options.probeTimeoutMs ?? 1_500);
+  const healthyCacheTtlMs = Math.max(0, options.probeCacheTtlMs ?? 400);
+  const unhealthyCacheTtlMs = Math.min(150, healthyCacheTtlMs);
+  const screenSeatTtlMs = Math.max(1_000, options.screenSeatTtlMs ?? 90_000);
+
+  const probeCache = new Map<
+    string,
+    { fingerprint: string; reachable: boolean; expiresAtMs: number }
+  >();
+  const inFlightProbes = new Map<string, Promise<boolean>>();
+  const tenantHostSettings = new Map<string, Record<string, unknown>>();
+  const screenSeats = new Map<string, ScreenSeatReservation>();
+
+  const resolveForeverBoxApi = (): Partial<OpenForeverBoxServiceApi> | undefined => {
+    try {
+      return host.extensions.api<Partial<OpenForeverBoxServiceApi>>("forever-box");
+    } catch {
+      return undefined;
+    }
+  };
+
+  const resolvePool = (): WorkerPoolRegistry | undefined => {
+    return options.workerPool ?? resolveForeverBoxApi()?.pool;
+  };
+
+  const assertAgentAccessibleByUser = (agentId: string, userId: number | string): void => {
+    const pool = resolvePool();
+    if (!pool) {
+      return;
+    }
+    const boundOwner = pool.getBoundUserForAgent(agentId);
+    if (boundOwner !== undefined && boundOwner !== String(userId)) {
+      throw new InProcessGatewayHttpError(
+        403,
+        `Agent "${agentId}" belongs to a different tenant`,
+        { errorCode: "forbidden_agent_access" },
+      );
+    }
+  };
+
+  const canUserReceiveAgentEvent = (agentId: string, userId: number | string): boolean => {
+    const pool = resolvePool();
+    if (!pool) {
+      return true;
+    }
+    const boundOwner = pool.getBoundUserForAgent(agentId);
+    return boundOwner === undefined || boundOwner === String(userId);
+  };
+
+  const probeWorkerReachable = async (
+    worker: WorkerEndpoint,
+    signal?: AbortSignal,
+  ): Promise<boolean> => {
+    if (!worker.enabled) {
+      return false;
+    }
+    const fingerprint = `${worker.workerId}|${worker.host}|${worker.execPort}|${worker.execToken}|${worker.execPeerToken ?? ""}`;
+    const nowMs = now();
+
+    if (!signal) {
+      const cached = probeCache.get(worker.workerId);
+      if (cached && cached.fingerprint === fingerprint && cached.expiresAtMs > nowMs) {
+        return cached.reachable;
+      }
+      const existingInFlight = inFlightProbes.get(fingerprint);
+      if (existingInFlight) {
+        return await existingInFlight;
+      }
+    }
+
+    const task = (async () => {
+      const ok = await probeWorkerExecDaemonOnce(worker, probeTimeoutMs, signal);
+      const completedAt = now();
+      const ttl = ok ? healthyCacheTtlMs : unhealthyCacheTtlMs;
+      if (ttl > 0 && !signal?.aborted) {
+        probeCache.set(worker.workerId, {
+          fingerprint,
+          reachable: ok,
+          expiresAtMs: completedAt + ttl,
+        });
+      }
+      return ok;
+    })();
+
+    if (!signal) {
+      inFlightProbes.set(fingerprint, task);
+    }
+    try {
+      return await task;
+    } finally {
+      if (!signal && inFlightProbes.get(fingerprint) === task) {
+        inFlightProbes.delete(fingerprint);
+      }
+    }
+  };
+
+  const assertWorkerReachable = async (ctx: InProcessGatewayRequestContext): Promise<void> => {
+    const reachable = await probeWorkerReachable(ctx.worker);
+    if (!reachable) {
+      throw new InProcessGatewayHttpError(
+        502,
+        `Sandbox worker "${ctx.worker.workerId}" (:1337) is unreachable`,
+        {
+          errorCode: "worker_unreachable",
+          extra: { ok: false, workerId: ctx.worker.workerId },
+        },
+      );
+    }
+  };
+
+  const readVersionAndHandoffMeta = (agentId: string) => {
+    const sandHostAny = host.sandHost as any;
+    let handoff: unknown = null;
+    let versionState:
+      | { hostVersion?: string | null; hostUpdateAvailable?: boolean | null }
+      | undefined;
+    try {
+      handoff = sandHostAny?.session?.pendingHandoff?.(agentId) ?? null;
+    } catch {
+      handoff = null;
+    }
+    try {
+      versionState = sandHostAny?.hostUpgrade?.getVersionState?.();
+    } catch {
+      versionState = undefined;
+    }
+    const foreverBoxApi = resolveForeverBoxApi();
+    const diskPressureLevel = foreverBoxApi?.diskPressureLevel ?? null;
+    const assignedWindowIndex = foreverBoxApi?.routingSandBox?.getAgentWindowIndex(agentId);
+    return { handoff, versionState, diskPressureLevel, assignedWindowIndex, foreverBoxApi };
+  };
+
+  const getOrInitTenantSettings = (userId: number | string): Record<string, unknown> => {
+    const key = String(userId);
+    const existing = tenantHostSettings.get(key);
+    if (existing) {
+      return existing;
+    }
+    let seededRaw: unknown;
+    try {
+      const settingsExt = (host.extensions as any).api?.("settings");
+      seededRaw = settingsExt?.getHostSettings?.();
+    } catch {
+      seededRaw = undefined;
+    }
+    const sanitized = sanitizeHostSettingsSnapshot(seededRaw);
+    tenantHostSettings.set(key, sanitized);
+    return sanitized;
+  };
+
+  const pruneExpiredScreenSeats = (nowMs: number): void => {
+    for (const [seatKey, seat] of screenSeats.entries()) {
+      if (seat.expiresAtMs <= nowMs) {
+        screenSeats.delete(seatKey);
+      }
+    }
+  };
+
+  return {
+    probeWorkerReachable,
+
+    async getHealth(ctx: InProcessGatewayRequestContext): Promise<InProcessBoxGatewayHealth> {
+      await assertWorkerReachable(ctx);
+      let isBusy = false;
+      let busyOnlyAwaitingApproval: boolean | undefined;
+      let activeAgentId: string | null = null;
+      let lastBusyAtMs = startedAt;
+
+      try {
+        const rawHealth = (host.sandHost as any)?.getHealth?.();
+        if (isPlainRecord(rawHealth)) {
+          isBusy = Boolean(rawHealth.isBusy);
+          if (typeof rawHealth.busyOnlyAwaitingApproval === "boolean") {
+            busyOnlyAwaitingApproval = rawHealth.busyOnlyAwaitingApproval;
+          }
+          if (typeof rawHealth.activeAgentId === "string") {
+            activeAgentId = canUserReceiveAgentEvent(rawHealth.activeAgentId, ctx.userId)
+              ? rawHealth.activeAgentId
+              : null;
+          }
+          if (typeof rawHealth.lastBusyAtMs === "number" && Number.isFinite(rawHealth.lastBusyAtMs)) {
+            lastBusyAtMs = rawHealth.lastBusyAtMs;
+          }
+        }
+      } catch {
+        // Retain safe control-plane defaults
+      }
+
+      return {
+        ok: true,
+        pid: process.pid,
+        isBusy,
+        ...(busyOnlyAwaitingApproval !== undefined ? { busyOnlyAwaitingApproval } : {}),
+        activeAgentId,
+        startedAt,
+        lastBusyAtMs,
+      };
+    },
+
+    subscribeEvents(
+      ctx: InProcessGatewayRequestContext,
+      onEvent: (event: InProcessBoxGatewayEvent) => void,
+    ): () => void {
+      const foreverBoxApi = resolveForeverBoxApi();
+      if (!foreverBoxApi || typeof foreverBoxApi.subscribe !== "function") {
+        return () => {};
+      }
+      return foreverBoxApi.subscribe((rawPayload: unknown) => {
+        if (!isPlainRecord(rawPayload) || typeof rawPayload.agentId !== "string") {
+          return;
+        }
+        const agentId = rawPayload.agentId;
+        if (!canUserReceiveAgentEvent(agentId, ctx.userId)) {
+          return;
+        }
+        const pool = resolvePool();
+        if (pool) {
+          const leases = pool.listLeases({ userId: ctx.userId });
+          const agentLease = leases.find((l) => l.agentId === agentId);
+          if (agentLease && agentLease.workerId !== ctx.worker.workerId) {
+            return;
+          }
+        }
+        const meta = readVersionAndHandoffMeta(agentId);
+        const liveBaseUrl =
+          typeof config.publicBaseUrl === "string" &&
+          config.publicBaseUrl.trim().length > 0 &&
+          !config.publicBaseUrl.trim().endsWith(":0")
+            ? config.publicBaseUrl.trim().replace(/\/+$/, "")
+            : ctx.publicBaseUrl;
+        const rewritten = rewriteAuthoritativeForeverBoxStatus({
+          agentId,
+          rawStatus: rawPayload,
+          worker: ctx.worker,
+          publicBaseUrl: liveBaseUrl,
+          networkToken: ctx.networkToken,
+          assignedWindowIndex: meta.assignedWindowIndex,
+          handoff: meta.handoff,
+          versionState: meta.versionState,
+          diskPressureLevel: meta.diskPressureLevel,
+        });
+        onEvent({
+          channel: "forever-box",
+          payload: rewritten,
+        });
+      });
+    },
+
+    async getForeverBoxStatus(
+      args: { id: string },
+      ctx: InProcessGatewayRequestContext,
+    ): Promise<Record<string, unknown>> {
+      assertAgentAccessibleByUser(args.id, ctx.userId);
+      await assertWorkerReachable(ctx);
+
+      const meta = readVersionAndHandoffMeta(args.id);
+      let rawStatus: Record<string, unknown> | undefined;
+      if (typeof meta.foreverBoxApi?.getStatus === "function") {
+        try {
+          const res = await meta.foreverBoxApi.getStatus({ id: args.id });
+          if (isPlainRecord(res)) {
+            rawStatus = res;
+          }
+        } catch {
+          rawStatus = undefined;
+        }
+      }
+
+      const postMeta = readVersionAndHandoffMeta(args.id);
+      return rewriteAuthoritativeForeverBoxStatus({
+        agentId: args.id,
+        rawStatus,
+        worker: ctx.worker,
+        publicBaseUrl: ctx.publicBaseUrl,
+        networkToken: ctx.networkToken,
+        assignedWindowIndex: postMeta.assignedWindowIndex,
+        handoff: postMeta.handoff,
+        versionState: postMeta.versionState,
+        diskPressureLevel: postMeta.diskPressureLevel,
+      });
+    },
+
+    async ensureForeverBox(
+      args: { id: string },
+      ctx: InProcessGatewayRequestContext,
+    ): Promise<Record<string, unknown>> {
+      assertAgentAccessibleByUser(args.id, ctx.userId);
+      await assertWorkerReachable(ctx);
+
+      const pool = resolvePool();
+      if (pool && pool.getBoundUserForAgent(args.id) === String(ctx.userId)) {
+        try {
+          pool.assignWorkerForUser(ctx.userId, args.id);
+        } catch {
+          // Keep existing validated worker lease
+        }
+      }
+
+      const meta = readVersionAndHandoffMeta(args.id);
+      let rawStatus: Record<string, unknown> | undefined;
+      if (typeof meta.foreverBoxApi?.ensure === "function") {
+        try {
+          const res = await meta.foreverBoxApi.ensure({ id: args.id });
+          if (isPlainRecord(res)) {
+            rawStatus = res;
+          }
+        } catch (err) {
+          probeCache.delete(ctx.worker.workerId);
+          const stillReachable = await probeWorkerReachable(ctx.worker);
+          if (!stillReachable) {
+            throw new InProcessGatewayHttpError(
+              502,
+              `Sandbox worker "${ctx.worker.workerId}" (:1337) became unreachable during ensureForeverBox`,
+              {
+                errorCode: "worker_unreachable",
+                extra: { ok: false, workerId: ctx.worker.workerId },
+                cause: err,
+              },
+            );
+          }
+        }
+      }
+
+      const postMeta = readVersionAndHandoffMeta(args.id);
+      return rewriteAuthoritativeForeverBoxStatus({
+        agentId: args.id,
+        rawStatus,
+        worker: ctx.worker,
+        publicBaseUrl: ctx.publicBaseUrl,
+        networkToken: ctx.networkToken,
+        assignedWindowIndex: postMeta.assignedWindowIndex,
+        handoff: postMeta.handoff,
+        versionState: postMeta.versionState,
+        diskPressureLevel: postMeta.diskPressureLevel,
+      });
+    },
+
+    async handBackForeverBox(
+      args: { id: string; trigger?: string; requestId?: string },
+      ctx: InProcessGatewayRequestContext,
+    ): Promise<null> {
+      assertAgentAccessibleByUser(args.id, ctx.userId);
+      const trigger =
+        typeof args.trigger === "string" && args.trigger.trim().length > 0
+          ? args.trigger.trim()
+          : "button";
+      try {
+        await (host.sandHost as any)?.session?.endHandoff?.(args.id, trigger);
+      } catch {
+        // Safe no-op if agent currently has no active browser handoff
+      }
+      return null;
+    },
+
+    async setScreenSeat(
+      args: { id: string },
+      ctx: InProcessGatewayRequestContext,
+    ): Promise<boolean> {
+      const rawSeat = args.id.trim();
+      if (rawSeat.length === 0 || rawSeat.length > 256) {
+        throw new InProcessGatewayHttpError(400, "setScreenSeat: invalid seat id", {
+          errorCode: "invalid_gateway_args",
+        });
+      }
+      const nowMs = now();
+      pruneExpiredScreenSeats(nowMs);
+
+      const isRelease = rawSeat.startsWith("-");
+      const stripped = rawSeat.startsWith("+") || rawSeat.startsWith("-") ? rawSeat.slice(1) : rawSeat;
+      const colonIdx = stripped.indexOf(":");
+      const kind = colonIdx > 0 ? stripped.slice(0, colonIdx).trim() : "interactive";
+      const reservationId = (colonIdx > 0 ? stripped.slice(colonIdx + 1) : stripped).trim();
+      if (!kind || !reservationId) {
+        throw new InProcessGatewayHttpError(400, "setScreenSeat: malformed seat reservation token", {
+          errorCode: "invalid_gateway_args",
+        });
+      }
+
+      const userKey = String(ctx.userId);
+      const mapKey = `${ctx.worker.workerId}|${userKey}|${kind}|${reservationId}`;
+      if (isRelease) {
+        screenSeats.delete(mapKey);
+        return true;
+      }
+
+      screenSeats.set(mapKey, {
+        workerId: ctx.worker.workerId,
+        userId: userKey,
+        kind,
+        reservationId,
+        updatedAtMs: nowMs,
+        expiresAtMs: nowMs + screenSeatTtlMs,
+      });
+      return true;
+    },
+
+    async getHostSettings(ctx: InProcessGatewayRequestContext): Promise<Record<string, unknown>> {
+      return structuredClone(getOrInitTenantSettings(ctx.userId));
+    },
+
+    async setHostSettings(
+      update: Record<string, unknown>,
+      ctx: InProcessGatewayRequestContext,
+    ): Promise<Record<string, unknown>> {
+      const current = getOrInitTenantSettings(ctx.userId);
+      const updated = applyHostSettingsUpdate(current, update);
+      tenantHostSettings.set(String(ctx.userId), updated);
+      return structuredClone(updated);
+    },
+
+    getActiveScreenSeats(workerId?: string): ReadonlyArray<ScreenSeatReservation> {
+      pruneExpiredScreenSeats(now());
+      const all = [...screenSeats.values()];
+      return workerId === undefined ? all : all.filter((s) => s.workerId === workerId);
+    },
+
+    close(): void {
+      probeCache.clear();
+      inFlightProbes.clear();
+      screenSeats.clear();
+    },
+  };
+}
+
+interface ActiveInProcessSseStream {
+  readonly workerId: string;
+  readonly userId: string;
+  sendEcho(nonce: string): void;
+  close(): void;
+}
+
 /**
  * Same-origin VNC (`/box-vnc/<worker_id>/*` -> `:6080`), Fork-VNC (`/box-fork-vnc/<worker_id>/*` -> `:6081`),
  * Websockify (`WS /websockify` + path-prefixed `/websockify*`), and Forever-Box Gateway
@@ -337,6 +1750,12 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
   private workerPool: WorkerPoolRegistry | undefined;
   private ownedFallbackPool: WorkerPoolRegistry | undefined;
   private auth: PkceAuthController | undefined;
+  private inProcessGateway: InProcessBoxGatewayBackend | undefined;
+  private readonly hostOption: BootedOpenSandHost | undefined;
+  private readonly inProcessGatewayOptions:
+    | Omit<CreateOpenSandHostGatewayBackendOptions, "host" | "config" | "workerPool">
+    | undefined;
+  private readonly activeInProcessSseStreams = new Set<ActiveInProcessSseStream>();
   private readonly connectTimeoutMs: number;
 
   constructor(config: OpenGrokBotConfig, options?: BoxVncGatewayProxyOptions) {
@@ -344,6 +1763,9 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
     this.workerPool = options?.workerPool;
     this.auth = options?.auth;
     this.connectTimeoutMs = options?.connectTimeoutMs ?? 10_000;
+    this.inProcessGateway = options?.inProcessGateway;
+    this.hostOption = options?.host;
+    this.inProcessGatewayOptions = options?.inProcessGatewayOptions;
   }
 
   public attachAuthIfUnset(auth: PkceAuthController): void {
@@ -356,6 +1778,38 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
     if (!this.workerPool) {
       this.workerPool = workerPool;
     }
+  }
+
+  public attachInProcessGateway(gateway: InProcessBoxGatewayBackend): void {
+    this.inProcessGateway = gateway;
+  }
+
+  public attachInProcessGatewayIfUnset(gateway: InProcessBoxGatewayBackend): void {
+    if (!this.inProcessGateway) {
+      this.inProcessGateway = gateway;
+    }
+  }
+
+  public getInProcessGateway(): InProcessBoxGatewayBackend | undefined {
+    return this.resolveActiveInProcessGateway(this.workerPool);
+  }
+
+  private resolveActiveInProcessGateway(
+    pool?: WorkerPoolRegistry,
+  ): InProcessBoxGatewayBackend | undefined {
+    if (this.inProcessGateway) {
+      return this.inProcessGateway;
+    }
+    if (this.hostOption) {
+      this.inProcessGateway = createOpenSandHostGatewayBackend({
+        host: this.hostOption,
+        config: this.config,
+        workerPool: pool ?? this.workerPool,
+        ...this.inProcessGatewayOptions,
+      });
+      return this.inProcessGateway;
+    }
+    return undefined;
   }
 
   private resolveActiveWorkerPool(): WorkerPoolRegistry | null {
@@ -375,6 +1829,11 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
   }
 
   public close(): void {
+    for (const sse of [...this.activeInProcessSseStreams]) {
+      sse.close();
+    }
+    this.activeInProcessSseStreams.clear();
+    void this.inProcessGateway?.close?.();
     if (this.ownedFallbackPool) {
       this.ownedFallbackPool.close();
       this.ownedFallbackPool = undefined;
@@ -731,6 +2190,21 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       return true;
     }
 
+    const inProcessBackend = this.resolveActiveInProcessGateway(pool);
+    if (inProcessBackend) {
+      await this.handleInProcessBoxGateway({
+        req,
+        res,
+        pool,
+        backend: inProcessBackend,
+        worker: authResult.worker,
+        userId: authResult.userId,
+        subpath: decodedSubpath,
+        queryParams,
+      });
+      return true;
+    }
+
     const worker = authResult.worker;
     const upstreamHeaders = this.buildSanitizedHttpRequestHeaders(
       req.headers,
@@ -753,6 +2227,328 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
       isSseStream,
     });
     return true;
+  }
+
+  private resolveGatewayNetworkToken(input: {
+    req: IncomingMessage;
+    pool: WorkerPoolRegistry;
+    queryParams: URLSearchParams;
+    userId: number | string;
+    workerId: string;
+  }): string {
+    const { req, pool, queryParams, userId, workerId } = input;
+    const queryTok = (queryParams.get("network_token") ?? "").trim();
+    if (queryTok.length > 0) {
+      const claims = pool.verifyNetworkToken(queryTok, {
+        expectedWorkerId: workerId,
+        checkLeaseRbac: true,
+      });
+      if (claims && String(claims.userId) === String(userId)) {
+        return queryTok;
+      }
+    }
+
+    const rawHeaderTok = req.headers["x-anyrun-network-token"];
+    const headerTok = (Array.isArray(rawHeaderTok) ? rawHeaderTok[0] : rawHeaderTok)?.trim() ?? "";
+    if (headerTok.length > 0) {
+      const claims = pool.verifyNetworkToken(headerTok, {
+        expectedWorkerId: workerId,
+        checkLeaseRbac: true,
+      });
+      if (claims && String(claims.userId) === String(userId)) {
+        return headerTok;
+      }
+    }
+
+    return pool.mintNetworkToken({ userId, workerId });
+  }
+
+  private async handleInProcessBoxGateway(input: {
+    req: IncomingMessage;
+    res: ServerResponse;
+    pool: WorkerPoolRegistry;
+    backend: InProcessBoxGatewayBackend;
+    worker: WorkerEndpoint;
+    userId: number | string;
+    subpath: string;
+    queryParams: URLSearchParams;
+  }): Promise<void> {
+    const { req, res, pool, backend, worker, userId, subpath, queryParams } = input;
+    const method = (req.method ?? "GET").toUpperCase();
+
+    const ctx: InProcessGatewayRequestContext = {
+      worker,
+      userId,
+      networkToken: this.resolveGatewayNetworkToken({
+        req,
+        pool,
+        queryParams,
+        userId,
+        workerId: worker.workerId,
+      }),
+      publicBaseUrl: resolveRequestPublicBaseUrl(this.config, req),
+      queryParams,
+      req,
+    };
+
+    try {
+      if (subpath === "/health") {
+        if (method !== "GET" && method !== "HEAD") {
+          res.setHeader("Allow", "GET, HEAD, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        req.resume();
+        const health = await backend.getHealth(ctx);
+        writeGatewayJson(res, 200, health, method === "HEAD");
+        return;
+      }
+
+      if (subpath === "/events") {
+        if (method !== "GET") {
+          res.setHeader("Allow", "GET, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        req.resume();
+        const reachable = await backend.probeWorkerReachable(worker);
+        if (!reachable) {
+          writeGatewayJsonError(res, 502, "worker_unreachable", {
+            ok: false,
+            workerId: worker.workerId,
+          });
+          return;
+        }
+
+        const rawChannels = queryParams.get("channels");
+        const subscribedChannels =
+          rawChannels !== null
+            ? new Set(
+                rawChannels
+                  .split(",")
+                  .map((c) => c.trim())
+                  .filter((c) => c.length > 0),
+              )
+            : undefined;
+        const filterSet =
+          subscribedChannels && subscribedChannels.size > 0 ? subscribedChannels : undefined;
+
+        (req.socket as Socket | undefined)?.setNoDelay?.(true);
+        res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store, no-transform");
+        res.setHeader("Connection", "keep-alive");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.writeHead(200);
+        res.flushHeaders();
+        res.write("retry: 1000\n\n:ping\n\n");
+
+        await new Promise<void>((resolve) => {
+          let closed = false;
+          const writeChunkSafe = (chunk: string) => {
+            if (closed || res.destroyed || res.writableEnded) {
+              return;
+            }
+            try {
+              res.write(chunk);
+            } catch {
+              cleanup();
+            }
+          };
+
+          const heartbeatTimer = setInterval(() => {
+            writeChunkSafe(":ping\n\n");
+          }, GATEWAY_SSE_HEARTBEAT_INTERVAL_MS);
+          heartbeatTimer.unref?.();
+
+          const unsubscribeBackend = backend.subscribeEvents(ctx, (event) => {
+            if (filterSet && !filterSet.has(event.channel)) {
+              return;
+            }
+            writeChunkSafe(`data: ${JSON.stringify(event)}\n\n`);
+          });
+
+          const streamHandle: ActiveInProcessSseStream = {
+            workerId: worker.workerId,
+            userId: String(userId),
+            sendEcho: (nonce: string) => {
+              writeChunkSafe(`:echo ${nonce}\n\n`);
+            },
+            close: () => {
+              cleanup();
+            },
+          };
+
+          const cleanup = () => {
+            if (closed) {
+              return;
+            }
+            closed = true;
+            clearInterval(heartbeatTimer);
+            this.activeInProcessSseStreams.delete(streamHandle);
+            try {
+              unsubscribeBackend();
+            } catch {
+              // Ignore unsubscribe failure
+            }
+            if (!res.destroyed && !res.writableEnded) {
+              try {
+                res.end();
+              } catch {
+                // Ignore end failure on closing socket
+              }
+            }
+            resolve();
+          };
+
+          this.activeInProcessSseStreams.add(streamHandle);
+          req.once("aborted", cleanup);
+          res.once("close", cleanup);
+          res.once("error", cleanup);
+        });
+        return;
+      }
+
+      if (subpath === "/events/echo") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const bodyNonce =
+          isPlainRecord(parsedBody) && typeof parsedBody.nonce === "string"
+            ? parsedBody.nonce
+            : undefined;
+        const nonce = queryParams.get("nonce") ?? bodyNonce ?? null;
+        if (nonce === null || !GATEWAY_ECHO_NONCE_PATTERN.test(nonce)) {
+          writeGatewayJsonError(
+            res,
+            400,
+            "echo needs a nonce of 1 to 64 letters, digits, or dashes",
+          );
+          return;
+        }
+        const userKey = String(userId);
+        let matchedStreams = 0;
+        for (const stream of this.activeInProcessSseStreams) {
+          if (stream.workerId === worker.workerId && stream.userId === userKey) {
+            stream.sendEcho(nonce);
+            matchedStreams += 1;
+          }
+        }
+        writeGatewayJson(res, 200, { ok: true, streams: matchedStreams });
+        return;
+      }
+
+      if (subpath === "/api/getForeverBoxStatus") {
+        if (method !== "POST" && method !== "GET") {
+          res.setHeader("Allow", "POST, GET, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const { id } = extractRequiredIdArg("getForeverBoxStatus", parsedBody, queryParams);
+        const status = await backend.getForeverBoxStatus({ id }, ctx);
+        writeGatewayJson(res, 200, status);
+        return;
+      }
+
+      if (subpath === "/api/ensureForeverBox") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const { id } = extractRequiredIdArg("ensureForeverBox", parsedBody, queryParams);
+        const status = await backend.ensureForeverBox({ id }, ctx);
+        writeGatewayJson(res, 200, status);
+        return;
+      }
+
+      if (subpath === "/api/handBackForeverBox") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const { id, argsRecord } = extractRequiredIdArg(
+          "handBackForeverBox",
+          parsedBody,
+          queryParams,
+        );
+        const trigger = typeof argsRecord.trigger === "string" ? argsRecord.trigger : undefined;
+        const requestId =
+          typeof argsRecord.requestId === "string" ? argsRecord.requestId : undefined;
+        const result = await backend.handBackForeverBox(
+          {
+            id,
+            ...(trigger !== undefined ? { trigger } : {}),
+            ...(requestId !== undefined ? { requestId } : {}),
+          },
+          ctx,
+        );
+        writeGatewayJson(res, 200, result);
+        return;
+      }
+
+      if (subpath === "/api/setScreenSeat") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const { id } = extractRequiredIdArg("setScreenSeat", parsedBody, queryParams);
+        const result = await backend.setScreenSeat({ id }, ctx);
+        writeGatewayJson(res, 200, result);
+        return;
+      }
+
+      if (subpath === "/api/getHostSettings") {
+        if (method !== "POST" && method !== "GET") {
+          res.setHeader("Allow", "POST, GET, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        if (!isPlainRecord(parsedBody)) {
+          throw new InProcessGatewayHttpError(400, "getHostSettings: expected JSON object", {
+            errorCode: "invalid_gateway_args",
+          });
+        }
+        const settings = await backend.getHostSettings(ctx);
+        writeGatewayJson(res, 200, settings);
+        return;
+      }
+
+      if (subpath === "/api/setHostSettings") {
+        if (method !== "POST") {
+          res.setHeader("Allow", "POST, OPTIONS");
+          writeGatewayJsonError(res, 405, "method_not_allowed");
+          return;
+        }
+        const parsedBody = await readGatewayJsonBody(req);
+        const update = unwrapGatewayArgsObject(parsedBody);
+        const settings = await backend.setHostSettings(update, ctx);
+        writeGatewayJson(res, 200, settings);
+        return;
+      }
+
+      writeJsonError(res, 403, "forbidden_gateway_route", { path: subpath });
+    } catch (err) {
+      if (err instanceof InProcessGatewayHttpError) {
+        writeGatewayJsonError(res, err.statusCode, err.errorCode, {
+          message: err.message,
+          ...err.extra,
+        });
+        return;
+      }
+      writeGatewayJsonError(res, 500, "gateway_internal_error", {
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   private buildSanitizedHttpRequestHeaders(
@@ -1024,7 +2820,11 @@ export class BoxVncGatewayProxy implements BoxVncGatewayProxyHandler {
     }
 
     const forceForkRoute = parsedRoute?.kind === "fork-vnc";
-    const forkTarget = resolveForkDisplayTarget(queryParams, forceForkRoute);
+    const fallbackForkCandidate = extractFallbackForkTokenFromUpgrade(
+      parsedRoute?.rawSubpath,
+      req.headers.referer,
+    );
+    const forkTarget = resolveForkDisplayTarget(queryParams, forceForkRoute, fallbackForkCandidate);
     if (forkTarget.invalidDisplay) {
       return rejectUpgrade(400);
     }
@@ -1221,6 +3021,8 @@ export interface HttpEdgeServerOptions {
   readonly codec?: ConnectCodec;
   readonly boxProxy?: BoxVncGatewayProxyHandler;
   readonly workerPool?: WorkerPoolRegistry;
+  readonly inProcessGateway?: InProcessBoxGatewayBackend;
+  readonly host?: BootedOpenSandHost;
   readonly maxTraceEntries?: number;
 }
 
@@ -1325,11 +3127,24 @@ export class HttpEdgeServer {
       new BoxVncGatewayProxy(options.config, {
         auth: options.auth,
         workerPool: options.workerPool,
+        inProcessGateway: options.inProcessGateway,
+        host: options.host,
       });
     if (this.boxProxy instanceof BoxVncGatewayProxy) {
       this.boxProxy.attachAuthIfUnset(options.auth);
       if (options.workerPool) {
         this.boxProxy.attachWorkerPoolIfUnset(options.workerPool);
+      }
+      if (options.inProcessGateway) {
+        this.boxProxy.attachInProcessGatewayIfUnset(options.inProcessGateway);
+      } else if (options.host) {
+        this.boxProxy.attachInProcessGatewayIfUnset(
+          createOpenSandHostGatewayBackend({
+            host: options.host,
+            config: options.config,
+            workerPool: options.workerPool,
+          }),
+        );
       }
     }
     this.maxTraceEntries = options.maxTraceEntries ?? 1000;
@@ -1363,6 +3178,16 @@ export class HttpEdgeServer {
         ? "127.0.0.1"
         : this.config.listenHost;
     return `http://${host}:${this.listeningPort}`;
+  }
+
+  public getBoxProxy(): BoxVncGatewayProxyHandler {
+    return this.boxProxy;
+  }
+
+  public attachInProcessGateway(gateway: InProcessBoxGatewayBackend): void {
+    if (this.boxProxy instanceof BoxVncGatewayProxy) {
+      this.boxProxy.attachInProcessGateway(gateway);
+    }
   }
 
   public getRecordedRequests(): readonly RecordedHttpTraceEntry[] {

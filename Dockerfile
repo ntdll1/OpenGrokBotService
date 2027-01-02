@@ -1,10 +1,21 @@
 # Production Dockerfile for OpenGrokBotService
-# Zero proprietary code is baked into any image layer:
-#   Mode 1: Mount read-only official sand-host source dir (-e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host)
-#           or a pre-populated /app/ported-cache volume for automatic idempotent extraction on startup.
-#   Mode 2: Mount host-extracted src/ported read-only (-v ./src/ported:/app/src/ported:ro).
+# Zero proprietary code is baked into any default/public image layer:
+#   Mode 1a (Single-Volume Cloud / Fly.io): Mount a single durable /data volume and pre-seed
+#           /data/ported-cache/e4c9fc7-core.cjs (or raw host-main.cjs + companion workers);
+#           ogbs-entrypoint.sh automatically hydrates /app/src/ported on startup without a second volume.
+#   Mode 1b (Startup Extraction / Dedicated Cache): Mount read-only official sand-host source dir
+#           (-e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host) and/or /app/ported-cache; extracted runtime
+#           artifacts are automatically persisted to writable $OGBS_PORTED_CACHE_DIR and ${DATA_DIR}/ported-cache.
+#   Mode 2 (Host-Extracted Read-Only Mount): Mount host-extracted src/ported read-only
+#           (-v ./src/ported:/app/src/ported:ro).
+#   Private Self-Hosted Build Option: Public/default builds enforce zero proprietary files in image layers
+#           (.dockerignore excludes src/ported/* and RUN asserts ! -e /app/src/ported/e4c9fc7-core.cjs).
+#           Operators building strictly private images with a local .dockerignore override may pass
+#           --build-arg OGBS_ALLOW_PRIVATE_CORE_BAKE=1.
 
 FROM node:22-bookworm-slim
+
+ARG OGBS_ALLOW_PRIVATE_CORE_BAKE=0
 
 LABEL org.opencontainers.image.title="OpenGrokBotService" \
       org.opencontainers.image.description="Self-hosted GrokBotService control plane for Grok Bot 1.17+ clients and decoupled sand workers" \
@@ -34,9 +45,9 @@ COPY bin ./bin
 COPY tools ./tools
 COPY src ./src
 
-# Enforce zero proprietary runtime bundle in image layers, normalize file permissions regardless
-# of host umask, prepare writable runtime directories for non-root user `node`, and install entrypoint.
-RUN test ! -e /app/src/ported/e4c9fc7-core.cjs \
+# Enforce zero proprietary runtime bundle in default/public image layers, normalize file permissions
+# regardless of host umask, prepare writable runtime directories for non-root user `node`, and install entrypoint.
+RUN if [ "${OGBS_ALLOW_PRIVATE_CORE_BAKE}" != "1" ]; then test ! -e /app/src/ported/e4c9fc7-core.cjs; fi \
   && test -f /app/src/ported/e4c9fc7-core.d.ts \
   && test -f /app/src/ported/e4c9fc7-core.d.cts \
   && mkdir -p /app/src/ported /app/ported-cache /data \
@@ -50,10 +61,16 @@ RUN test ! -e /app/src/ported/e4c9fc7-core.cjs \
     'PORTED_DIR="/app/src/ported"' \
     'CORE_FILE="$PORTED_DIR/e4c9fc7-core.cjs"' \
     'CACHE_DIR="${OGBS_PORTED_CACHE_DIR:-/app/ported-cache}"' \
+    'DATA_ROOT="${DATA_DIR:-/data}"' \
+    'DATA_CACHE_DIR="${DATA_ROOT%/}/ported-cache"' \
     '' \
     'sync_ported_bundle() {' \
     '  src_dir="$1"' \
     '  dst_dir="$2"' \
+    '  if [ "$src_dir" = "$dst_dir" ]; then' \
+    '    return 0' \
+    '  fi' \
+    '  mkdir -p "$dst_dir"' \
     '  for rel in \' \
     '    "e4c9fc7-core.cjs" \' \
     '    "e4c9fc7-core.d.cts" \' \
@@ -72,18 +89,56 @@ RUN test ! -e /app/src/ported/e4c9fc7-core.cjs \
     '  done' \
     '}' \
     '' \
+    'persist_ported_cache_dir() {' \
+    '  target_dir="$1"' \
+    '  if [ -z "$target_dir" ] || [ "$target_dir" = "$PORTED_DIR" ]; then' \
+    '    return 0' \
+    '  fi' \
+    '  if [ -d "$target_dir" ] && [ -w "$target_dir" ]; then' \
+    '    sync_ported_bundle "$PORTED_DIR" "$target_dir"' \
+    '    return 0' \
+    '  fi' \
+    '  parent_dir="$(dirname "$target_dir")"' \
+    '  if [ ! -e "$target_dir" ] && [ -d "$parent_dir" ] && [ -w "$parent_dir" ]; then' \
+    '    if mkdir -p "$target_dir" 2>/dev/null && [ -w "$target_dir" ]; then' \
+    '      sync_ported_bundle "$PORTED_DIR" "$target_dir"' \
+    '    fi' \
+    '  fi' \
+    '}' \
+    '' \
+    'persist_all_caches() {' \
+    '  persist_ported_cache_dir "$CACHE_DIR"' \
+    '  if [ "$DATA_CACHE_DIR" != "$CACHE_DIR" ]; then' \
+    '    persist_ported_cache_dir "$DATA_CACHE_DIR"' \
+    '  fi' \
+    '}' \
+    '' \
+    'hydrate_from_cache_dir() {' \
+    '  candidate_dir="$1"' \
+    '  if [ -z "$candidate_dir" ] || [ ! -d "$candidate_dir" ] || [ ! -w "$PORTED_DIR" ]; then' \
+    '    return 1' \
+    '  fi' \
+    '  if [ -f "$candidate_dir/host-main.cjs" ] && { [ ! -s "$candidate_dir/e4c9fc7-core.cjs" ] || [ "$candidate_dir/host-main.cjs" -nt "$candidate_dir/e4c9fc7-core.cjs" ]; }; then' \
+    '    E4C9FC7_SOURCE_DIR="$candidate_dir" node /app/tools/extract-e4c9fc7.mjs || exit $?' \
+    '    persist_all_caches' \
+    '    return 0' \
+    '  elif [ -s "$candidate_dir/e4c9fc7-core.cjs" ]; then' \
+    '    sync_ported_bundle "$candidate_dir" "$PORTED_DIR" || exit $?' \
+    '    return 0' \
+    '  fi' \
+    '  return 1' \
+    '}' \
+    '' \
     'if [ -n "${E4C9FC7_SOURCE_DIR:-}" ] && [ -f "${E4C9FC7_SOURCE_DIR}/host-main.cjs" ]; then' \
     '  if [ -w "$PORTED_DIR" ]; then' \
     '    node /app/tools/extract-e4c9fc7.mjs' \
-    '    if [ -d "$CACHE_DIR" ] && [ -w "$CACHE_DIR" ]; then' \
-    '      sync_ported_bundle "$PORTED_DIR" "$CACHE_DIR"' \
-    '    fi' \
+    '    persist_all_caches' \
     '  fi' \
     'elif [ ! -s "$CORE_FILE" ]; then' \
-    '  if [ -f "$CACHE_DIR/host-main.cjs" ] && [ -w "$PORTED_DIR" ]; then' \
-    '    E4C9FC7_SOURCE_DIR="$CACHE_DIR" node /app/tools/extract-e4c9fc7.mjs' \
-    '  elif [ -s "$CACHE_DIR/e4c9fc7-core.cjs" ] && [ -w "$PORTED_DIR" ]; then' \
-    '    sync_ported_bundle "$CACHE_DIR" "$PORTED_DIR"' \
+    '  if ! hydrate_from_cache_dir "$CACHE_DIR"; then' \
+    '    if [ "$DATA_CACHE_DIR" != "$CACHE_DIR" ]; then' \
+    '      hydrate_from_cache_dir "$DATA_CACHE_DIR" || true' \
+    '    fi' \
     '  fi' \
     'fi' \
     '' \
@@ -98,9 +153,10 @@ RUN test ! -e /app/src/ported/e4c9fc7-core.cjs \
     '' \
     'if [ "$requires_core" -eq 1 ] && [ ! -s "$CORE_FILE" ]; then' \
     '  echo "[OpenGrokBotService] ERROR: Missing extracted runtime core ($CORE_FILE)." >&2' \
-    '  echo "[OpenGrokBotService] Supply either:" >&2' \
-    '  echo "  1) Read-only sand-host source (-e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host) or pre-populated /app/ported-cache volume; or" >&2' \
-    '  echo "  2) Read-only host-extracted ported directory (-v /path/to/src/ported:/app/src/ported:ro)." >&2' \
+    '  echo "[OpenGrokBotService] Supply one of:" >&2' \
+    '  echo "  1) Single /data volume with pre-populated ${DATA_CACHE_DIR}/e4c9fc7-core.cjs (or host-main.cjs), e.g. Fly.io;" >&2' \
+    '  echo "  2) Read-only sand-host source (-e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host) or pre-populated ${CACHE_DIR} volume; or" >&2' \
+    '  echo "  3) Read-only host-extracted ported directory (-v /path/to/src/ported:/app/src/ported:ro)." >&2' \
     '  exit 1' \
     'fi' \
     '' \

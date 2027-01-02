@@ -860,4 +860,82 @@ describe("v0.5.1 Official Grok Bot 1.17.0 1:1 Ground-Truth Parity Suite", () => 
       height: 1200,
     });
   });
+
+  it("6. auto-provisions starred default Main Bot (tbs0 + tbs1) on PKCE /auth/poll and first ListGrokBotAgents hydration without requiring client EnsureGrokBotDefaultMainAgent", async () => {
+    assert.ok(service);
+    const baseUrl = service.listenUrl;
+
+    // 6A. Fresh tenant C (no prior EnsureGrokBotDefaultMainAgent call, matching SAND_ISOLATED_DEPLOYMENT=1 desktop startup)
+    const tenantCToken = mintTenantJwt(service.config.jwtSecret, 303);
+    const firstListC = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotAgents",
+      {},
+      tenantCToken,
+    );
+    assert.equal(firstListC.status, 200);
+    assert.equal((firstListC.data.agents ?? []).length, 1);
+    const mainC = String(firstListC.data.agents[0].id ?? firstListC.data.agents[0].agentId);
+    assert.equal(firstListC.data.agents[0].name, "Grok Bot");
+
+    const rtC = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings",
+      {},
+      tenantCToken,
+    );
+    assert.equal(rtC.status, 200);
+    assert.equal(rtC.data.settings?.mainAgentId, mainC);
+    assert.deepEqual(rtC.data.settings?.pinnedAgents?.agentIds, [mainC]);
+
+    const entriesC = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotTranscriptEntries",
+      { agentId: mainC, limit: 10 },
+      tenantCToken,
+    );
+    assert.equal(entriesC.status, 200);
+    const decodedC = decodeTranscriptEntryBodies(entriesC.data.entries ?? []);
+    assert.equal(decodedC.length, 2);
+    assert.equal(decodedC[0]!.entryId, "tbs0");
+    assert.equal(decodedC[1]!.entryId, "tbs1");
+
+    // Deleting the auto-seeded Main Bot must NOT spuriously resurrect it on subsequent ListGrokBotAgents calls
+    const delC = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/DeleteGrokBotAgent",
+      { id: mainC },
+      tenantCToken,
+    );
+    assert.equal(delC.status, 200);
+    const secondListC = await callConnectJson(
+      baseUrl,
+      "aiserver.v1.GrokBotService/ListGrokBotAgents",
+      {},
+      tenantCToken,
+    );
+    assert.equal(secondListC.status, 200);
+    assert.equal((secondListC.data.agents ?? []).length, 0);
+
+    // 6B. Interactive PKCE /loginDeepControl -> /auth/poll bootstrap hook
+    const verifier = crypto.randomBytes(32).toString("base64url");
+    const challenge = crypto.createHash("sha256").update(verifier, "utf8").digest("base64url");
+    const uuid = crypto.randomUUID();
+    const loginGet = await fetch(
+      `${baseUrl}/loginDeepControl?uuid=${encodeURIComponent(uuid)}&challenge=${encodeURIComponent(challenge)}`,
+    );
+    assert.equal(loginGet.status, 200);
+    const approveRes = await fetch(`${baseUrl}/loginDeepControl`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({ uuid, challenge, password: ADMIN_PASSWORD, action: "approve" }),
+    });
+    assert.equal(approveRes.status, 200);
+    const pollRes = await fetch(
+      `${baseUrl}/auth/poll?uuid=${encodeURIComponent(uuid)}&verifier=${encodeURIComponent(verifier)}`,
+    );
+    assert.equal(pollRes.status, 200);
+    const pollJson = (await pollRes.json()) as { accessToken?: string };
+    assert.ok(typeof pollJson.accessToken === "string" && pollJson.accessToken.length > 0);
+  });
 });

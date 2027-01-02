@@ -233,6 +233,13 @@ export class PkceAuthController {
   private readonly es256PublicKey: crypto.KeyObject;
   private readonly es256PublicJwk: PublicEcJwk;
   private closed = false;
+  private onInteractiveSessionIssued?: (principal: AuthenticatedPrincipal) => Promise<void> | void;
+
+  public setOnInteractiveSessionIssued(
+    handler: ((principal: AuthenticatedPrincipal) => Promise<void> | void) | undefined,
+  ): void {
+    this.onInteractiveSessionIssued = handler;
+  }
 
   public constructor(config: OpenGrokBotConfig, options: PkceAuthControllerOptions = {}) {
     this.config = config;
@@ -627,7 +634,7 @@ export class PkceAuthController {
     }
 
     if (method === "GET" && pathname === "/auth/poll") {
-      this.handleGetAuthPoll(parsedUrl, res);
+      await this.handleGetAuthPoll(parsedUrl, res);
       return true;
     }
 
@@ -902,7 +909,7 @@ export class PkceAuthController {
     }
   }
 
-  private handleGetAuthPoll(parsedUrl: URL, res: ServerResponse): void {
+  private async handleGetAuthPoll(parsedUrl: URL, res: ServerResponse): Promise<void> {
     const uuid = parsedUrl.searchParams.get("uuid")?.trim() ?? "";
     const verifier = parsedUrl.searchParams.get("verifier")?.trim() ?? "";
 
@@ -912,7 +919,8 @@ export class PkceAuthController {
     }
 
     const nowMs = this.now();
-    const outcome = this.runInTransaction((): { status: number; body: unknown } => {
+    const outcome = this.runInTransaction(
+      (): { status: number; body: unknown; issuedPrincipal?: AuthenticatedPrincipal } => {
       const row = this.db
         .prepare(
           `SELECT uuid, challenge, status, user_id, created_at_ms, expires_at_ms
@@ -961,6 +969,15 @@ export class PkceAuthController {
 
       const owner = this.getDefaultOwnerProfile();
       const userId = row.user_id ?? owner.userId;
+      const userRow = this.db
+        .prepare(`SELECT user_id, auth_id, email FROM users WHERE user_id = ?`)
+        .get(userId) as { user_id: number; auth_id: string; email: string } | undefined;
+      const issuedPrincipal: AuthenticatedPrincipal = {
+        userId,
+        authId: userRow?.auth_id ?? owner.authId,
+        email: userRow?.email ?? owner.email,
+        sub: userRow?.auth_id ?? owner.authId,
+      };
       const familyId = crypto.randomUUID();
       const mode: "A" | "B" = this.config.oidcJwksMode ? "B" : "A";
       const minted = this.issueInitialSessionTokens(userId, familyId, mode);
@@ -968,6 +985,7 @@ export class PkceAuthController {
       if (mode === "B") {
         return {
           status: 200,
+          issuedPrincipal,
           body: {
             xaiAccessToken: minted.accessToken,
             xaiRefreshToken: minted.refreshToken,
@@ -979,13 +997,22 @@ export class PkceAuthController {
 
       return {
         status: 200,
+        issuedPrincipal,
         body: {
           accessToken: minted.accessToken,
           refreshToken: minted.refreshToken,
-          authId: owner.authId,
+          authId: issuedPrincipal.authId,
         },
       };
     });
+
+    if (outcome.status === 200 && outcome.issuedPrincipal && this.onInteractiveSessionIssued) {
+      try {
+        await this.onInteractiveSessionIssued(outcome.issuedPrincipal);
+      } catch (err) {
+        console.error("[OpenGrokBotService] Interactive session bootstrap hook failed:", err);
+      }
+    }
 
     sendJson(res, outcome.status, outcome.body);
   }

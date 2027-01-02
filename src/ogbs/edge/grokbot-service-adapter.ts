@@ -443,6 +443,7 @@ export interface PersistedMcpSettings {
 export interface PersistedPerUserRuntimeSettings {
   pinnedAgentIds: string[];
   autoPinnedMainAgentId?: string;
+  initialDefaultMainSeeded?: boolean;
   xChatPinnedAgentIds: string[];
   sidebarSectionsJson: unknown[];
   hasSeenOnboarding: boolean;
@@ -746,6 +747,18 @@ export class GrokBotServiceAdapter {
     this.deps.watchHub.setAgentAccessAuthorizer((userId: number, agentId: string) =>
       this.canUserAccessAgent(userId, agentId),
     );
+
+    // 5. Auto-provision initial default Main Bot (`tbs0` + `tbs1` 5-option widget + star pin)
+    //    when an interactive PKCE desktop login completes (`/auth/poll` 200), matching 1:1 official
+    //    Grok Bot 1.17.0 isolated-deployment post-login home screen expectations.
+    this.deps.auth.setOnInteractiveSessionIssued?.(async (principal) => {
+      if (this.adapterClosed) {
+        return;
+      }
+      if (!this.getUserRuntimeSettings(principal.userId).initialDefaultMainSeeded) {
+        await this.ensureDefaultMainAgentForPrincipal(principal);
+      }
+    });
   }
 
   private installAcpStreamingBridge(): void {
@@ -1115,6 +1128,12 @@ export class GrokBotServiceAdapter {
     const now = Date.now();
     return {
       pinnedAgentIds: Array.isArray(raw?.pinnedAgentIds) ? raw.pinnedAgentIds.map(String) : [],
+      ...(typeof raw?.autoPinnedMainAgentId === "string" && raw.autoPinnedMainAgentId.length > 0
+        ? { autoPinnedMainAgentId: raw.autoPinnedMainAgentId }
+        : {}),
+      ...(typeof raw?.initialDefaultMainSeeded === "boolean"
+        ? { initialDefaultMainSeeded: raw.initialDefaultMainSeeded }
+        : {}),
       xChatPinnedAgentIds: Array.isArray(raw?.xChatPinnedAgentIds)
         ? raw.xChatPinnedAgentIds.map(String)
         : [],
@@ -3375,138 +3394,7 @@ export class GrokBotServiceAdapter {
     });
 
     registerUnary("aiserver.v1.GrokBotService", "EnsureGrokBotDefaultMainAgent", async (_req, principal) => {
-      return await this.withAgentCreateLock([`__ensure_main_user__:${principal.userId}`], async () => {
-        const existing = await this.listRawHostAgents();
-        const ownedNonRooms = existing.filter(
-          (a) =>
-            !isRoomRawHostAgent(a) &&
-            this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
-        );
-        const currentMainId = this.getMainAgentIdForUser(principal.userId);
-        if (
-          currentMainId &&
-          ownedNonRooms.some((a) => String(a?.id ?? a?.agentId ?? "") === currentMainId)
-        ) {
-          this.ensurePrincipalWorkerForAgent(currentMainId, principal);
-          return {
-            agentId: currentMainId,
-            outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
-          };
-        }
-        if (ownedNonRooms.length > 0) {
-          const firstId = String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId);
-          this.ensurePrincipalWorkerForAgent(firstId, principal);
-          this.setMainAgentIdForUser(principal.userId, firstId);
-          this.saveState();
-          return {
-            agentId: firstId,
-            outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
-          };
-        }
-
-        this.ensurePrincipalWorkerForAgent(undefined, principal);
-
-        const tm = this.deps.host.sandHost.transcript as any;
-        const createAgentFn =
-          typeof tm?.createBackgroundAgent === "function"
-            ? tm.createBackgroundAgent.bind(tm)
-            : this.deps.host.sandHost.transcript.createAgent.bind(this.deps.host.sandHost.transcript);
-        const created = await createAgentFn(
-          {
-            name: "Grok Bot",
-            description: "Primary self-hosted temporal assistant",
-          },
-          "user",
-          {
-            harness: "temporal",
-            isIntroductionSuppressed: true,
-            isKickstartRequested: false,
-          },
-        );
-        const newId = String(created.agent.id);
-        this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
-        this.setMainAgentIdForUser(principal.userId, newId);
-        this.mutateUserRuntimeSettings(principal.userId, (s) => {
-          if (s.pinnedAgentIds.length === 0) {
-            s.pinnedAgentIds = [newId];
-            s.autoPinnedMainAgentId = newId;
-            s.updatedAtMs = Date.now();
-          } else if (!s.pinnedAgentIds.includes(newId)) {
-            s.pinnedAgentIds = [...s.pinnedAgentIds, newId];
-            s.updatedAtMs = Date.now();
-          }
-        });
-        this.saveState();
-
-        const seedRequestId = crypto.randomUUID();
-        const seedTs0 = Date.now();
-        await this.appendSeedEntryToHostAndLedger(newId, {
-          kind: "send-message",
-          id: "tbs0",
-          message: {
-            type: "text",
-            content:
-              "Hi! I'm Grok Bot. Glad to be on your team! Let's figure out how I can be most useful to you.",
-          },
-          timestampMs: seedTs0,
-          requestId: seedRequestId,
-          seq: 1,
-        });
-        await this.formsWidgetsCardTools.emitWidgetCard({
-          agentId: newId,
-          entryId: "tbs1",
-          requestId: seedRequestId,
-          timestampMs: seedTs0 + 1,
-          widget: {
-            prompt: "What would you like me to help with most?",
-            options: [
-              {
-                label: "Email and messages",
-                value: "Help me stay on top of my email and messages",
-              },
-              {
-                label: "Calendar and scheduling",
-                value: "Help me manage my calendar and scheduling",
-              },
-              {
-                label: "Research and writing",
-                value: "Help me with research and writing",
-              },
-              {
-                label: "Shopping, travel and errands",
-                value: "Help me with shopping, travel and errands",
-              },
-              {
-                label: "Keeping up with X",
-                value: "Help me keep up with X: news, accounts and posts",
-              },
-            ],
-            allowCustom: true,
-          },
-        });
-        this.syncAgentPreviewClientState(newId, principal.userId);
-
-        const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
-        const nowChanged = Date.now();
-        await this.deps.watchHub.publishRosterChanged({
-          kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
-          agentId: newId,
-          changedAtMs: nowChanged,
-          agent: protoAgent,
-          ownerUserId: principal.userId,
-        });
-        await this.deps.watchHub.publishRosterChanged({
-          kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
-          agentId: newId,
-          changedAtMs: nowChanged,
-          ownerUserId: principal.userId,
-        });
-
-        return {
-          agentId: newId,
-          outcome: ENSURE_MAIN_OUTCOME_CREATED,
-        };
-      });
+      return await this.ensureDefaultMainAgentForPrincipal(principal);
     });
 
     registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserMcpSettings", (_req, principal) => {
@@ -3555,6 +3443,9 @@ export class GrokBotServiceAdapter {
     // 4. GrokBotService — Roster (Temporal Agents & Multi-Bot Rooms CRUD)
     // -------------------------------------------------------------------------
     registerUnary("aiserver.v1.GrokBotService", "ListGrokBotAgents", async (_req, principal) => {
+      if (!this.getUserRuntimeSettings(principal.userId).initialDefaultMainSeeded) {
+        await this.ensureDefaultMainAgentForPrincipal(principal);
+      }
       this.ensurePrincipalWorkerForAgent(undefined, principal);
       const all = await this.listRawHostAgents();
       const visible = all.filter((raw) =>
@@ -6375,8 +6266,156 @@ export class GrokBotServiceAdapter {
     return dispatcherObj;
   }
 
+  public async ensureDefaultMainAgentForPrincipal(
+    principal: AuthenticatedPrincipal,
+  ): Promise<{ agentId: string; outcome: number }> {
+    return await this.withAgentCreateLock([`__ensure_main_user__:${principal.userId}`], async () => {
+      const existing = await this.listRawHostAgents();
+      const ownedNonRooms = existing.filter(
+        (a) =>
+          !isRoomRawHostAgent(a) &&
+          this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
+      );
+      const currentMainId = this.getMainAgentIdForUser(principal.userId);
+      if (
+        currentMainId &&
+        ownedNonRooms.some((a) => String(a?.id ?? a?.agentId ?? "") === currentMainId)
+      ) {
+        this.ensurePrincipalWorkerForAgent(currentMainId, principal);
+        if (!this.getUserRuntimeSettings(principal.userId).initialDefaultMainSeeded) {
+          this.mutateUserRuntimeSettings(principal.userId, (s) => {
+            s.initialDefaultMainSeeded = true;
+          });
+          this.saveState();
+        }
+        return {
+          agentId: currentMainId,
+          outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
+        };
+      }
+      if (ownedNonRooms.length > 0) {
+        const firstId = String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId);
+        this.ensurePrincipalWorkerForAgent(firstId, principal);
+        this.setMainAgentIdForUser(principal.userId, firstId);
+        this.mutateUserRuntimeSettings(principal.userId, (s) => {
+          s.initialDefaultMainSeeded = true;
+        });
+        this.saveState();
+        return {
+          agentId: firstId,
+          outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
+        };
+      }
+
+      this.ensurePrincipalWorkerForAgent(undefined, principal);
+
+      const tm = this.deps.host.sandHost.transcript as any;
+      const createAgentFn =
+        typeof tm?.createBackgroundAgent === "function"
+          ? tm.createBackgroundAgent.bind(tm)
+          : this.deps.host.sandHost.transcript.createAgent.bind(this.deps.host.sandHost.transcript);
+      const created = await createAgentFn(
+        {
+          name: "Grok Bot",
+          description: "Primary self-hosted temporal assistant",
+        },
+        "user",
+        {
+          harness: "temporal",
+          isIntroductionSuppressed: true,
+          isKickstartRequested: false,
+        },
+      );
+      const newId = String(created.agent.id);
+      this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
+      this.setMainAgentIdForUser(principal.userId, newId);
+      this.mutateUserRuntimeSettings(principal.userId, (s) => {
+        s.initialDefaultMainSeeded = true;
+        if (s.pinnedAgentIds.length === 0) {
+          s.pinnedAgentIds = [newId];
+          s.autoPinnedMainAgentId = newId;
+          s.updatedAtMs = Date.now();
+        } else if (!s.pinnedAgentIds.includes(newId)) {
+          s.pinnedAgentIds = [...s.pinnedAgentIds, newId];
+          s.updatedAtMs = Date.now();
+        }
+      });
+      this.saveState();
+
+      const seedRequestId = crypto.randomUUID();
+      const seedTs0 = Date.now();
+      await this.appendSeedEntryToHostAndLedger(newId, {
+        kind: "send-message",
+        id: "tbs0",
+        message: {
+          type: "text",
+          content:
+            "Hi! I'm Grok Bot. Glad to be on your team! Let's figure out how I can be most useful to you.",
+        },
+        timestampMs: seedTs0,
+        requestId: seedRequestId,
+        seq: 1,
+      });
+      await this.formsWidgetsCardTools.emitWidgetCard({
+        agentId: newId,
+        entryId: "tbs1",
+        requestId: seedRequestId,
+        timestampMs: seedTs0 + 1,
+        widget: {
+          prompt: "What would you like me to help with most?",
+          options: [
+            {
+              label: "Email and messages",
+              value: "Help me stay on top of my email and messages",
+            },
+            {
+              label: "Calendar and scheduling",
+              value: "Help me manage my calendar and scheduling",
+            },
+            {
+              label: "Research and writing",
+              value: "Help me with research and writing",
+            },
+            {
+              label: "Shopping, travel and errands",
+              value: "Help me with shopping, travel and errands",
+            },
+            {
+              label: "Keeping up with X",
+              value: "Help me keep up with X: news, accounts and posts",
+            },
+          ],
+          allowCustom: true,
+        },
+      });
+      this.syncAgentPreviewClientState(newId, principal.userId);
+
+      const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
+      const nowChanged = Date.now();
+      await this.deps.watchHub.publishRosterChanged({
+        kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
+        agentId: newId,
+        changedAtMs: nowChanged,
+        agent: protoAgent,
+        ownerUserId: principal.userId,
+      });
+      await this.deps.watchHub.publishRosterChanged({
+        kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
+        agentId: newId,
+        changedAtMs: nowChanged,
+        ownerUserId: principal.userId,
+      });
+
+      return {
+        agentId: newId,
+        outcome: ENSURE_MAIN_OUTCOME_CREATED,
+      };
+    });
+  }
+
   public async close(): Promise<void> {
     this.adapterClosed = true;
+    this.deps.auth.setOnInteractiveSessionIssued?.(undefined);
     for (const wake of [...this.pendingKickstartWakeResolvers]) {
       try {
         wake();

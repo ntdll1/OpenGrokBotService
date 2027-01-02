@@ -15,6 +15,10 @@
 #        private `ogbs-sand-backend` network.
 #      - Shares ZERO disk volumes with `opengrokbot-service`; all shell, file, X11, Playwright, and
 #        attachment transfers flow over authenticated ConnectRPC (:1337 / :1339) and HTTP/WS (:6080 / :6081).
+#   3. `skills-xterm` (Independent Web Terminal for Live Managed-Skills Editing):
+#      - Runs official `tsl0922/ttyd:1.7.8-alpine` protected by HTTP Basic Auth (`admin:<ADMIN_LOGIN_PASSWORD>`).
+#      - Shares ONLY the host-remapped `./config/managed-skills` and `./config/prompt-overrides.json`
+#        bind mounts read-write (while `opengrokbot-service` keeps them `:ro` with zero code changes).
 
 services:
   opengrokbot-service:
@@ -109,6 +113,29 @@ services:
       SAND_GATEWAY_TOKEN: "${SAND_GATEWAY_TOKEN:-change-me-gateway-token}"
     networks:
       - ogbs-sand-backend
+
+  skills-xterm:
+    image: tsl0922/ttyd:1.7.8-alpine
+    restart: unless-stopped
+    ports:
+      - "${OGBS_XTERM_BIND:-127.0.0.1}:${OGBS_XTERM_PORT:-7681}:7681"
+    environment:
+      ADMIN_LOGIN_PASSWORD: "${ADMIN_LOGIN_PASSWORD:-change-me-admin-password}"
+      HOME: "/tmp"
+      TERM: "xterm-256color"
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        apk add --no-cache bash vim nano su-exec >/dev/null
+        mkdir -p /etc/vim && grep -q 'backupcopy=yes' /etc/vim/vimrc 2>/dev/null || printf 'set backupcopy=yes\n' >> /etc/vim/vimrc
+        umask 022
+        exec su-exec "$$(stat -c '%u:%g' /workspace/managed-skills 2>/dev/null || echo 0:0)" ttyd -p 7681 -W -c "admin:$${ADMIN_LOGIN_PASSWORD}" -w /workspace/managed-skills bash
+    volumes:
+      - ./config/managed-skills:/workspace/managed-skills
+      - ./config/prompt-overrides.json:/workspace/prompt-overrides.json
+    networks:
+      - ogbs-edge
 
 networks:
   ogbs-edge:

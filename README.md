@@ -54,6 +54,16 @@ On startup, `/usr/local/bin/ogbs-entrypoint.sh` resolves `/app/src/ported/e4c9fc
    ```
    - **Mode 2 (Default in `docker-compose.example.yml`):** Mounts host-extracted `./src/ported:/app/src/ported:ro` read-only, along with `./config/managed-skills:/app/config/managed-skills:ro` (all 19 official `SKILL.md` files, 100% unmodified out of the box) and `./config/prompt-overrides.json:/app/config/prompt-overrides.json:ro` (default no-op overrides). Editing any mounted `SKILL.md` or `prompt-overrides.json` on the host takes effect live on the next `Read` / `/v1/chat/completions` turn without restarting the container or triggering `:ro` `EBUSY` writes.
    - **Mode 1 (Automatic Startup Extraction / Single-Volume Cache):** Instead of mounting `./src/ported`, either pre-seed `/data/ported-cache` inside `ogbs-data`, or mount an official `sand-host` directory read-only (`-v /path/to/sand-host:/opt/sand/sand-host:ro -e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`).
+   - **Web Terminal for Live Skill Editing (`skills-xterm`):** Starts an independent `tsl0922/ttyd:1.7.8-alpine` container at `http://127.0.0.1:7681` (`OGBS_XTERM_BIND` / `OGBS_XTERM_PORT`) with HTTP Basic Auth (`admin` / `ADMIN_LOGIN_PASSWORD`), auto-installed `bash` / `vim` / `nano`, and read-write shared mounts onto `./config/managed-skills` (`<id>/SKILL.md`) and `./config/prompt-overrides.json`. To launch it standalone via `docker run`:
+     ```bash
+     docker run -d --name ogbs-skills-xterm \
+       -p 127.0.0.1:7681:7681 \
+       -e ADMIN_LOGIN_PASSWORD="<your-admin-password>" \
+       -e HOME=/tmp -e TERM=xterm-256color \
+       -v "$(pwd)/config/managed-skills:/workspace/managed-skills" \
+       -v "$(pwd)/config/prompt-overrides.json:/workspace/prompt-overrides.json" \
+       tsl0922/ttyd:1.7.8-alpine /bin/sh -ec 'apk add --no-cache bash vim nano su-exec >/dev/null && mkdir -p /etc/vim && printf "set backupcopy=yes\n" >> /etc/vim/vimrc && umask 022 && exec su-exec "$(stat -c %u:%g /workspace/managed-skills)" ttyd -p 7681 -W -c "admin:${ADMIN_LOGIN_PASSWORD}" -w /workspace/managed-skills bash'
+     ```
 
 3. Verify control-plane health:
    ```bash

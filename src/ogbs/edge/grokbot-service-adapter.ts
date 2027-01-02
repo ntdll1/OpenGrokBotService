@@ -64,6 +64,7 @@ import {
   GroupRoomsController,
   isRoomRawHostAgent,
 } from "./group-rooms-controller.ts";
+import { buildStatsigBootstrapResponse } from "./statsig-bootstrap-data.ts";
 import {
   registerAiAudioController,
   type AiAudioController,
@@ -213,6 +214,7 @@ function isValidSandAgentId(id: string): boolean {
     !id.includes("/") &&
     !id.includes("\\") &&
     !id.includes("\0") &&
+    !id.includes("..") &&
     id !== "." &&
     id !== ".."
   );
@@ -2709,40 +2711,8 @@ export class GrokBotServiceAdapter {
     }
   }
 
-  private buildStatsigBootstrapJson(): string {
-    return JSON.stringify({
-      has_updates: true,
-      time: Date.now(),
-      hash_used: "none",
-      feature_gates: {
-        sand_grok_main_agent: {
-          name: "sand_grok_main_agent",
-          value: true,
-          rule_id: "default",
-          secondary_exposures: [],
-        },
-        sand_transcript_server_tail: {
-          name: "sand_transcript_server_tail",
-          value: true,
-          rule_id: "default",
-          secondary_exposures: [],
-        },
-        sand_user_form: {
-          name: "sand_user_form",
-          value: true,
-          rule_id: "default",
-          secondary_exposures: [],
-        },
-        sand_widget_v0: {
-          name: "sand_widget_v0",
-          value: true,
-          rule_id: "default",
-          secondary_exposures: [],
-        },
-      },
-      dynamic_configs: {},
-      layer_configs: {},
-    });
+  private buildStatsigBootstrapJson(userId: number | string = 1): string {
+    return buildStatsigBootstrapResponse({ userId }).config;
   }
 
   private buildRuntimeSettingsMessage(principal?: AuthenticatedPrincipal): Record<string, unknown> {
@@ -3103,14 +3073,10 @@ export class GrokBotServiceAdapter {
     registerUnary(
       "aiserver.v1.AnalyticsService",
       "BootstrapStatsig",
-      () => {
-        const configJson = this.buildStatsigBootstrapJson();
-        const hash = crypto.createHash("sha256").update(configJson).digest("hex").slice(0, 16);
-        return {
-          config: configJson,
-          notModified: false,
-          responseHash: hash,
-        };
+      (_req, principal) => {
+        return buildStatsigBootstrapResponse({
+          userId: principal?.userId ?? 1,
+        });
       },
       { allowUnauthenticated: true },
     );
@@ -3497,11 +3463,7 @@ export class GrokBotServiceAdapter {
       if (requestedAgentId !== undefined && !isValidSandAgentId(requestedAgentId)) {
         throw ConnectRpcError.invalidArgument(`Invalid agentId: "${requestedAgentId}"`);
       }
-      if (
-        requestedAgentId === undefined &&
-        requestedLegacyAgentId !== undefined &&
-        !isValidSandAgentId(requestedLegacyAgentId)
-      ) {
+      if (requestedLegacyAgentId !== undefined && !isValidSandAgentId(requestedLegacyAgentId)) {
         throw ConnectRpcError.invalidArgument(`Invalid legacyAgentId: "${requestedLegacyAgentId}"`);
       }
 
@@ -3528,36 +3490,56 @@ export class GrokBotServiceAdapter {
               `Agent "${requestedAgentId}" is bound to another user`,
             );
           }
-          if (this.rawAgentExistsInHost(requestedAgentId)) {
-            if (!this.canUserAccessAgent(principal.userId, requestedAgentId)) {
+          const resolvedExistingId = this.rawAgentExistsInHost(requestedAgentId)
+            ? requestedAgentId
+            : reverseMapped !== undefined && this.rawAgentExistsInHost(reverseMapped)
+              ? reverseMapped
+              : undefined;
+          if (resolvedExistingId !== undefined) {
+            if (!this.canUserAccessAgent(principal.userId, resolvedExistingId)) {
               throw ConnectRpcError.permissionDenied(
                 `Agent "${requestedAgentId}" is bound to another user`,
               );
             }
             if (requestedLegacyAgentId !== undefined) {
-              const existingForLegacy = this.agentIdByLegacyAgentId.get(requestedLegacyAgentId);
-              if (
-                existingForLegacy !== undefined &&
-                existingForLegacy !== requestedAgentId &&
-                !this.canUserAccessAgent(principal.userId, existingForLegacy)
-              ) {
-                throw ConnectRpcError.permissionDenied(
-                  `legacyAgentId "${requestedLegacyAgentId}" is bound to another user`,
+              const existingForLegacy =
+                this.agentIdByLegacyAgentId.get(requestedLegacyAgentId) ??
+                (this.getBoundOwnerForAgent(requestedLegacyAgentId) !== undefined ||
+                this.rawAgentExistsInHost(requestedLegacyAgentId)
+                  ? requestedLegacyAgentId
+                  : undefined);
+              if (existingForLegacy !== undefined && existingForLegacy !== resolvedExistingId) {
+                if (!this.canUserAccessAgent(principal.userId, existingForLegacy)) {
+                  throw ConnectRpcError.permissionDenied(
+                    `legacyAgentId "${requestedLegacyAgentId}" is bound to another user`,
+                  );
+                }
+                throw new ConnectRpcError(
+                  `legacyAgentId "${requestedLegacyAgentId}" is already bound to agent "${existingForLegacy}"`,
+                  ConnectCode.AlreadyExists,
                 );
               }
-              if (!this.legacyAgentIdByAgentId.has(requestedAgentId) && existingForLegacy === undefined) {
-                this.recordAgentLegacyId(requestedAgentId, requestedLegacyAgentId);
+              if (
+                !this.legacyAgentIdByAgentId.has(resolvedExistingId) &&
+                existingForLegacy === undefined
+              ) {
+                this.recordAgentLegacyId(resolvedExistingId, requestedLegacyAgentId);
               }
             }
-            this.ensurePrincipalWorkerForAgent(requestedAgentId, principal);
-            const existingProto = await this.getMappedAgentOrThrow(requestedAgentId, principal);
+            this.ensurePrincipalWorkerForAgent(resolvedExistingId, principal);
+            const existingProto = await this.getMappedAgentOrThrow(resolvedExistingId, principal);
             if (shouldKickstart) {
-              this.scheduleKickstartGreetingIfNeeded(requestedAgentId, principal);
+              this.scheduleKickstartGreetingIfNeeded(resolvedExistingId, principal);
             }
             return {
               agent: existingProto,
               harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
             };
+          } else if (reverseMapped !== undefined && reverseMapped !== requestedAgentId) {
+            throw new ConnectRpcError(
+              `Agent ID "${requestedAgentId}" conflicts with existing legacyAgentId mapping`,
+              ConnectCode.AlreadyExists,
+            );
           }
         }
 
@@ -3879,6 +3861,18 @@ export class GrokBotServiceAdapter {
           if (boundOwner !== undefined && boundOwner !== callerUserId) {
             throw ConnectRpcError.permissionDenied(
               `Room "${requestedRoomId}" is bound to another user`,
+            );
+          }
+          const reverseMapped = this.agentIdByLegacyAgentId.get(requestedRoomId);
+          if (reverseMapped !== undefined) {
+            if (!this.canUserAccessAgent(principal.userId, reverseMapped)) {
+              throw ConnectRpcError.permissionDenied(
+                `Room "${requestedRoomId}" is bound to another user`,
+              );
+            }
+            throw new ConnectRpcError(
+              `Agent ID "${requestedRoomId}" is already used by a non-room agent`,
+              ConnectCode.AlreadyExists,
             );
           }
           if (this.rawAgentExistsInHost(requestedRoomId)) {

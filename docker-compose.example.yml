@@ -2,15 +2,19 @@
 #
 # Architecture:
 #   1. `opengrokbot-service` (Control Plane):
-#      - Exposes northbound port 8443 (PKCE/OIDC auth, ConnectRPC, WatchGrokBotTranscripts, /box-vnc/* proxy).
-#      - Persists SQLite ledgers, auth DB, and attachments exclusively in its own `ogbs-data` volume.
+#      - Exposes northbound port 8443 (PKCE/OIDC auth, ConnectRPC, WatchGrokBotTranscripts,
+#        in-process /box-gateway/* control plane, and /box-vnc/* + /box-fork-vnc/* proxies).
+#      - Persists SQLite ledgers, auth DB, attachments, and optional `/data/ported-cache` bundle
+#        exclusively in its own `ogbs-data` volume.
 #      - Connects to `OPENAI_*` (/chat/completions SSE) or spawns `ACP_*` CLI subprocesses (optional bwrap).
 #   2. `sand-worker` (Official Unmodified Execution Sandbox):
-#      - Runs `public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest`.
+#      - Runs `public.ecr.aws/k0i0n2g5/cursorenvironments/universal:sand-box-latest` with
+#        `SAND_SUPERVISOR_ENABLED=0` (OpenGrokBotService v0.5.1+ serves `/box-gateway/*` authoritatively
+#        in-process, so `sand-worker` must NOT start a second in-container `:1340` `sand-host`).
 #      - Publishes ZERO host ports; exposes 1337, 1339, 1340, 6080, 6081 strictly on the internal
 #        private `ogbs-sand-backend` network.
 #      - Shares ZERO disk volumes with `opengrokbot-service`; all shell, file, X11, Playwright, and
-#        attachment transfers flow over authenticated ConnectRPC (:1337 / :1339) and HTTP/WS (:1340 / :6080 / :6081).
+#        attachment transfers flow over authenticated ConnectRPC (:1337 / :1339) and HTTP/WS (:6080 / :6081).
 
 services:
   opengrokbot-service:
@@ -58,12 +62,16 @@ services:
       SANDBOX_EXEC_PEER_TOKEN: "${SAND_EXEC_PEER_TOKEN:-change-me-peer-token}"
       SANDBOX_GATEWAY_TOKEN: "${SAND_GATEWAY_TOKEN:-change-me-gateway-token}"
     volumes:
-      # Dedicated control-plane durable storage (NEVER shared with sand-worker)
+      # Dedicated control-plane durable storage (NEVER shared with sand-worker).
+      # Single-volume cloud tip (e.g. Fly.io): `ogbs-entrypoint.sh` automatically checks
+      # `/data/ported-cache/e4c9fc7-core.cjs` (or `host-main.cjs`), so a single `/data` volume
+      # can hold both control-plane SQLite DBs and the extracted runtime core without a second volume.
       - ogbs-data:/data
       # Mode 2 (default): mount pre-extracted `src/ported` read-only from host (`npm run extract:core`)
       - ./src/ported:/app/src/ported:ro
-      # Mode 1 (alternative): remove `./src/ported:/app/src/ported:ro` above and mount a read-only
-      # official `sand-host` directory (`E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`) and/or `ogbs-ported-cache`:
+      # Mode 1 (alternative): remove `./src/ported:/app/src/ported:ro` above and either pre-populate
+      # `/data/ported-cache` on `ogbs-data`, or mount a read-only official `sand-host` directory
+      # (`E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`) and/or `ogbs-ported-cache`:
       # - ogbs-ported-cache:/app/ported-cache
       # - /path/to/official/sand-host:/opt/sand/sand-host:ro
     networks:
@@ -84,6 +92,10 @@ services:
       - "6080"
       - "6081"
     environment:
+      # Keep SAND_SUPERVISOR_ENABLED=0 (default): OpenGrokBotService v0.5.1+ serves `/box-gateway/*`
+      # control-plane endpoints authoritatively in-process. Starting a second in-container `:1340`
+      # `sand-host` inside the sandbox worker is unnecessary and must stay disabled to prevent split-brain.
+      SAND_SUPERVISOR_ENABLED: "0"
       SAND_DISABLE_TELEMETRY: "1"
       SAND_BOX_AUTO_UPDATE: "0"
       SAND_EXEC_PEER_TOKEN: "${SAND_EXEC_PEER_TOKEN:-change-me-peer-token}"

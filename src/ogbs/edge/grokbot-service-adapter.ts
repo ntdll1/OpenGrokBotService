@@ -204,6 +204,20 @@ function sendAcceptanceKey(agentId: string, messageId: string): string {
   return `${agentId}\0${messageId}`;
 }
 
+function isValidSandAgentId(id: string): boolean {
+  return (
+    typeof id === "string" &&
+    id.length > 0 &&
+    id.length <= 255 &&
+    id === id.trim() &&
+    !id.includes("/") &&
+    !id.includes("\\") &&
+    !id.includes("\0") &&
+    id !== "." &&
+    id !== ".."
+  );
+}
+
 function isIntentionalTurnAbortError(err: unknown): boolean {
   if (!err || typeof err !== "object") {
     return false;
@@ -457,6 +471,8 @@ export interface PersistedUserControlState {
   machines: Record<string, PersistedMachineEntry>;
   sendAcceptances?: Record<string, PersistedSendAcceptanceRecord>;
   agentOwners?: Record<string, string>;
+  legacyAgentIdByAgentId?: Record<string, string>;
+  agentIdByLegacyAgentId?: Record<string, string>;
   agentVoices?: Record<
     string,
     {
@@ -541,6 +557,9 @@ export class GrokBotServiceAdapter {
   private readonly blobOwnership: BlobOwnershipStore;
 
   private readonly agentOwners = new Map<string, string>();
+  private readonly legacyAgentIdByAgentId = new Map<string, string>();
+  private readonly agentIdByLegacyAgentId = new Map<string, string>();
+  private readonly inFlightAgentCreates = new Map<string, Promise<void>>();
   private readonly acceptedSends = new Map<string, PersistedSendAcceptanceRecord>();
   private readonly inFlightAcceptances = new Map<string, Promise<PersistedSendAcceptanceRecord>>();
   private readonly activeTurnsByAgent = new Map<string, ActiveTurnTracker>();
@@ -603,6 +622,24 @@ export class GrokBotServiceAdapter {
               // Non-fatal: keep booting even if an archived tenant binding cannot be restored
             }
           }
+        }
+      }
+    }
+    if (this.state.agentIdByLegacyAgentId) {
+      for (const [legacyId, aid] of Object.entries(this.state.agentIdByLegacyAgentId)) {
+        if (typeof legacyId === "string" && legacyId.trim().length > 0 && typeof aid === "string" && aid.trim().length > 0) {
+          this.agentIdByLegacyAgentId.set(legacyId.trim(), aid.trim());
+          if (!this.legacyAgentIdByAgentId.has(aid.trim())) {
+            this.legacyAgentIdByAgentId.set(aid.trim(), legacyId.trim());
+          }
+        }
+      }
+    }
+    if (this.state.legacyAgentIdByAgentId) {
+      for (const [aid, legacyId] of Object.entries(this.state.legacyAgentIdByAgentId)) {
+        if (typeof aid === "string" && aid.trim().length > 0 && typeof legacyId === "string" && legacyId.trim().length > 0) {
+          this.legacyAgentIdByAgentId.set(aid.trim(), legacyId.trim());
+          this.agentIdByLegacyAgentId.set(legacyId.trim(), aid.trim());
         }
       }
     }
@@ -919,11 +956,88 @@ export class GrokBotServiceAdapter {
 
   private rawAgentExistsInHost(agentId: string): boolean {
     const trimmed = agentId.trim();
-    if (!trimmed) {
+    if (!trimmed || !isValidSandAgentId(trimmed)) {
       return false;
     }
     const tm = this.deps.host.sandHost.transcript as any;
     return Boolean(tm?.sessionStore?.agentExists?.(trimmed));
+  }
+
+  private async withAgentCreateLock<T>(keys: readonly string[], fn: () => Promise<T>): Promise<T> {
+    const uniqueKeys = [...new Set(keys.map((k) => k.trim()).filter((k) => k.length > 0))].sort();
+    if (uniqueKeys.length === 0) {
+      return await fn();
+    }
+    const predecessors = uniqueKeys
+      .map((k) => this.inFlightAgentCreates.get(k))
+      .filter((p): p is Promise<void> => p !== undefined);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    for (const k of uniqueKeys) {
+      this.inFlightAgentCreates.set(k, gate);
+    }
+    try {
+      if (predecessors.length > 0) {
+        await Promise.all(predecessors);
+      }
+      return await fn();
+    } finally {
+      for (const k of uniqueKeys) {
+        if (this.inFlightAgentCreates.get(k) === gate) {
+          this.inFlightAgentCreates.delete(k);
+        }
+      }
+      release();
+    }
+  }
+
+  private recordAgentLegacyId(agentId: string, legacyAgentId: string | undefined): void {
+    const trimmedAgentId = agentId.trim();
+    const trimmedLegacyId = typeof legacyAgentId === "string" ? legacyAgentId.trim() : "";
+    if (!trimmedAgentId || !trimmedLegacyId) {
+      return;
+    }
+    const prevLegacy = this.legacyAgentIdByAgentId.get(trimmedAgentId);
+    const prevAgent = this.agentIdByLegacyAgentId.get(trimmedLegacyId);
+    if (prevLegacy === trimmedLegacyId && prevAgent === trimmedAgentId) {
+      return;
+    }
+    if (prevLegacy && prevLegacy !== trimmedLegacyId && this.agentIdByLegacyAgentId.get(prevLegacy) === trimmedAgentId) {
+      this.agentIdByLegacyAgentId.delete(prevLegacy);
+    }
+    this.legacyAgentIdByAgentId.set(trimmedAgentId, trimmedLegacyId);
+    this.agentIdByLegacyAgentId.set(trimmedLegacyId, trimmedAgentId);
+    this.state.legacyAgentIdByAgentId = Object.fromEntries(this.legacyAgentIdByAgentId.entries());
+    this.state.agentIdByLegacyAgentId = Object.fromEntries(this.agentIdByLegacyAgentId.entries());
+    this.saveState();
+  }
+
+  private removeAgentLegacyId(agentId: string): void {
+    const trimmedAgentId = agentId.trim();
+    if (!trimmedAgentId) {
+      return;
+    }
+    const prevLegacy = this.legacyAgentIdByAgentId.get(trimmedAgentId);
+    let mutated = false;
+    if (this.legacyAgentIdByAgentId.delete(trimmedAgentId)) {
+      mutated = true;
+    }
+    if (prevLegacy && this.agentIdByLegacyAgentId.get(prevLegacy) === trimmedAgentId) {
+      this.agentIdByLegacyAgentId.delete(prevLegacy);
+      mutated = true;
+    }
+    for (const [legacyKey, mappedId] of this.agentIdByLegacyAgentId.entries()) {
+      if (mappedId === trimmedAgentId) {
+        this.agentIdByLegacyAgentId.delete(legacyKey);
+        mutated = true;
+      }
+    }
+    if (mutated) {
+      this.state.legacyAgentIdByAgentId = Object.fromEntries(this.legacyAgentIdByAgentId.entries());
+      this.state.agentIdByLegacyAgentId = Object.fromEntries(this.agentIdByLegacyAgentId.entries());
+    }
   }
 
   private resolveMachineOwnerUserId(entry: PersistedMachineEntry): number {
@@ -1304,6 +1418,22 @@ export class GrokBotServiceAdapter {
             typeof parsed.agentOwners === "object" && parsed.agentOwners !== null
               ? parsed.agentOwners
               : {},
+          legacyAgentIdByAgentId:
+            typeof parsed.legacyAgentIdByAgentId === "object" && parsed.legacyAgentIdByAgentId !== null
+              ? Object.fromEntries(
+                  Object.entries(parsed.legacyAgentIdByAgentId).filter(
+                    ([k, v]) => typeof k === "string" && k.trim().length > 0 && typeof v === "string" && v.trim().length > 0,
+                  ),
+                )
+              : {},
+          agentIdByLegacyAgentId:
+            typeof parsed.agentIdByLegacyAgentId === "object" && parsed.agentIdByLegacyAgentId !== null
+              ? Object.fromEntries(
+                  Object.entries(parsed.agentIdByLegacyAgentId).filter(
+                    ([k, v]) => typeof k === "string" && k.trim().length > 0 && typeof v === "string" && v.trim().length > 0,
+                  ),
+                )
+              : {},
           agentVoices:
             typeof parsed.agentVoices === "object" && parsed.agentVoices !== null
               ? parsed.agentVoices
@@ -1334,6 +1464,8 @@ export class GrokBotServiceAdapter {
       machines: {},
       sendAcceptances: {},
       agentOwners: {},
+      legacyAgentIdByAgentId: {},
+      agentIdByLegacyAgentId: {},
       agentVoices: {},
       updatedAtMs: now,
     };
@@ -2662,9 +2794,11 @@ export class GrokBotServiceAdapter {
       voiceCfg?.voiceLanguage ??
       (typeof raw?.voiceLanguage === "string" && raw.voiceLanguage ? raw.voiceLanguage : undefined);
 
+    const legacyAgentId = this.legacyAgentIdByAgentId.get(id) ?? id;
+
     return {
       id,
-      legacyAgentId: id,
+      legacyAgentId,
       agentId: id,
       name: String(raw?.name ?? (isRoom ? "Room" : "Assistant")),
       description: String(raw?.description ?? ""),
@@ -3060,66 +3194,73 @@ export class GrokBotServiceAdapter {
     });
 
     registerUnary("aiserver.v1.GrokBotService", "EnsureGrokBotDefaultMainAgent", async (_req, principal) => {
-      const existing = await this.listRawHostAgents();
-      const ownedNonRooms = existing.filter(
-        (a) =>
-          !isRoomRawHostAgent(a) &&
-          this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
-      );
-      const currentMainId = this.getMainAgentIdForUser(principal.userId);
-      if (
-        currentMainId &&
-        ownedNonRooms.some((a) => String(a?.id ?? a?.agentId ?? "") === currentMainId)
-      ) {
-        this.ensurePrincipalWorkerForAgent(currentMainId, principal);
-        return {
-          agentId: currentMainId,
-          outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
-        };
-      }
-      if (ownedNonRooms.length > 0) {
-        const firstId = String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId);
-        this.ensurePrincipalWorkerForAgent(firstId, principal);
-        this.setMainAgentIdForUser(principal.userId, firstId);
+      return await this.withAgentCreateLock([`__ensure_main_user__:${principal.userId}`], async () => {
+        const existing = await this.listRawHostAgents();
+        const ownedNonRooms = existing.filter(
+          (a) =>
+            !isRoomRawHostAgent(a) &&
+            this.canUserAccessAgent(principal.userId, String(a?.id ?? a?.agentId ?? "")),
+        );
+        const currentMainId = this.getMainAgentIdForUser(principal.userId);
+        if (
+          currentMainId &&
+          ownedNonRooms.some((a) => String(a?.id ?? a?.agentId ?? "") === currentMainId)
+        ) {
+          this.ensurePrincipalWorkerForAgent(currentMainId, principal);
+          return {
+            agentId: currentMainId,
+            outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
+          };
+        }
+        if (ownedNonRooms.length > 0) {
+          const firstId = String(ownedNonRooms[0].id ?? ownedNonRooms[0].agentId);
+          this.ensurePrincipalWorkerForAgent(firstId, principal);
+          this.setMainAgentIdForUser(principal.userId, firstId);
+          this.saveState();
+          return {
+            agentId: firstId,
+            outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
+          };
+        }
+
+        this.ensurePrincipalWorkerForAgent(undefined, principal);
+
+        const tm = this.deps.host.sandHost.transcript as any;
+        const createAgentFn =
+          typeof tm?.createBackgroundAgent === "function"
+            ? tm.createBackgroundAgent.bind(tm)
+            : this.deps.host.sandHost.transcript.createAgent.bind(this.deps.host.sandHost.transcript);
+        const created = await createAgentFn(
+          {
+            name: "Grok Bot",
+            description: "Primary self-hosted temporal assistant",
+          },
+          "user",
+          {
+            harness: "temporal",
+            isIntroductionSuppressed: true,
+            isKickstartRequested: false,
+          },
+        );
+        const newId = String(created.agent.id);
+        this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
+        this.setMainAgentIdForUser(principal.userId, newId);
         this.saveState();
+
+        const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
+        await this.deps.watchHub.publishRosterChanged({
+          kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
+          agentId: newId,
+          changedAtMs: Date.now(),
+          agent: protoAgent,
+          ownerUserId: principal.userId,
+        });
+
         return {
-          agentId: firstId,
-          outcome: ENSURE_MAIN_OUTCOME_HAS_MAIN_AGENT,
+          agentId: newId,
+          outcome: ENSURE_MAIN_OUTCOME_CREATED,
         };
-      }
-
-      this.ensurePrincipalWorkerForAgent(undefined, principal);
-
-      const created = await this.deps.host.sandHost.transcript.createAgent(
-        {
-          name: "Grok Bot",
-          description: "Primary self-hosted temporal assistant",
-        },
-        "user",
-        {
-          harness: "temporal",
-          isIntroductionSuppressed: true,
-          isKickstartRequested: false,
-        },
-      );
-      const newId = String(created.agent.id);
-      this.ensurePrincipalWorkerForAgent(newId, principal, { isCreate: true });
-      this.setMainAgentIdForUser(principal.userId, newId);
-      this.saveState();
-
-      const protoAgent = await this.getMappedAgentOrThrow(newId, principal);
-      await this.deps.watchHub.publishRosterChanged({
-        kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
-        agentId: newId,
-        changedAtMs: Date.now(),
-        agent: protoAgent,
-        ownerUserId: principal.userId,
       });
-
-      return {
-        agentId: newId,
-        outcome: ENSURE_MAIN_OUTCOME_CREATED,
-      };
     });
 
     registerUnary("aiserver.v1.GrokBotService", "GetGrokBotUserMcpSettings", (_req, principal) => {
@@ -3185,69 +3326,196 @@ export class GrokBotServiceAdapter {
     });
 
     const handleCreateAgent = async (req: any, principal: AuthenticatedPrincipal) => {
-      const requestedAgentId =
-        typeof req?.agentId === "string" && req.agentId.trim().length > 0
-          ? req.agentId.trim()
-          : undefined;
-      if (requestedAgentId) {
-        const tm = this.deps.host.sandHost.transcript as any;
-        const alreadyExists = Boolean(tm?.sessionStore?.agentExists?.(requestedAgentId));
-        if (this.getBoundOwnerForAgent(requestedAgentId) !== undefined || alreadyExists) {
-          this.ensurePrincipalWorkerForAgent(requestedAgentId, principal);
-        }
-      }
-      this.ensurePrincipalWorkerForAgent(undefined, principal);
+      const rawAgentId =
+        typeof req?.agentId === "string"
+          ? req.agentId
+          : typeof req?.agent_id === "string"
+            ? req.agent_id
+            : "";
+      const rawLegacyAgentId =
+        typeof req?.legacyAgentId === "string"
+          ? req.legacyAgentId
+          : typeof req?.legacy_agent_id === "string"
+            ? req.legacy_agent_id
+            : "";
+      const requestedAgentId = rawAgentId.trim().length > 0 ? rawAgentId.trim() : undefined;
+      const requestedLegacyAgentId =
+        rawLegacyAgentId.trim().length > 0 ? rawLegacyAgentId.trim() : undefined;
 
-      const requestedName = String(req?.name || "Assistant").trim() || "Assistant";
-      const created = await this.deps.host.sandHost.transcript.createAgent(
-        {
-          ...(requestedAgentId ? { id: requestedAgentId } : {}),
-          name: requestedName,
-          description: String(req?.description ?? ""),
-          title: String(req?.title ?? requestedName),
-          ...(typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0
-            ? { avatarShape: req.avatarShape.trim() }
-            : {}),
-          ...(typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0
-            ? { avatarColor: req.avatarColor.trim() }
-            : {}),
-          purpose: String(req?.purpose ?? ""),
-        },
-        String(req?.origin || "user"),
-        {
-          harness: "temporal",
-          isIntroductionSuppressed: true,
-          isKickstartRequested: false,
-        },
-      );
-      const agentId = String(created.agent.id);
-      this.ensurePrincipalWorkerForAgent(agentId, principal, { isCreate: true });
-      let promotedMain = false;
-      if (!this.getMainAgentIdForUser(principal.userId)) {
-        this.setMainAgentIdForUser(principal.userId, agentId);
-        this.saveState();
-        promotedMain = true;
+      if (requestedAgentId !== undefined && !isValidSandAgentId(requestedAgentId)) {
+        throw ConnectRpcError.invalidArgument(`Invalid agentId: "${requestedAgentId}"`);
       }
-      const protoAgent = await this.getMappedAgentOrThrow(agentId, principal);
-      await this.deps.watchHub.publishRosterChanged({
-        kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
-        agentId,
-        changedAtMs: Date.now(),
-        agent: protoAgent,
-        ownerUserId: principal.userId,
-      });
-      if (promotedMain) {
+      if (
+        requestedAgentId === undefined &&
+        requestedLegacyAgentId !== undefined &&
+        !isValidSandAgentId(requestedLegacyAgentId)
+      ) {
+        throw ConnectRpcError.invalidArgument(`Invalid legacyAgentId: "${requestedLegacyAgentId}"`);
+      }
+
+      const lockKeys: string[] = [];
+      if (requestedAgentId) lockKeys.push(requestedAgentId);
+      if (requestedLegacyAgentId) lockKeys.push(requestedLegacyAgentId);
+
+      return await this.withAgentCreateLock(lockKeys, async () => {
+        const callerUserId = String(principal.userId);
+
+        if (requestedAgentId) {
+          const boundOwner = this.getBoundOwnerForAgent(requestedAgentId);
+          if (boundOwner !== undefined && boundOwner !== callerUserId) {
+            throw ConnectRpcError.permissionDenied(
+              `Agent "${requestedAgentId}" is bound to another user`,
+            );
+          }
+          const reverseMapped = this.agentIdByLegacyAgentId.get(requestedAgentId);
+          if (
+            reverseMapped !== undefined &&
+            !this.canUserAccessAgent(principal.userId, reverseMapped)
+          ) {
+            throw ConnectRpcError.permissionDenied(
+              `Agent "${requestedAgentId}" is bound to another user`,
+            );
+          }
+          if (this.rawAgentExistsInHost(requestedAgentId)) {
+            if (!this.canUserAccessAgent(principal.userId, requestedAgentId)) {
+              throw ConnectRpcError.permissionDenied(
+                `Agent "${requestedAgentId}" is bound to another user`,
+              );
+            }
+            if (requestedLegacyAgentId !== undefined) {
+              const existingForLegacy = this.agentIdByLegacyAgentId.get(requestedLegacyAgentId);
+              if (
+                existingForLegacy !== undefined &&
+                existingForLegacy !== requestedAgentId &&
+                !this.canUserAccessAgent(principal.userId, existingForLegacy)
+              ) {
+                throw ConnectRpcError.permissionDenied(
+                  `legacyAgentId "${requestedLegacyAgentId}" is bound to another user`,
+                );
+              }
+              if (!this.legacyAgentIdByAgentId.has(requestedAgentId) && existingForLegacy === undefined) {
+                this.recordAgentLegacyId(requestedAgentId, requestedLegacyAgentId);
+              }
+            }
+            this.ensurePrincipalWorkerForAgent(requestedAgentId, principal);
+            const existingProto = await this.getMappedAgentOrThrow(requestedAgentId, principal);
+            return {
+              agent: existingProto,
+              harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
+            };
+          }
+        }
+
+        if (requestedLegacyAgentId) {
+          const existingByLegacy =
+            this.agentIdByLegacyAgentId.get(requestedLegacyAgentId) ??
+            (this.getBoundOwnerForAgent(requestedLegacyAgentId) !== undefined ||
+            this.rawAgentExistsInHost(requestedLegacyAgentId)
+              ? requestedLegacyAgentId
+              : undefined);
+          if (existingByLegacy !== undefined) {
+            const legacyBoundOwner = this.getBoundOwnerForAgent(existingByLegacy);
+            if (
+              (legacyBoundOwner !== undefined && legacyBoundOwner !== callerUserId) ||
+              !this.canUserAccessAgent(principal.userId, existingByLegacy)
+            ) {
+              throw ConnectRpcError.permissionDenied(
+                `Agent "${existingByLegacy}" (legacyAgentId "${requestedLegacyAgentId}") is bound to another user`,
+              );
+            }
+            if (this.rawAgentExistsInHost(existingByLegacy)) {
+              this.ensurePrincipalWorkerForAgent(existingByLegacy, principal);
+              if (!this.legacyAgentIdByAgentId.has(existingByLegacy)) {
+                this.recordAgentLegacyId(existingByLegacy, requestedLegacyAgentId);
+              }
+              const existingProto = await this.getMappedAgentOrThrow(existingByLegacy, principal);
+              return {
+                agent: existingProto,
+                harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
+              };
+            }
+          }
+        }
+
+        const targetAgentId = requestedAgentId ?? requestedLegacyAgentId ?? crypto.randomUUID();
+        this.ensurePrincipalWorkerForAgent(undefined, principal);
+
+        const requestedName = String(req?.name || "Assistant").trim() || "Assistant";
+        const requestedPurpose =
+          typeof req?.purpose === "string" && req.purpose.trim().length > 0
+            ? req.purpose.trim()
+            : undefined;
+        const requestedOrigin =
+          typeof req?.origin === "string" && req.origin.trim().length > 0
+            ? req.origin.trim()
+            : "user";
+        const requestedLanguage =
+          typeof req?.language === "string" && req.language.trim().length > 0
+            ? req.language.trim()
+            : undefined;
+
+        const tm = this.deps.host.sandHost.transcript as any;
+        const createAgentFn =
+          typeof tm?.createBackgroundAgent === "function"
+            ? tm.createBackgroundAgent.bind(tm)
+            : this.deps.host.sandHost.transcript.createAgent.bind(this.deps.host.sandHost.transcript);
+
+        const created = await createAgentFn(
+          {
+            id: targetAgentId,
+            name: requestedName,
+            description: String(req?.description ?? ""),
+            title: String(req?.title ?? requestedName),
+            ...(typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0
+              ? { avatarShape: req.avatarShape.trim() }
+              : {}),
+            ...(typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0
+              ? { avatarColor: req.avatarColor.trim() }
+              : {}),
+            purpose: requestedPurpose ?? "",
+          },
+          requestedOrigin,
+          {
+            agentId: targetAgentId,
+            ...(requestedPurpose !== undefined ? { purpose: requestedPurpose } : {}),
+            ...(requestedLanguage !== undefined ? { language: requestedLanguage } : {}),
+            harness: "temporal",
+            isIntroductionSuppressed: true,
+            isKickstartRequested: false,
+          },
+        );
+        const agentId = String(created.agent.id);
+        this.ensurePrincipalWorkerForAgent(agentId, principal, { isCreate: true });
+        if (requestedLegacyAgentId !== undefined) {
+          this.recordAgentLegacyId(agentId, requestedLegacyAgentId);
+        }
+        let promotedMain = false;
+        if (!this.getMainAgentIdForUser(principal.userId)) {
+          this.setMainAgentIdForUser(principal.userId, agentId);
+          this.saveState();
+          promotedMain = true;
+        }
+        const protoAgent = await this.getMappedAgentOrThrow(agentId, principal);
         await this.deps.watchHub.publishRosterChanged({
-          kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
+          kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
           agentId,
           changedAtMs: Date.now(),
+          agent: protoAgent,
           ownerUserId: principal.userId,
         });
-      }
-      return {
-        agent: protoAgent,
-        harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
-      };
+        if (promotedMain) {
+          await this.deps.watchHub.publishRosterChanged({
+            kind: GROK_BOT_ROSTER_CHANGE_KIND_USER_SETTINGS_CHANGED,
+            agentId,
+            changedAtMs: Date.now(),
+            ownerUserId: principal.userId,
+          });
+        }
+        return {
+          agent: protoAgent,
+          harness: GROK_BOT_AGENT_HARNESS_KIND_TEMPORAL,
+        };
+      });
     };
 
     registerUnary("aiserver.v1.GrokBotService", "CreateGrokBotTemporalAgent", handleCreateAgent);
@@ -3325,6 +3593,7 @@ export class GrokBotServiceAdapter {
       }
       this.agentOwners.delete(agentId);
       this.state.agentOwners = Object.fromEntries(this.agentOwners.entries());
+      this.removeAgentLegacyId(agentId);
       if (this.state.agentVoices) {
         delete this.state.agentVoices[agentId];
       }
@@ -3351,50 +3620,121 @@ export class GrokBotServiceAdapter {
 
     registerUnary("aiserver.v1.GrokBotService", "CreateGrokBotRoom", async (req, principal) => {
       const name = String(req?.name || "Multi-Bot Room").trim() || "Multi-Bot Room";
-      const requestedRoomId =
-        typeof req?.agentId === "string" && req.agentId.trim().length > 0
-          ? req.agentId.trim()
-          : undefined;
-      if (requestedRoomId) {
-        const tm = this.deps.host.sandHost.transcript as any;
-        const alreadyExists = Boolean(tm?.sessionStore?.agentExists?.(requestedRoomId));
-        if (this.getBoundOwnerForAgent(requestedRoomId) !== undefined || alreadyExists) {
-          this.ensurePrincipalWorkerForAgent(requestedRoomId, principal);
+      const rawRoomId =
+        typeof req?.agentId === "string"
+          ? req.agentId
+          : typeof req?.agent_id === "string"
+            ? req.agent_id
+            : "";
+      const requestedRoomId = rawRoomId.trim().length > 0 ? rawRoomId.trim() : undefined;
+      if (requestedRoomId !== undefined && !isValidSandAgentId(requestedRoomId)) {
+        throw ConnectRpcError.invalidArgument(`Invalid room agentId: "${requestedRoomId}"`);
+      }
+
+      return await this.withAgentCreateLock(requestedRoomId ? [requestedRoomId] : [], async () => {
+        const callerUserId = String(principal.userId);
+        if (requestedRoomId) {
+          const boundOwner = this.getBoundOwnerForAgent(requestedRoomId);
+          if (boundOwner !== undefined && boundOwner !== callerUserId) {
+            throw ConnectRpcError.permissionDenied(
+              `Room "${requestedRoomId}" is bound to another user`,
+            );
+          }
+          if (this.rawAgentExistsInHost(requestedRoomId)) {
+            if (!this.canUserAccessAgent(principal.userId, requestedRoomId)) {
+              throw ConnectRpcError.permissionDenied(
+                `Room "${requestedRoomId}" is bound to another user`,
+              );
+            }
+            this.ensurePrincipalWorkerForAgent(requestedRoomId, principal);
+            const existingProto = await this.getMappedAgentOrThrow(requestedRoomId, principal);
+            if (existingProto.kind !== GROK_BOT_AGENT_KIND_ROOM) {
+              throw new ConnectRpcError(
+                `Agent ID "${requestedRoomId}" is already used by a non-room agent`,
+                ConnectCode.AlreadyExists,
+              );
+            }
+            return { agent: existingProto };
+          }
         }
-      }
-      const memberIds = await this.groupRooms.validateAndAuthorizeRoomMemberIds(
-        requestedRoomId,
-        req?.memberAgentIds,
-        principal,
-      );
-      this.ensurePrincipalWorkerForAgent(undefined, principal);
-      const createdGroup = await (this.deps.host.sandHost.transcript as any).createGroup({
-        ...(requestedRoomId ? { id: requestedRoomId } : {}),
-        name,
-        description: String(req?.description ?? ""),
-        memberIds,
+
+        const memberIds = await this.groupRooms.validateAndAuthorizeRoomMemberIds(
+          requestedRoomId,
+          req?.memberAgentIds,
+          principal,
+        );
+        this.ensurePrincipalWorkerForAgent(undefined, principal);
+
+        const tm = this.deps.host.sandHost.transcript as any;
+        const avatarShape =
+          typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0
+            ? req.avatarShape.trim()
+            : undefined;
+        const avatarColor =
+          typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0
+            ? req.avatarColor.trim()
+            : undefined;
+
+        let roomId: string;
+        if (
+          requestedRoomId !== undefined &&
+          typeof tm?.groupChat?.resolveGroupMemberIds === "function" &&
+          typeof tm?.groupChat?.sealGroup === "function"
+        ) {
+          const resolvedMembers = await tm.groupChat.resolveGroupMemberIds(memberIds);
+          const createAgentFn =
+            typeof tm?.createBackgroundAgent === "function"
+              ? tm.createBackgroundAgent.bind(tm)
+              : this.deps.host.sandHost.transcript.createAgent.bind(
+                  this.deps.host.sandHost.transcript,
+                );
+          const created = await createAgentFn(
+            {
+              id: requestedRoomId,
+              name,
+              description: String(req?.description ?? ""),
+              ...(avatarShape ? { avatarShape } : {}),
+              ...(avatarColor ? { avatarColor } : {}),
+            },
+            "user",
+            {
+              agentId: requestedRoomId,
+              namedBy: null,
+              harness: "temporal",
+              isIntroductionSuppressed: true,
+              isKickstartRequested: false,
+            },
+          );
+          roomId = String(created.agent.id);
+          tm.groupChat.sealGroup(roomId, resolvedMembers);
+          await tm.roster?.emitAgents?.();
+        } else {
+          const createdGroup = await tm.createGroup({
+            ...(requestedRoomId ? { id: requestedRoomId } : {}),
+            name,
+            description: String(req?.description ?? ""),
+            memberIds,
+          });
+          roomId = String(createdGroup.agent.id);
+          const avatarPatch: Record<string, unknown> = {};
+          if (avatarShape) avatarPatch.avatarShape = avatarShape;
+          if (avatarColor) avatarPatch.avatarColor = avatarColor;
+          if (Object.keys(avatarPatch).length > 0) {
+            await this.deps.host.sandHost.transcript.updateAgent(roomId, avatarPatch);
+          }
+        }
+
+        this.ensurePrincipalWorkerForAgent(roomId, principal, { isCreate: true });
+        const protoRoom = await this.getMappedAgentOrThrow(roomId, principal);
+        await this.deps.watchHub.publishRosterChanged({
+          kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
+          agentId: roomId,
+          changedAtMs: Date.now(),
+          agent: protoRoom,
+          ownerUserId: principal.userId,
+        });
+        return { agent: protoRoom };
       });
-      const roomId = String(createdGroup.agent.id);
-      const avatarPatch: Record<string, unknown> = {};
-      if (typeof req?.avatarShape === "string" && req.avatarShape.trim().length > 0) {
-        avatarPatch.avatarShape = req.avatarShape.trim();
-      }
-      if (typeof req?.avatarColor === "string" && req.avatarColor.trim().length > 0) {
-        avatarPatch.avatarColor = req.avatarColor.trim();
-      }
-      if (Object.keys(avatarPatch).length > 0) {
-        await this.deps.host.sandHost.transcript.updateAgent(roomId, avatarPatch);
-      }
-      this.ensurePrincipalWorkerForAgent(roomId, principal, { isCreate: true });
-      const protoRoom = await this.getMappedAgentOrThrow(roomId, principal);
-      await this.deps.watchHub.publishRosterChanged({
-        kind: GROK_BOT_ROSTER_CHANGE_KIND_AGENT_CREATED,
-        agentId: roomId,
-        changedAtMs: Date.now(),
-        agent: protoRoom,
-        ownerUserId: principal.userId,
-      });
-      return { agent: protoRoom };
     });
 
     registerUnary("aiserver.v1.GrokBotService", "SetGrokBotRoomMembers", async (req, principal) => {

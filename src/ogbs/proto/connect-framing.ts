@@ -1355,6 +1355,17 @@ export class ConnectCodec {
       return true;
     }
 
+    if (methodDesc.kind === MethodKind.BiDiStreaming || methodDesc.kind === MethodKind.ClientStreaming) {
+      req.resume();
+      const kindLabel = methodDesc.kind === MethodKind.BiDiStreaming ? "BiDiStreaming" : "ClientStreaming";
+      await this.writeUnaryError(
+        req,
+        res,
+        ConnectRpcError.unimplemented(`${kindLabel} RPC ${fullKey} is not supported over HTTP/1.1`),
+      );
+      return true;
+    }
+
     // Unary RPC dispatch (explicit handler or pruned read-only GetGrokBot*/ListGrokBot* empty {} fallback)
     const effectiveUnary: ConnectUnaryHandler | undefined =
       unaryHandler ??

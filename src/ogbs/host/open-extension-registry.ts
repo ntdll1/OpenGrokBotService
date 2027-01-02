@@ -6,6 +6,8 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { Value } from "@bufbuild/protobuf";
+
 import type { OpenGrokBotConfig } from "../config.ts";
 import {
   AcpProcessSupervisor,
@@ -27,7 +29,11 @@ import {
   type InternalMcpToolBridgeOptions,
 } from "../acp/internal-mcp-tool-bridge.ts";
 import {
+  RoutingWorkerSandBox,
   createOpenForeverBoxExtension,
+  parsePlaywrightBoxWindowIndex,
+  readMcpAgentIdFromContext,
+  withMcpAgentIdContext,
   type OpenForeverBoxOptions,
 } from "../box/remote-worker-sand-box.ts";
 import type { WorkerPoolRegistry } from "../box/worker-pool-registry.ts";
@@ -69,6 +75,7 @@ const {
   SandAgentSessionStore,
   SandHost,
   TranscriptEntryPublisher,
+  createContext,
   defineHostExtension,
   hostExtensionRegistry,
   readSandHostEnvironment,
@@ -206,6 +213,7 @@ export interface OpenHostExtensionOptions {
   featureGates?: Record<string, boolean>;
   dynamicConfigs?: Record<string, Record<string, unknown>>;
   transcriptPublishDebounceMs?: number;
+  boxMcpReconcileTimeoutMs?: number;
   log?: (message: string, level?: "info" | "warn" | "error" | "debug") => void;
 }
 
@@ -1437,6 +1445,1011 @@ function buildOfflineStubDeclarations(
 }
 
 // ============================================================================
+// `HostExtensions.Mcp` First-Turn Box Server Reconciliation & Playwright Wrapper
+// ============================================================================
+
+const DEFAULT_BOX_MCP_RECONCILE_TIMEOUT_MS = 45_000;
+const OGBS_BOX_MCP_DISPLAY_PREFIX = "ogbs-box:";
+
+export interface McpAgentToolCallInput {
+  serverIdentifier?: string;
+  server?: string;
+  providerIdentifier?: string;
+  toolName: string;
+  args?: Record<string, unknown>;
+  arguments?: Record<string, unknown>;
+  toolCallId?: string;
+  mcpConfigJson?: string;
+  ctx?: SandContext;
+}
+
+function sleepShort(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms);
+    t.unref?.();
+  });
+}
+
+async function runWithBoundedReconcileTimeout<T>(
+  work: () => Promise<T>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error ? signal.reason : new Error("MCP reconcile aborted");
+  }
+  let timer: NodeJS.Timeout | undefined;
+  let onAbort: (() => void) | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`Sandbox MCP server reconciliation timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      onAbort = () => {
+        reject(signal.reason instanceof Error ? signal.reason : new Error("MCP reconcile aborted"));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  try {
+    return await Promise.race([work(), timeoutPromise]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    if (signal && onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+function decodeOptionalMcpMetaJson(rawMetaJson: unknown): Record<string, unknown> | undefined {
+  if (typeof rawMetaJson !== "string" || rawMetaJson.trim().length === 0) {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(rawMetaJson);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function normalizeStateServerTools(stateServer: any): Array<Record<string, any>> {
+  const serverIdentifier = String(stateServer?.serverIdentifier ?? "").trim();
+  if (!serverIdentifier) {
+    return [];
+  }
+  const rawTools: any[] = Array.isArray(stateServer?.tools) ? stateServer.tools : [];
+  return rawTools
+    .filter((tool) => typeof tool?.toolName === "string" && tool.toolName.trim().length > 0)
+    .map((tool) => {
+      const toolName = String(tool.toolName).trim();
+      const fullName =
+        typeof tool.name === "string" && tool.name.trim().length > 0
+          ? tool.name.trim()
+          : `${serverIdentifier}-${toolName}`;
+      const providerIdentifier =
+        typeof tool.providerIdentifier === "string" && tool.providerIdentifier.trim().length > 0
+          ? tool.providerIdentifier.trim()
+          : serverIdentifier;
+      const description =
+        typeof tool.description === "string" && tool.description.length > 0
+          ? tool.description
+          : undefined;
+      const inputSchema =
+        typeof tool.inputSchema?.toJson === "function"
+          ? tool.inputSchema.toJson()
+          : tool.inputSchema;
+      const metaObj = decodeOptionalMcpMetaJson(tool.metaJson);
+      return {
+        name: fullName,
+        providerIdentifier,
+        toolName,
+        clientKey: serverIdentifier,
+        ...(description !== undefined ? { description } : {}),
+        ...(inputSchema !== undefined ? { inputSchema } : {}),
+        ...(metaObj !== undefined ? { _meta: metaObj } : {}),
+      };
+    });
+}
+
+function normalizeDirectPlaywrightProviderIdentifier(rawProvider: unknown): string | undefined {
+  if (typeof rawProvider !== "string" || rawProvider.length === 0) {
+    return undefined;
+  }
+  return rawProvider.startsWith(OGBS_BOX_MCP_DISPLAY_PREFIX)
+    ? rawProvider.slice(OGBS_BOX_MCP_DISPLAY_PREFIX.length)
+    : rawProvider;
+}
+
+function enableDirectPlaywrightCallMcpToolOnRunner<T>(
+  runner: T,
+  agentId?: string,
+  host?: SandHostType,
+): T {
+  const target = runner as any;
+  if (
+    target &&
+    typeof target.run === "function" &&
+    !target.__ogbsRunPrewarmWrapped &&
+    agentId &&
+    host
+  ) {
+    target.__ogbsRunPrewarmWrapped = true;
+    const origRun = target.run;
+    target.run = async function patchedRunnerRun(this: any, ...runArgs: any[]) {
+      const runOpts = runArgs[1];
+      if (runOpts?.prewarm !== true) {
+        try {
+          const mcpExt = (host as any).requireHostExtensions?.()?.api?.(
+            HostExtensions.Mcp,
+          ) as any;
+          if (typeof mcpExt?.ensureAgentBoxReady === "function") {
+            await mcpExt.ensureAgentBoxReady(agentId);
+          }
+        } catch {
+          // Non-fatal: allow native turn flow to surface any box unavailability cleanly.
+        }
+      }
+      return await origRun.apply(this, runArgs);
+    };
+  }
+  const comp = target?.turnAgentComposition;
+  if (!comp || typeof comp.buildAgentForRun !== "function" || comp.__ogbsPlaywrightCallWrapped) {
+    return runner;
+  }
+  comp.__ogbsPlaywrightCallWrapped = true;
+  const origBuildAgentForRun = comp.buildAgentForRun;
+  comp.buildAgentForRun = function patchedBuildAgentForRun(this: any, ...buildArgs: any[]) {
+    const built = origBuildAgentForRun.apply(this, buildArgs);
+    const agentConfig = built?.agent?.config;
+    if (
+      agentConfig &&
+      typeof agentConfig.toolsGenerator === "function" &&
+      !agentConfig.__ogbsToolsGenWrapped
+    ) {
+      agentConfig.__ogbsToolsGenWrapped = true;
+      const origToolsGen = agentConfig.toolsGenerator;
+      agentConfig.toolsGenerator = function patchedToolsGenerator(this: any, props: any) {
+        const handle = origToolsGen.call(this, props);
+        if (handle && typeof handle.transformToolsInPlace === "function") {
+          handle.transformToolsInPlace((tools: any[]) => {
+            for (const tool of tools) {
+              if (!Array.isArray(tool?.mcpSnapshotDescriptors)) {
+                continue;
+              }
+              for (const desc of tool.mcpSnapshotDescriptors) {
+                const sid = typeof desc?.serverIdentifier === "string" ? desc.serverIdentifier : "";
+                if (parsePlaywrightBoxWindowIndex(sid) !== undefined) {
+                  desc.serverName = `${OGBS_BOX_MCP_DISPLAY_PREFIX}${sid}`;
+                }
+              }
+            }
+            return tools;
+          });
+        }
+        return handle;
+      };
+    }
+    return built;
+  };
+  return runner;
+}
+
+function wrapDefaultTurnExecutionProviderForBoxMcp(
+  provider: TurnExecutionProvider,
+  host?: SandHostType,
+): TurnExecutionProvider {
+  const p = provider as TurnExecutionProvider & Record<string, any>;
+  if (!p || p.__ogbsBoxMcpProviderWrapped) {
+    return provider;
+  }
+  const resolveSessionAgentId = (session: any): string | undefined => {
+    const raw = String(session?.id ?? session?.agentId ?? "").trim();
+    return raw.length > 0 ? raw : undefined;
+  };
+  const wrapped: Record<string, any> = {
+    ...p,
+    isInferenceReady: () => provider.isInferenceReady(),
+    createRunner: (session: any, hooks: any) =>
+      enableDirectPlaywrightCallMcpToolOnRunner(
+        provider.createRunner(session, hooks),
+        resolveSessionAgentId(session),
+        host,
+      ),
+    createGroupMemberRunner: (session: any, hooks: any, opts?: any) =>
+      enableDirectPlaywrightCallMcpToolOnRunner(
+        provider.createGroupMemberRunner(session, hooks, opts),
+        resolveSessionAgentId(session),
+        host,
+      ),
+    ...(typeof p.canAskLocalToolPermission === "function"
+      ? { canAskLocalToolPermission: (agentId: string) => p.canAskLocalToolPermission(agentId) }
+      : {}),
+    ...(typeof p.forgetLocalToolPermission === "function"
+      ? { forgetLocalToolPermission: (agentId: string) => p.forgetLocalToolPermission(agentId) }
+      : {}),
+    ...(typeof p.dispose === "function" ? { dispose: () => p.dispose() } : {}),
+    __ogbsBoxMcpProviderWrapped: true,
+  };
+  return wrapped as TurnExecutionProvider;
+}
+
+function createOpenMcpExtensionDeclaration(
+  origMcpDecl: HostExtensionDeclaration,
+  options?: OpenHostExtensionOptions,
+): HostExtensionDeclaration {
+  const reconcileTimeoutMs = Math.max(
+    500,
+    options?.boxMcpReconcileTimeoutMs ?? DEFAULT_BOX_MCP_RECONCILE_TIMEOUT_MS,
+  );
+
+  return defineHostExtension({
+    id: HostExtensions.Mcp,
+    dependencies: origMcpDecl.dependencies,
+    start: async (context) => {
+      const realForeverBox = context.deps?.[HostExtensions.ForeverBox] as any;
+      const realBox = realForeverBox?.box as any;
+      const routingSandBox: RoutingWorkerSandBox | undefined =
+        realForeverBox?.routingSandBox instanceof RoutingWorkerSandBox
+          ? realForeverBox.routingSandBox
+          : realBox?.inner instanceof RoutingWorkerSandBox
+            ? realBox.inner
+            : undefined;
+
+      const discoveredBoxStateServers = new Map<string, any>();
+      const reconciledWindowByAgent = new Map<string, number>();
+      let pushedServerNames = new Set<string>();
+      let lastKnownAgentId: string | undefined;
+      let activeReconcileAgentId: string | undefined;
+      let syncDiscoveryDepth = 0;
+      let internalReconcileDepth = 0;
+      let reconcileSerialChain: Promise<void> = Promise.resolve();
+      const inFlightReconcileByAgent = new Map<string, Promise<void>>();
+
+      const isBoxAvailable = async (agentId?: string): Promise<boolean> => {
+        try {
+          if (routingSandBox !== undefined) {
+            return await routingSandBox.isAvailable(agentId);
+          }
+          if (!realBox || typeof realBox.isAvailable !== "function") {
+            return false;
+          }
+          return Boolean(await realBox.isAvailable(agentId));
+        } catch {
+          return false;
+        }
+      };
+
+      const recordStateServers = (servers: unknown): void => {
+        if (!Array.isArray(servers)) {
+          return;
+        }
+        for (const srv of servers) {
+          const sid = typeof srv?.serverIdentifier === "string" ? srv.serverIdentifier.trim() : "";
+          if (!sid) {
+            continue;
+          }
+          const prev = discoveredBoxStateServers.get(sid);
+          const nextToolsLen = Array.isArray(srv?.tools) ? srv.tools.length : 0;
+          const prevToolsLen = Array.isArray(prev?.tools) ? prev.tools.length : 0;
+          if (
+            prev === undefined ||
+            srv?.status === "connected" ||
+            nextToolsLen >= prevToolsLen
+          ) {
+            discoveredBoxStateServers.set(sid, srv);
+          }
+        }
+      };
+
+      const proxiedBox =
+        realBox && typeof realBox === "object"
+          ? new Proxy(realBox, {
+              get(target, prop, _receiver) {
+                if (prop === "loadMcpServers") {
+                  return async (boxCtx: SandContext, configJson: string, ...rest: unknown[]) => {
+                    try {
+                      const parsed = JSON.parse(configJson) as {
+                        mcpServers?: Record<string, unknown>;
+                      };
+                      if (parsed?.mcpServers && typeof parsed.mcpServers === "object") {
+                        pushedServerNames = new Set(Object.keys(parsed.mcpServers));
+                      }
+                    } catch {
+                      // Ignore non-JSON payloads
+                    }
+                    const tagged = withMcpAgentIdContext(
+                      boxCtx,
+                      readMcpAgentIdFromContext(boxCtx) ??
+                        activeReconcileAgentId ??
+                        lastKnownAgentId,
+                    );
+                    return await target.loadMcpServers(tagged, configJson, ...rest);
+                  };
+                }
+
+                if (prop === "mcpResourceAccessor") {
+                  return async (boxCtx: SandContext) => {
+                    const tagged = withMcpAgentIdContext(
+                      boxCtx,
+                      readMcpAgentIdFromContext(boxCtx) ??
+                        activeReconcileAgentId ??
+                        lastKnownAgentId,
+                    );
+                    const baseAccessor = await target.mcpResourceAccessor(tagged);
+                    if (!baseAccessor || typeof baseAccessor.get !== "function") {
+                      return baseAccessor;
+                    }
+                    return {
+                      get(resource: any) {
+                        const impl = baseAccessor.get(resource);
+                        if (
+                          resource?.name !== "mcp-state-executor" ||
+                          !impl ||
+                          typeof impl.execute !== "function"
+                        ) {
+                          return impl;
+                        }
+                        return {
+                          async execute(execCtx: SandContext, rawArgs: any, execOpts?: unknown) {
+                            const forceFullDiscovery = syncDiscoveryDepth > 0;
+                            if (forceFullDiscovery && rawArgs && typeof rawArgs === "object") {
+                              rawArgs.kickOnly = false;
+                            }
+                            const runCtx = withMcpAgentIdContext(
+                              execCtx,
+                              readMcpAgentIdFromContext(execCtx) ??
+                                activeReconcileAgentId ??
+                                lastKnownAgentId,
+                            );
+                            let res = await impl.execute(runCtx, rawArgs, execOpts);
+                            if (forceFullDiscovery) {
+                              for (let retry = 0; retry < 20; retry++) {
+                                if (runCtx.signal?.aborted) {
+                                  break;
+                                }
+                                const servers: any[] =
+                                  res?.result?.case === "success" &&
+                                  Array.isArray(res.result.value?.servers)
+                                    ? res.result.value.servers
+                                    : [];
+                                const hasLoading = servers.some(
+                                  (s) =>
+                                    s?.status === "loading" ||
+                                    (s?.status === "connected" &&
+                                      Array.isArray(s?.tools) &&
+                                      s.tools.length === 0 &&
+                                      parsePlaywrightBoxWindowIndex(s?.serverIdentifier) !==
+                                        undefined),
+                                );
+                                if (!hasLoading) {
+                                  break;
+                                }
+                                await sleepShort(150);
+                                res = await impl.execute(runCtx, rawArgs, execOpts);
+                              }
+                            }
+                            if (res?.result?.case === "success") {
+                              recordStateServers(res.result.value?.servers);
+                            }
+                            return res;
+                          },
+                        };
+                      },
+                    };
+                  };
+                }
+
+                const val = Reflect.get(target, prop, target);
+                return typeof val === "function" ? val.bind(target) : val;
+              },
+            })
+          : realBox;
+
+      const patchedContext: HostExtensionStartContext<any> =
+        realForeverBox && proxiedBox
+          ? {
+              ...context,
+              deps: {
+                ...context.deps,
+                [HostExtensions.ForeverBox]: {
+                  ...realForeverBox,
+                  box: proxiedBox,
+                },
+              },
+            }
+          : context;
+
+      const baseApi = (await origMcpDecl.start(patchedContext)) as Record<string, any>;
+      const origMcpForAgent = baseApi.mcpForAgent.bind(baseApi);
+      const origListBoxServers = baseApi.listBoxServers.bind(baseApi);
+      const origListDisplayServers = baseApi.listDisplayServers.bind(baseApi);
+
+      const resolveCandidateAgentId = (explicitAgentId?: string): string | undefined => {
+        const trimmed = typeof explicitAgentId === "string" ? explicitAgentId.trim() : "";
+        if (trimmed.length > 0) {
+          return trimmed;
+        }
+        if (lastKnownAgentId !== undefined) {
+          return lastKnownAgentId;
+        }
+        const assigned = routingSandBox?.listAssignedAgentIds() ?? [];
+        return assigned[0];
+      };
+
+      const ensureBoxReconciledForAgent = async (
+        ctx: SandContext | undefined,
+        rawAgentId?: string,
+      ): Promise<void> => {
+        if (internalReconcileDepth > 0) {
+          return;
+        }
+        const agentId = resolveCandidateAgentId(rawAgentId);
+        if (!agentId) {
+          return;
+        }
+        if (!(await isBoxAvailable(agentId))) {
+          return;
+        }
+        lastKnownAgentId = agentId;
+
+        const currentWin =
+          typeof realBox?.getAgentWindowIndex === "function"
+            ? realBox.getAgentWindowIndex(agentId)
+            : undefined;
+        if (
+          typeof currentWin === "number" &&
+          currentWin >= 1 &&
+          reconciledWindowByAgent.get(agentId) === currentWin
+        ) {
+          const cachedSrv = discoveredBoxStateServers.get(`playwright-w${currentWin}`);
+          if (
+            cachedSrv?.status === "connected" &&
+            Array.isArray(cachedSrv.tools) &&
+            cachedSrv.tools.length > 0
+          ) {
+            return;
+          }
+        }
+
+        const existing = inFlightReconcileByAgent.get(agentId);
+        if (existing !== undefined) {
+          await runWithBoundedReconcileTimeout(() => existing, reconcileTimeoutMs, ctx?.signal);
+          return;
+        }
+
+        const task = (async () => {
+          const runStep = reconcileSerialChain.then(async () => {
+            const stepCtx = withMcpAgentIdContext(
+              createContext(),
+              agentId,
+            );
+            const prevActive = activeReconcileAgentId;
+            activeReconcileAgentId = agentId;
+            routingSandBox?.setActiveMcpAgentId(agentId);
+            internalReconcileDepth += 1;
+            syncDiscoveryDepth += 1;
+            try {
+              await realBox.ensureReady(stepCtx, agentId);
+              const winIdx =
+                typeof realBox.getAgentWindowIndex === "function"
+                  ? realBox.getAgentWindowIndex(agentId)
+                  : undefined;
+              const targetServerIds =
+                typeof winIdx === "number" && winIdx >= 1 ? [`playwright-w${winIdx}`] : [];
+
+              // Synchronously sets `McpHostService.boxServersTurn = { ctx: stepCtx, agentId }`
+              // and triggers `hostMcp.reconcileBoxServers()`, which `origListBoxServers` awaits
+              // to completion through `_ensureBoxServersPushed()` + `boxMcpExec.listTools(...)`.
+              const primePromise = Promise.resolve(
+                origMcpForAgent(agentId).getTools(stepCtx),
+              ).catch(() => []);
+              await origListBoxServers(targetServerIds);
+              await primePromise;
+
+              if (typeof winIdx === "number" && winIdx >= 1) {
+                const settledSrv = discoveredBoxStateServers.get(`playwright-w${winIdx}`);
+                if (
+                  settledSrv?.status === "connected" &&
+                  Array.isArray(settledSrv.tools) &&
+                  settledSrv.tools.length > 0
+                ) {
+                  reconciledWindowByAgent.set(agentId, winIdx);
+                }
+              }
+            } catch (err) {
+              const msg = err instanceof Error ? err.message : String(err);
+              options?.log?.(
+                `[ogbs:mcp] box MCP server reconciliation degraded for agent "${agentId}": ${msg}`,
+                "warn",
+              );
+            } finally {
+              syncDiscoveryDepth -= 1;
+              internalReconcileDepth -= 1;
+              activeReconcileAgentId = prevActive;
+            }
+          });
+          reconcileSerialChain = runStep.then(
+            () => undefined,
+            () => undefined,
+          );
+          await runStep;
+        })();
+
+        inFlightReconcileByAgent.set(agentId, task);
+        try {
+          await runWithBoundedReconcileTimeout(() => task, reconcileTimeoutMs, ctx?.signal);
+        } finally {
+          if (inFlightReconcileByAgent.get(agentId) === task) {
+            inFlightReconcileByAgent.delete(agentId);
+          }
+        }
+      };
+
+      const selectStateServersForAgent = (agentId: string): any[] => {
+        const winIdx =
+          typeof realBox?.getAgentWindowIndex === "function"
+            ? realBox.getAgentWindowIndex(agentId)
+            : undefined;
+        const selected: any[] = [];
+        const playwrightCandidates: any[] = [];
+
+        for (const [sid, srv] of discoveredBoxStateServers.entries()) {
+          const parsedWin = parsePlaywrightBoxWindowIndex(sid);
+          if (parsedWin !== undefined) {
+            playwrightCandidates.push(srv);
+            if (winIdx !== undefined && parsedWin === winIdx) {
+              selected.push(srv);
+            }
+          } else if (pushedServerNames.has(sid)) {
+            selected.push(srv);
+          }
+        }
+
+        if (
+          winIdx === undefined &&
+          playwrightCandidates.length === 1 &&
+          !selected.includes(playwrightCandidates[0])
+        ) {
+          selected.push(playwrightCandidates[0]);
+        }
+
+        return selected;
+      };
+
+      const mergeDiscoveredBoxToolsForAgent = (
+        agentId: string,
+        baseTools: readonly any[],
+      ): any[] => {
+        const merged = Array.isArray(baseTools) ? [...baseTools] : [];
+        const seenKeys = new Set<string>(
+          merged.map((t) => `${String(t?.providerIdentifier ?? "")}::${String(t?.toolName ?? t?.name ?? "")}`),
+        );
+        for (const stateSrv of selectStateServersForAgent(agentId)) {
+          if (stateSrv?.status === "error") {
+            continue;
+          }
+          for (const tool of normalizeStateServerTools(stateSrv)) {
+            const dedupeKey = `${tool.providerIdentifier}::${tool.toolName}`;
+            if (!seenKeys.has(dedupeKey)) {
+              seenKeys.add(dedupeKey);
+              merged.push(tool);
+            }
+          }
+        }
+        return merged;
+      };
+
+      const buildBoxInstalledServerSummaries = (): Array<Record<string, any>> => {
+        const rows: Array<Record<string, any>> = [];
+        for (const [sid, srv] of discoveredBoxStateServers.entries()) {
+          if (parsePlaywrightBoxWindowIndex(sid) === undefined && !pushedServerNames.has(sid)) {
+            continue;
+          }
+          const winIdx = parsePlaywrightBoxWindowIndex(sid) ?? 1;
+          const rawStatus = String(srv?.status ?? "connected");
+          const status =
+            rawStatus === "error"
+              ? "error"
+              : rawStatus === "loading"
+                ? "initializing"
+                : "connected";
+          const toolCount = Array.isArray(srv?.tools) ? srv.tools.length : 0;
+          rows.push({
+            id: `-${winIdx}`,
+            name: sid,
+            serverIdentifier: sid,
+            accountKey: "default",
+            isTeamServer: false,
+            status,
+            ...(typeof srv?.errorMessage === "string" && srv.errorMessage.length > 0
+              ? { statusDetail: srv.errorMessage }
+              : {}),
+            transport: "stdio",
+            toolCount,
+            customInstructions: "",
+          });
+        }
+        return rows;
+      };
+
+      const wrapExecutorForAgent = (baseExecutor: any, agentId?: string) => {
+        if (!baseExecutor || typeof baseExecutor.execute !== "function") {
+          return baseExecutor;
+        }
+        return {
+          ...baseExecutor,
+          isBackendRouted: (provider: string) =>
+            baseExecutor.isBackendRouted?.(
+              normalizeDirectPlaywrightProviderIdentifier(provider) ?? provider,
+            ) === true,
+          execute: async (execCtx: SandContext, mcpArgs: any, execOpts?: unknown) => {
+            const normalizedProvider = normalizeDirectPlaywrightProviderIdentifier(
+              mcpArgs?.providerIdentifier,
+            );
+            if (
+              mcpArgs &&
+              typeof mcpArgs === "object" &&
+              normalizedProvider !== undefined &&
+              mcpArgs.providerIdentifier !== normalizedProvider
+            ) {
+              mcpArgs.providerIdentifier = normalizedProvider;
+            }
+            const effectiveAgentId = agentId ?? readMcpAgentIdFromContext(execCtx);
+            const taggedCtx = withMcpAgentIdContext(execCtx, effectiveAgentId);
+            if (
+              effectiveAgentId &&
+              parsePlaywrightBoxWindowIndex(
+                normalizedProvider ?? mcpArgs?.serverIdentifier,
+              ) !== undefined
+            ) {
+              await ensureBoxReconciledForAgent(taggedCtx, effectiveAgentId);
+            }
+            if (effectiveAgentId) {
+              routingSandBox?.setActiveMcpAgentId(effectiveAgentId);
+            }
+            return await baseExecutor.execute(taggedCtx, mcpArgs, execOpts);
+          },
+        };
+      };
+
+      const parseCallToolArgs = (
+        firstArg: unknown,
+        secondArg?: unknown,
+        thirdArg?: unknown,
+        fourthArg?: unknown,
+      ): {
+        ctx: SandContext;
+        serverIdentifier: string;
+        toolName: string;
+        argsObj: Record<string, unknown>;
+        toolCallId: string;
+        mcpConfigJson?: string;
+      } => {
+        if (typeof firstArg === "string" && typeof secondArg === "string") {
+          const argsObj =
+            thirdArg && typeof thirdArg === "object" && !Array.isArray(thirdArg)
+              ? (thirdArg as Record<string, unknown>)
+              : {};
+          const maybeCtx =
+            fourthArg && typeof fourthArg === "object" && "signal" in (fourthArg as any)
+              ? (fourthArg as SandContext)
+              : createContext();
+          return {
+            ctx: maybeCtx,
+            serverIdentifier: firstArg.trim(),
+            toolName: secondArg.trim(),
+            argsObj,
+            toolCallId: crypto.randomUUID(),
+          };
+        }
+
+        const hasLeadingCtx =
+          firstArg !== null &&
+          typeof firstArg === "object" &&
+          "signal" in (firstArg as any) &&
+          typeof (firstArg as any).with === "function" &&
+          secondArg !== null &&
+          typeof secondArg === "object";
+        const spec = (hasLeadingCtx ? secondArg : firstArg) as McpAgentToolCallInput;
+        const resolvedCtx = hasLeadingCtx
+          ? (firstArg as SandContext)
+          : spec?.ctx ?? createContext();
+        const serverIdentifier = String(
+          spec?.serverIdentifier ?? spec?.server ?? spec?.providerIdentifier ?? "",
+        ).trim();
+        const toolName = String((spec as any)?.toolName ?? (spec as any)?.name ?? "").trim();
+        if (!serverIdentifier || !toolName) {
+          throw new Error(
+            "mcpForAgent.callTool requires non-empty serverIdentifier (or server) and toolName",
+          );
+        }
+        const rawArguments = spec?.args ?? spec?.arguments ?? {};
+        const argsObj =
+          rawArguments && typeof rawArguments === "object" && !Array.isArray(rawArguments)
+            ? (rawArguments as Record<string, unknown>)
+            : {};
+        return {
+          ctx: resolvedCtx,
+          serverIdentifier,
+          toolName,
+          argsObj,
+          toolCallId:
+            typeof spec?.toolCallId === "string" && spec.toolCallId.trim().length > 0
+              ? spec.toolCallId.trim()
+              : crypto.randomUUID(),
+          ...(typeof spec?.mcpConfigJson === "string" ? { mcpConfigJson: spec.mcpConfigJson } : {}),
+        };
+      };
+
+      const wrappedMcpForAgent = (agentId: string) => {
+        const trimmedAgentId = String(agentId ?? "").trim();
+        if (trimmedAgentId.length > 0) {
+          lastKnownAgentId = trimmedAgentId;
+        }
+        const origAgentMcp = origMcpForAgent(agentId);
+
+        const getTools = async (ctx?: SandContext, mcpConfigJson?: string) => {
+          const taggedCtx = withMcpAgentIdContext(ctx ?? createContext(), trimmedAgentId);
+          if (await isBoxAvailable(trimmedAgentId)) {
+            await ensureBoxReconciledForAgent(taggedCtx, trimmedAgentId);
+          }
+          const baseTools = await origAgentMcp.getTools(taggedCtx, mcpConfigJson);
+          if (mcpConfigJson !== undefined || !(await isBoxAvailable(trimmedAgentId))) {
+            return baseTools;
+          }
+          return mergeDiscoveredBoxToolsForAgent(trimmedAgentId, baseTools);
+        };
+
+        const createExecutor = (
+          persistImage?: unknown,
+          spillLargeText?: unknown,
+          auditIdentity?: { agentId?: string; [key: string]: unknown },
+          mcpConfigJson?: string,
+          ...rest: unknown[]
+        ) => {
+          const effectiveIdentity =
+            auditIdentity && typeof auditIdentity === "object"
+              ? { agentId: trimmedAgentId, ...auditIdentity }
+              : { agentId: trimmedAgentId };
+          const baseExec = origAgentMcp.createExecutor(
+            persistImage,
+            spillLargeText,
+            effectiveIdentity,
+            mcpConfigJson,
+            ...rest,
+          );
+          return wrapExecutorForAgent(baseExec, effectiveIdentity.agentId);
+        };
+
+        const createStateExecutor = (mcpConfigJson?: string) => {
+          const baseStateExec = origAgentMcp.createStateExecutor(mcpConfigJson);
+          return {
+            async execute(stateCtx: SandContext, stateArgs: any) {
+              const taggedCtx = withMcpAgentIdContext(
+                stateCtx ?? createContext(),
+                trimmedAgentId,
+              );
+              if (mcpConfigJson === undefined && (await isBoxAvailable(trimmedAgentId))) {
+                await ensureBoxReconciledForAgent(taggedCtx, trimmedAgentId);
+              }
+              const res = await baseStateExec.execute(taggedCtx, stateArgs);
+              if (
+                mcpConfigJson === undefined &&
+                res?.result?.case === "success" &&
+                res.result.value &&
+                (await isBoxAvailable(trimmedAgentId))
+              ) {
+                const servers: any[] = Array.isArray(res.result.value.servers)
+                  ? res.result.value.servers
+                  : (res.result.value.servers = []);
+                const existingIds = new Set(
+                  servers.map((s) => String(s?.serverIdentifier ?? "")),
+                );
+                const requestedFilter: Set<string> | undefined =
+                  Array.isArray(stateArgs?.serverIdentifiers) &&
+                  stateArgs.serverIdentifiers.length > 0
+                    ? new Set(stateArgs.serverIdentifiers.map((x: unknown) => String(x)))
+                    : undefined;
+
+                for (const boxSrv of selectStateServersForAgent(trimmedAgentId)) {
+                  const sid = String(boxSrv?.serverIdentifier ?? "");
+                  if (!sid || existingIds.has(sid)) {
+                    continue;
+                  }
+                  if (requestedFilter && !requestedFilter.has(sid)) {
+                    continue;
+                  }
+                  if (parsePlaywrightBoxWindowIndex(sid) !== undefined && typeof boxSrv.clone === "function") {
+                    const cloned = boxSrv.clone();
+                    cloned.serverName = `${OGBS_BOX_MCP_DISPLAY_PREFIX}${sid}`;
+                    servers.push(cloned);
+                  } else {
+                    servers.push(boxSrv);
+                  }
+                  existingIds.add(sid);
+                }
+              }
+              return res;
+            },
+          };
+        };
+
+        const callTool = async (
+          firstArg: unknown,
+          secondArg?: unknown,
+          thirdArg?: unknown,
+          fourthArg?: unknown,
+        ) => {
+          const parsed = parseCallToolArgs(firstArg, secondArg, thirdArg, fourthArg);
+          const normalizedServer =
+            normalizeDirectPlaywrightProviderIdentifier(parsed.serverIdentifier) ??
+            parsed.serverIdentifier;
+          const taggedCtx = withMcpAgentIdContext(parsed.ctx, trimmedAgentId);
+          if (await isBoxAvailable(trimmedAgentId)) {
+            await ensureBoxReconciledForAgent(taggedCtx, trimmedAgentId);
+          }
+          routingSandBox?.setActiveMcpAgentId(trimmedAgentId);
+          const executor = createExecutor(
+            undefined,
+            undefined,
+            { agentId: trimmedAgentId },
+            parsed.mcpConfigJson,
+          );
+          const protoArgs = Object.fromEntries(
+            Object.entries(parsed.argsObj).map(([k, v]) => [k, Value.fromJson(v as any)]),
+          );
+          return await executor.execute(taggedCtx, {
+            name: `${normalizedServer}-${parsed.toolName}`,
+            toolName: parsed.toolName,
+            providerIdentifier: normalizedServer,
+            serverIdentifier: normalizedServer,
+            toolCallId: parsed.toolCallId,
+            args: protoArgs,
+          });
+        };
+
+        return {
+          ...origAgentMcp,
+          getTools,
+          findTool: async (query: {
+            providerIdentifier: string;
+            toolName: string;
+            mcpConfigJson?: string;
+          }) => {
+            const normalizedProvider =
+              normalizeDirectPlaywrightProviderIdentifier(query.providerIdentifier) ??
+              query.providerIdentifier;
+            const tools = await getTools(createContext(), query.mcpConfigJson);
+            return tools.find(
+              (tool: any) =>
+                tool.providerIdentifier === normalizedProvider &&
+                (tool.toolName === query.toolName || tool.name === query.toolName),
+            );
+          },
+          readResource: async (readArgs: {
+            providerIdentifier: string;
+            uri: string;
+            agentId?: string;
+          }) => {
+            const taggedCtx = withMcpAgentIdContext(createContext(), trimmedAgentId);
+            if (await isBoxAvailable(trimmedAgentId)) {
+              await ensureBoxReconciledForAgent(taggedCtx, trimmedAgentId);
+            }
+            routingSandBox?.setActiveMcpAgentId(trimmedAgentId);
+            return await origAgentMcp.readResource({
+              ...readArgs,
+              agentId: readArgs?.agentId ?? trimmedAgentId,
+            });
+          },
+          createExecutor,
+          createStateExecutor,
+          callTool,
+        };
+      };
+
+      const wrappedManagement =
+        baseApi.management && typeof baseApi.management === "object"
+          ? {
+              ...baseApi.management,
+              listInstalled: async () => {
+                const candidateAgent = resolveCandidateAgentId();
+                if (candidateAgent && (await isBoxAvailable(candidateAgent))) {
+                  await ensureBoxReconciledForAgent(createContext(), candidateAgent);
+                }
+                const baseInstalled = await baseApi.management.listInstalled();
+                if (!(await isBoxAvailable(candidateAgent))) {
+                  return baseInstalled;
+                }
+                const rows = Array.isArray(baseInstalled) ? [...baseInstalled] : [];
+                const existingIds = new Set(
+                  rows.map((r: any) => String(r?.serverIdentifier ?? "")),
+                );
+                for (const extra of buildBoxInstalledServerSummaries()) {
+                  if (!existingIds.has(extra.serverIdentifier)) {
+                    existingIds.add(extra.serverIdentifier);
+                    rows.push(extra);
+                  }
+                }
+                return rows;
+              },
+            }
+          : baseApi.management;
+
+      return {
+        ...baseApi,
+        mcp: {
+          ...baseApi.mcp,
+          createExecutor: (
+            persistImage?: unknown,
+            spillLargeText?: unknown,
+            auditIdentity?: { agentId?: string; [key: string]: unknown },
+            mcpConfigJson?: string,
+            ...rest: unknown[]
+          ) =>
+            wrapExecutorForAgent(
+              baseApi.mcp.createExecutor(
+                persistImage,
+                spillLargeText,
+                auditIdentity,
+                mcpConfigJson,
+                ...rest,
+              ),
+              auditIdentity?.agentId,
+            ),
+        },
+        mcpForAgent: wrappedMcpForAgent,
+        management: wrappedManagement,
+        listDisplayServers: async () => {
+          const candidateAgent = resolveCandidateAgentId();
+          if (candidateAgent && (await isBoxAvailable(candidateAgent))) {
+            await ensureBoxReconciledForAgent(createContext(), candidateAgent);
+          }
+          const baseState = await origListDisplayServers();
+          if (!(await isBoxAvailable(candidateAgent))) {
+            return baseState;
+          }
+          const servers = Array.isArray(baseState?.servers) ? [...baseState.servers] : [];
+          const existingIds = new Set(
+            servers.map((s: any) => String(s?.serverIdentifier ?? "")),
+          );
+          for (const extra of buildBoxInstalledServerSummaries()) {
+            if (!existingIds.has(extra.serverIdentifier)) {
+              existingIds.add(extra.serverIdentifier);
+              servers.push(extra);
+            }
+          }
+          return {
+            ...(baseState && typeof baseState === "object" ? baseState : {}),
+            servers,
+          };
+        },
+        listBoxServers: async (serverIdentifiers?: readonly string[]) => {
+          const candidateAgent = resolveCandidateAgentId();
+          if (candidateAgent && (await isBoxAvailable(candidateAgent))) {
+            await ensureBoxReconciledForAgent(createContext(), candidateAgent);
+          }
+          syncDiscoveryDepth += 1;
+          try {
+            return await origListBoxServers(serverIdentifiers ?? []);
+          } finally {
+            syncDiscoveryDepth -= 1;
+          }
+        },
+        ensureAgentBoxReady: async (agentId: string, ctx?: SandContext) => {
+          await ensureBoxReconciledForAgent(ctx ?? createContext(), agentId);
+        },
+      };
+    },
+  });
+}
+
+// ============================================================================
 // Complete 55-Plugin `OpenHostExtensionRegistry` Builder
 // ============================================================================
 
@@ -1487,11 +2500,18 @@ export function createOpenHostExtensionRegistry(
       debounceMs: options?.transcriptPublishDebounceMs,
     });
 
+  const mcpDecl: HostExtensionDeclaration = createOpenMcpExtensionDeclaration(
+    origById.get(HostExtensions.Mcp)!,
+    options,
+  );
+
   const declarations: HostExtensionDeclaration[] = [];
 
   for (const orig of hostExtensionRegistry) {
     const id = orig.id as HostExtensionId;
-    if (retainedSet.has(id)) {
+    if (id === HostExtensions.Mcp) {
+      declarations.push(mcpDecl);
+    } else if (retainedSet.has(id)) {
       declarations.push(orig);
     } else if (id === HostExtensions.Inference) {
       declarations.push(inferenceDecl);
@@ -1756,7 +2776,7 @@ export async function bootOpenSandHost(
     }
     routingTurnExecutionProvider = new RoutingTurnExecutionProvider({
       config,
-      defaultProvider,
+      defaultProvider: wrapDefaultTurnExecutionProviderForBoxMcp(defaultProvider, targetHost),
       supervisor: acpSupervisor,
       mcpBridge: internalMcpBridge,
       steerCoordinator: acpSteerCoordinator,
@@ -1796,7 +2816,7 @@ export async function bootOpenSandHost(
       .api<TurnExecutionProvider>(HostExtensions.TurnExecution);
     routingTurnExecutionProvider = new RoutingTurnExecutionProvider({
       config,
-      defaultProvider: fallbackExec,
+      defaultProvider: wrapDefaultTurnExecutionProviderForBoxMcp(fallbackExec, sandHost),
       supervisor: acpSupervisor,
       mcpBridge: internalMcpBridge,
       steerCoordinator: acpSteerCoordinator,

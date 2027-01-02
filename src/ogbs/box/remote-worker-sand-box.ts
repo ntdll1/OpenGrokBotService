@@ -457,6 +457,52 @@ function ensureSandContext(ctx: SandContext | undefined | null, fallbackName?: s
   return createDetachedSandContext(fallbackName);
 }
 
+const PLAYWRIGHT_BOX_MCP_SERVER_PATTERN = /^playwright(?:-proxy)?-w(0|[1-9]\d*)$/;
+const CDP_READY_RECHECK_TTL_MS = 5_000;
+
+export function parsePlaywrightBoxWindowIndex(
+  serverIdentifier: string | undefined,
+): number | undefined {
+  if (typeof serverIdentifier !== "string") {
+    return undefined;
+  }
+  const normalized = serverIdentifier.startsWith("ogbs-box:")
+    ? serverIdentifier.slice("ogbs-box:".length)
+    : serverIdentifier;
+  const digits = PLAYWRIGHT_BOX_MCP_SERVER_PATTERN.exec(normalized)?.[1];
+  return digits === undefined ? undefined : Number(digits);
+}
+
+export const OGBS_MCP_AGENT_ID_CONTEXT_KEY = Object.freeze({
+  symbol: Symbol.for("ogbs.mcp.agentId"),
+  defaultValue: undefined as string | undefined,
+});
+
+export function withMcpAgentIdContext(
+  ctx: SandContext | undefined | null,
+  agentId: string | undefined,
+): SandContext {
+  const effective = ensureSandContext(ctx, "ogbsMcpAgent");
+  const trimmed = typeof agentId === "string" ? agentId.trim() : "";
+  if (trimmed.length === 0) {
+    return effective;
+  }
+  const withFn = (effective as { with?: (k: unknown, v: unknown) => SandContext }).with;
+  return typeof withFn === "function"
+    ? withFn.call(effective, OGBS_MCP_AGENT_ID_CONTEXT_KEY, trimmed)
+    : effective;
+}
+
+export function readMcpAgentIdFromContext(
+  ctx: SandContext | undefined | null,
+): string | undefined {
+  if (!ctx || typeof (ctx as any).get !== "function") {
+    return undefined;
+  }
+  const val = (ctx as any).get(OGBS_MCP_AGENT_ID_CONTEXT_KEY);
+  return typeof val === "string" && val.trim().length > 0 ? val.trim() : undefined;
+}
+
 function buildShellExecArgs(input: {
   command: string;
   name: string;
@@ -521,6 +567,85 @@ function buildBrowserDriverBootstrapShellCommand(options: {
   sourceModulePath: string;
   targetDriverPath: string;
 }): string {
+  const playwrightMcpBootstrapScript = [
+    'const fs = require("node:fs");',
+    'const path = require("node:path");',
+    'const cp = require("node:child_process");',
+    "const candidates = [];",
+    'const tryPush = (p) => { if (p && fs.existsSync(p)) candidates.push(p); };',
+    'tryPush("/usr/local/lib/sand-playwright-mcp/current/node_modules/@playwright/mcp/cli.js");',
+    'for (const root of ["/usr/local/lib/pnpm", "/usr/local/lib/sand-playwright-mcp"]) {',
+    "  if (!fs.existsSync(root)) continue;",
+    "  const walk = (dir, depth) => {",
+    "    if (depth > 5) return;",
+    "    let entries = [];",
+    "    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }",
+    "    for (const ent of entries) {",
+    "      const full = path.join(dir, ent.name);",
+    '      if (ent.name === "cli.js" && dir.endsWith(path.join("@playwright", "mcp"))) { candidates.push(full); return; }',
+    "      if (ent.isDirectory() || ent.isSymbolicLink()) walk(full, depth + 1);",
+    "    }",
+    "  };",
+    "  walk(root, 0);",
+    "}",
+    'tryPush("/usr/local/lib/node_modules/@playwright/mcp/cli.js");',
+    'tryPush("/usr/lib/node_modules/@playwright/mcp/cli.js");',
+    'if (candidates.length === 0 && fs.existsSync("/opt/sand/sand-host/playwright-mcp")) {',
+    '  const tarDir = "/opt/sand/sand-host/playwright-mcp";',
+    "  const files = fs.readdirSync(tarDir);",
+    '  const mcpTgz = files.find((f) => /^playwright-mcp-.*\\.tgz$/.test(f));',
+    '  const coreTgz = files.find((f) => /^playwright-core-.*\\.tgz$/.test(f));',
+    "  if (mcpTgz && coreTgz) {",
+    '    const destRoot = "/usr/local/lib/ogbs-playwright-mcp/node_modules";',
+    "    try {",
+    '      fs.mkdirSync(path.join(destRoot, "@playwright/mcp"), { recursive: true });',
+    '      fs.mkdirSync(path.join(destRoot, "playwright-core"), { recursive: true });',
+    '      cp.execFileSync("tar", ["-xzf", path.join(tarDir, mcpTgz), "-C", path.join(destRoot, "@playwright/mcp"), "--strip-components=1", "--no-same-owner"]);',
+    '      cp.execFileSync("tar", ["-xzf", path.join(tarDir, coreTgz), "-C", path.join(destRoot, "playwright-core"), "--strip-components=1", "--no-same-owner"]);',
+    '      tryPush(path.join(destRoot, "@playwright/mcp/cli.js"));',
+    "    } catch {}",
+    "  }",
+    "}",
+    "const cliPath = candidates[0];",
+    "if (cliPath) {",
+    "  const pkgDir = path.dirname(cliPath);",
+    "  const nodeModulesDir = path.resolve(pkgDir, '..', '..');",
+    "  const pnpmSharedDir = path.resolve(nodeModulesDir, '..', '..', 'node_modules');",
+    "  const nodePathVal = [path.join(pkgDir, 'node_modules'), nodeModulesDir, pnpmSharedDir].filter((p) => fs.existsSync(p)).join(':');",
+    '  const wrapper = `#!/bin/sh\\n# ogbs-cwd-safe-v2\\ncd /workspace 2>/dev/null || cd /tmp 2>/dev/null || cd /\\nexport NODE_PATH="${nodePathVal}\\${NODE_PATH:+:\\$NODE_PATH}"\\nexec node "${cliPath}" "$@"\\n`;',
+    '  const binDest = "/usr/local/bin/playwright-mcp";',
+    '  const stageTmp = `/tmp/ogbs-playwright-mcp-${process.pid}-${Date.now()}.tmp`;',
+    "  try {",
+    '    fs.writeFileSync(stageTmp, wrapper, { encoding: "utf8", mode: 0o755 });',
+    "    let installed = false;",
+    "    try {",
+    '      fs.mkdirSync("/usr/local/bin", { recursive: true });',
+    '      const directTmp = `${binDest}.ogbs-${process.pid}-${Date.now()}.tmp`;',
+    '      fs.writeFileSync(directTmp, wrapper, { encoding: "utf8", mode: 0o755 });',
+    "      fs.renameSync(directTmp, binDest);",
+    "      installed = true;",
+    "    } catch {}",
+    "    if (!installed) {",
+    "      try {",
+    '        cp.execFileSync("sudo", ["-n", "install", "-m", "0755", stageTmp, binDest], { stdio: "ignore" });',
+    "        installed = true;",
+    "      } catch {}",
+    "    }",
+    "    if (!installed) {",
+    "      try {",
+    '        const localBinDir = "/home/box/.local/bin";',
+    "        fs.mkdirSync(localBinDir, { recursive: true });",
+    '        const localDest = path.join(localBinDir, "playwright-mcp");',
+    '        fs.copyFileSync(stageTmp, localDest);',
+    "        fs.chmodSync(localDest, 0o755);",
+    "      } catch {}",
+    "    }",
+    "  } finally {",
+    "    try { fs.unlinkSync(stageTmp); } catch {}",
+    "  }",
+    "}",
+  ].join(" ");
+
   const nodeBootstrapScript = [
     'const fs = require("node:fs");',
     'const path = require("node:path");',
@@ -551,13 +676,16 @@ function buildBrowserDriverBootstrapShellCommand(options: {
   const quotedTarget = shellSingleQuote(options.targetDriverPath);
   const quotedSrcMod = shellSingleQuote(options.sourceModulePath);
   const quotedNodeCode = shellSingleQuote(nodeBootstrapScript);
+  const quotedPlaywrightCode = shellSingleQuote(playwrightMcpBootstrapScript);
 
   return [
+    'if [ ! -d /workspace ]; then mkdir -p /workspace 2>/dev/null || sudo -n mkdir -p /workspace 2>/dev/null || true; if id box >/dev/null 2>&1; then chown box:box /workspace 2>/dev/null || sudo -n chown box:box /workspace 2>/dev/null || true; fi; fi',
+    `if ! command -v playwright-mcp >/dev/null 2>&1 || ! playwright-mcp --version 2>/dev/null | grep -q '^Version ' || ! grep -q 'ogbs-cwd-safe-v2' "$(command -v playwright-mcp 2>/dev/null)" 2>/dev/null; then node -e ${quotedPlaywrightCode} 2>/dev/null || true; fi`,
     `if [ -s ${quotedTarget} ] && ! grep -qF 'OGBS_STRIPPED_SAND_BROWSER_DRIVER_PLACEHOLDER' ${quotedTarget} 2>/dev/null; then`,
-    "  exit 0;",
-    "fi;",
+    "  exit 0",
+    "fi",
     `node -e ${quotedNodeCode} ${quotedSrcMod} ${quotedTarget}`,
-  ].join(" ");
+  ].join("\n");
 }
 
 // ============================================================================
@@ -606,6 +734,7 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
   private seatAssignmentsLockChain: Promise<void> = Promise.resolve();
   private browserDriverBootstrapped = false;
   private browserDriverBootstrapInFlight: Promise<void> | undefined;
+  private readonly verifiedCdpReadyAtMs = new Map<number, number>();
 
   constructor(worker: WorkerEndpoint, options?: RemoteWorkerSandBoxOptions) {
     const readyTimeoutMs =
@@ -741,6 +870,7 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
   public resetBrowserDriverBootstrap(): void {
     this.browserDriverBootstrapped = false;
     this.browserDriverBootstrapInFlight = undefined;
+    this.verifiedCdpReadyAtMs.clear();
   }
 
   public isBrowserDriverBootstrapped(): boolean {
@@ -1563,6 +1693,9 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
         this.setForkWindowOwnerToken(windowIndex, alignedToken);
         const probeEp = this.forkRouterEndpoint(windowIndex, alignedToken);
         await (this as any).waitUntilReady(ctx, probeEp, this.forkReadyTimeoutMs);
+        await this.ensureForkWindowBrowserCdpReadyBestEffort(ctx, primaryAccessor, windowIndex, {
+          force: true,
+        });
         return alignedToken;
       } catch {
         await this.startOrReconcileForkWindow(ctx, primaryAccessor, windowIndex, targetToken, {
@@ -1582,6 +1715,9 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
           probeEp,
           Math.max(this.forkReadyTimeoutMs, DEFAULT_PRIMARY_READY_TIMEOUT_MS),
         );
+        await this.ensureForkWindowBrowserCdpReadyBestEffort(ctx, primaryAccessor, windowIndex, {
+          force: true,
+        });
         return alignedRetry;
       }
     })();
@@ -1725,6 +1861,11 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 
     if (windowIndex < FIRST_FORK_WINDOW_INDEX) {
       const primary = await this.ensureReady(effectiveCtx, agentId);
+      await this.ensureForkWindowBrowserCdpReadyBestEffort(
+        effectiveCtx,
+        primary.remoteAccessor as ExecutorResourceAccessor,
+        DEFAULT_PRIMARY_WINDOW_INDEX,
+      );
       return {
         windowIndex: DEFAULT_PRIMARY_WINDOW_INDEX,
         computerUse: primary.remoteAccessor,
@@ -1749,6 +1890,16 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       cached.ownerToken === expectedCachedOwner &&
       (await (this as any).pingBox(effectiveCtx, cached.endpoint))
     ) {
+      const lastVerified = this.verifiedCdpReadyAtMs.get(windowIndex) ?? 0;
+      if (Date.now() - lastVerified >= CDP_READY_RECHECK_TTL_MS) {
+        const primaryAccessor = (((this as any).createRemoteAccessor?.(this.primaryEndpoint()) ??
+          createBoxRemoteResourceAccessor(this.primaryEndpoint())) as ExecutorResourceAccessor);
+        await this.ensureForkWindowBrowserCdpReadyBestEffort(
+          effectiveCtx,
+          primaryAccessor,
+          windowIndex,
+        );
+      }
       return (this as any).reportWindowShells(effectiveCtx, cached.window);
     }
 
@@ -1865,6 +2016,7 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
       effectiveCtx,
       primaryAccessor,
       windowIndex,
+      { force: true },
     );
 
     const createAccessor = (ep: BoxTransportEndpoint): ExecutorResourceAccessor =>
@@ -1907,34 +2059,78 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
     ctx: SandContext,
     primaryAccessor: ExecutorResourceAccessor,
     windowIndex: number,
+    options?: { force?: boolean },
   ): Promise<void> {
+    if (options?.force !== true) {
+      const lastVerified = this.verifiedCdpReadyAtMs.get(windowIndex) ?? 0;
+      if (Date.now() - lastVerified < CDP_READY_RECHECK_TTL_MS) {
+        return;
+      }
+    }
     const cdpPort = 9222 + windowIndex;
+    const profileDir =
+      windowIndex >= FIRST_FORK_WINDOW_INDEX
+        ? `/home/box/chrome-profile/Fork-${windowIndex}`
+        : "/home/box/chrome-profile";
+    const xdgDir =
+      windowIndex >= FIRST_FORK_WINDOW_INDEX
+        ? `/tmp/xdg-runtime-box-${windowIndex}`
+        : "/tmp/xdg-runtime-box";
     try {
       const shell = primaryAccessor.get(shellExecutorResource);
       if (!shell || typeof shell.execute !== "function") {
         return;
       }
       const script = [
-        "if [ -x /usr/local/bin/box-chrome ] || [ -x /opt/google/chrome/chrome ]; then",
-        `  if ! curl -fsS --max-time 1 http://127.0.0.1:${cdpPort}/json/version >/dev/null 2>&1; then`,
-        "    for w in $(seq 1 30); do [ -x /usr/local/bin/box-chrome ] && break; sleep 0.1; done;",
-        "    if [ -x /usr/local/bin/box-chrome ]; then",
-        `      DISPLAY=:${windowIndex} setsid nohup /usr/local/bin/box-chrome --bwsi --no-first-run --no-default-browser-check about:blank >/tmp/ogbs-box-chrome-${windowIndex}.log 2>&1 </dev/null &`,
-        "    fi;",
-        `    for i in $(seq 1 70); do curl -fsS --max-time 1 http://127.0.0.1:${cdpPort}/json/version >/dev/null 2>&1 && break; sleep 0.1; done;`,
-        "  fi;",
+        'if [ ! -d /workspace ]; then mkdir -p /workspace 2>/dev/null || sudo -n mkdir -p /workspace 2>/dev/null || true; if id box >/dev/null 2>&1; then chown box:box /workspace 2>/dev/null || sudo -n chown box:box /workspace 2>/dev/null || true; fi; fi',
+        "cdp_ok() {",
+        "  if command -v curl >/dev/null 2>&1; then",
+        `    curl -fsS --max-time 1 http://127.0.0.1:${cdpPort}/json/version >/dev/null 2>&1`,
+        "  elif command -v node >/dev/null 2>&1; then",
+        `    node -e 'fetch("http://127.0.0.1:${cdpPort}/json/version").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' >/dev/null 2>&1`,
+        "  else",
+        "    return 1",
+        "  fi",
+        "}",
+        "if cdp_ok; then exit 0; fi",
+        `if [ ! -e /tmp/.X11-unix/X${windowIndex} ] && ! xdpyinfo -display :${windowIndex} >/dev/null 2>&1; then exit 0; fi`,
+        "if [ ! -x /usr/local/bin/box-chrome ] && { [ -x /opt/google/chrome/chrome ] || [ -x /usr/local/bin/start-desktop.sh ]; }; then",
+        "  for w in $(seq 1 50); do [ -x /usr/local/bin/box-chrome ] || cdp_ok && break; sleep 0.1; done",
         "fi",
-      ].join(" ");
-      await shell.execute(
+        "if ! cdp_ok && [ -x /usr/local/bin/box-chrome ]; then",
+        `  SAND_BOX_CDP_PORT_BASE=9222 SAND_CHROME_REMOTE_DEBUG_PORT=${cdpPort} DISPLAY=:${windowIndex} /usr/local/bin/box-chrome --sand-prepare >/tmp/ogbs-box-chrome-prepare-${windowIndex}.log 2>&1 || true`,
+        "fi",
+        "if ! cdp_ok; then",
+        '  CHROME_BIN=""',
+        "  for cand in /opt/google/chrome/chrome /usr/bin/google-chrome-stable /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do",
+        '    if [ -x "$cand" ]; then CHROME_BIN="$cand"; break; fi',
+        "  done",
+        '  if [ -n "$CHROME_BIN" ]; then',
+        `    mkdir -p ${profileDir} ${xdgDir} 2>/dev/null || true`,
+        `    if [ "$(id -u)" = "0" ] && id box >/dev/null 2>&1; then chown -R box:box ${profileDir} ${xdgDir} 2>/dev/null || true; chmod 700 ${profileDir} ${xdgDir} 2>/dev/null || true; fi`,
+        '    if [ "$(id -u)" = "0" ] && id box >/dev/null 2>&1 && command -v runuser >/dev/null 2>&1; then',
+        `      setsid nohup runuser -u box -- env -u TZ DISPLAY=:${windowIndex} HOME=/home/box XDG_RUNTIME_DIR=${xdgDir} "$CHROME_BIN" --no-sandbox --disable-dev-shm-usage --password-store=basic --no-first-run --no-default-browser-check --hide-crash-restore-bubble --enable-unsafe-swiftshader --user-data-dir=${profileDir} --remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1 about:blank >/tmp/ogbs-box-chrome-${windowIndex}.log 2>&1 </dev/null &`,
+        "    else",
+        `      DISPLAY=:${windowIndex} HOME=/home/box XDG_RUNTIME_DIR=${xdgDir} setsid nohup "$CHROME_BIN" --no-sandbox --disable-dev-shm-usage --password-store=basic --no-first-run --no-default-browser-check --hide-crash-restore-bubble --enable-unsafe-swiftshader --user-data-dir=${profileDir} --remote-debugging-port=${cdpPort} --remote-debugging-address=127.0.0.1 about:blank >/tmp/ogbs-box-chrome-${windowIndex}.log 2>&1 </dev/null &`,
+        "    fi",
+        "  fi",
+        "fi",
+        "for i in $(seq 1 150); do cdp_ok && exit 0; sleep 0.1; done",
+        "cdp_ok && exit 0 || exit 1",
+      ].join("\n");
+      const res = await shell.execute(
         ctx,
         buildShellExecArgs({
           command: `bash -lc ${shellSingleQuote(script)}`,
           name: "bash",
           workingDirectory: "/",
           toolCallId: `ogbs-ensure-fork-cdp-${windowIndex}`,
-          timeoutMs: 12_000,
+          timeoutMs: 25_000,
         }),
       );
+      if (res?.result?.case === "success" && res.result.value?.exitCode === 0) {
+        this.verifiedCdpReadyAtMs.set(windowIndex, Date.now());
+      }
     } catch {
       // Non-fatal best-effort warmup; mock workers without box-chrome proceed immediately.
     }
@@ -2125,6 +2321,7 @@ export class RemoteWorkerSandBox extends LoopbackSandBox {
 
     this.setForkWindowOwnerToken(windowIndex, undefined);
     this.activeForkEndpoints.delete(windowIndex);
+    this.verifiedCdpReadyAtMs.delete(windowIndex);
   }
 
   /**
@@ -2239,6 +2436,9 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
   private readonly windowLifecycleListeners = new Set<
     (event: RoutingAgentWindowLifecycleEvent) => void
   >();
+  private lastLoadedMcpConfigJson: string | undefined;
+  private readonly workerLoadedMcpConfigJson = new Map<string, string>();
+  private activeMcpTurnAgentId: string | undefined;
   private closed = false;
 
   constructor(pool: WorkerPoolRegistry, options?: RoutingWorkerSandBoxOptions) {
@@ -2531,6 +2731,186 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
     return first ? [this.getOrCreateWorkerEntry(first)] : [];
   }
 
+  public setActiveMcpAgentId(agentId: string | undefined): void {
+    const trimmed = typeof agentId === "string" ? agentId.trim() : "";
+    this.activeMcpTurnAgentId = trimmed.length > 0 ? trimmed : undefined;
+  }
+
+  public getActiveMcpAgentId(): string | undefined {
+    return this.activeMcpTurnAgentId;
+  }
+
+  public listAssignedAgentIds(): string[] {
+    const ids = new Set<string>();
+    for (const entry of this.workerBoxes.values()) {
+      const agentWindows: Map<string, number> | undefined = (entry.sharedBox as any).agentWindows;
+      if (agentWindows instanceof Map) {
+        for (const [agentId, winIdx] of agentWindows.entries()) {
+          if (typeof agentId === "string" && agentId.trim().length > 0 && typeof winIdx === "number") {
+            ids.add(agentId.trim());
+          }
+        }
+      }
+    }
+    return [...ids];
+  }
+
+  private getAssignedWindowSetForEntry(entry: CachedWorkerBoxEntry): Set<number> {
+    const indexes = new Set<number>();
+    const assigned = entry.sharedBox.getAssignedWindowIndexes();
+    if (Array.isArray(assigned)) {
+      for (const idx of assigned) {
+        if (typeof idx === "number") {
+          indexes.add(idx);
+        }
+      }
+    } else if (assigned instanceof Map) {
+      for (const idx of assigned.values()) {
+        if (typeof idx === "number") {
+          indexes.add(idx);
+        }
+      }
+    }
+    return indexes;
+  }
+
+  private filterMcpConfigForWorkerEntry(
+    entry: CachedWorkerBoxEntry,
+    configJson: string,
+    allEntries: readonly CachedWorkerBoxEntry[],
+  ): string {
+    try {
+      const parsed = JSON.parse(configJson) as {
+        mcpServers?: Record<string, unknown>;
+        [key: string]: unknown;
+      };
+      if (!parsed || typeof parsed !== "object" || !parsed.mcpServers || typeof parsed.mcpServers !== "object") {
+        return configJson;
+      }
+      const ownWindows = this.getAssignedWindowSetForEntry(entry);
+      const filteredServers: Record<string, unknown> = {};
+      for (const [serverName, serverCfg] of Object.entries(parsed.mcpServers)) {
+        const winIdx = parsePlaywrightBoxWindowIndex(serverName);
+        if (winIdx === undefined) {
+          filteredServers[serverName] = serverCfg;
+          continue;
+        }
+        const ownedHere =
+          ownWindows.has(winIdx) ||
+          (winIdx === DEFAULT_PRIMARY_WINDOW_INDEX && entry.remoteBox.maxWindows() === 1);
+        if (ownedHere) {
+          filteredServers[serverName] = serverCfg;
+          continue;
+        }
+        const ownedElsewhere = allEntries.some(
+          (other) => other !== entry && this.getAssignedWindowSetForEntry(other).has(winIdx),
+        );
+        if (!ownedElsewhere && allEntries.length === 1) {
+          filteredServers[serverName] = serverCfg;
+        }
+      }
+      return JSON.stringify({
+        ...parsed,
+        mcpServers: filteredServers,
+      });
+    } catch {
+      return configJson;
+    }
+  }
+
+  private async ensureWorkerEntryMcpConfigLoaded(
+    ctx: SandContext,
+    entry: CachedWorkerBoxEntry,
+    allEntries: readonly CachedWorkerBoxEntry[],
+  ): Promise<void> {
+    if (this.lastLoadedMcpConfigJson === undefined) {
+      return;
+    }
+    const targetConfigJson = this.filterMcpConfigForWorkerEntry(
+      entry,
+      this.lastLoadedMcpConfigJson,
+      allEntries,
+    );
+    if (this.workerLoadedMcpConfigJson.get(entry.workerId) === targetConfigJson) {
+      return;
+    }
+    await entry.sharedBox.loadMcpServers(ctx, targetConfigJson);
+    this.workerLoadedMcpConfigJson.set(entry.workerId, targetConfigJson);
+  }
+
+  private resolveTargetEntriesForMcpLoad(ctx: SandContext): CachedWorkerBoxEntry[] {
+    const entries = [...this.getActiveEntriesForBroadcast()];
+    const seen = new Set(entries.map((e) => e.workerId));
+    const ctxAgentId = readMcpAgentIdFromContext(ctx) ?? this.activeMcpTurnAgentId;
+    if (ctxAgentId) {
+      try {
+        const agentEntry =
+          this.lookupExistingEntryForAgent(ctxAgentId) ?? this.requireEntryForAgent(ctxAgentId);
+        if (!seen.has(agentEntry.workerId)) {
+          entries.unshift(agentEntry);
+          seen.add(agentEntry.workerId);
+        }
+      } catch {
+        // Fallback to active broadcast entries
+      }
+    }
+    return entries;
+  }
+
+  private resolveWorkerEntryForMcpCall(
+    ctx: SandContext | undefined,
+    serverIdentifier?: string,
+  ): CachedWorkerBoxEntry {
+    const targetWinIdx = parsePlaywrightBoxWindowIndex(serverIdentifier);
+    const agentId = readMcpAgentIdFromContext(ctx) ?? this.activeMcpTurnAgentId;
+    let agentEntry: CachedWorkerBoxEntry | undefined;
+
+    if (agentId) {
+      agentEntry = this.lookupExistingEntryForAgent(agentId);
+      if (agentEntry === undefined) {
+        const worker = this.resolveWorkerForAgent(agentId);
+        if (worker && worker.enabled) {
+          agentEntry = this.getOrCreateWorkerEntry(worker);
+        }
+      }
+      if (agentEntry !== undefined) {
+        if (targetWinIdx === undefined) {
+          return agentEntry;
+        }
+        const agentWin = agentEntry.sharedBox.getAgentWindowIndex(agentId);
+        if (
+          agentWin === targetWinIdx ||
+          this.getAssignedWindowSetForEntry(agentEntry).has(targetWinIdx)
+        ) {
+          return agentEntry;
+        }
+      }
+    }
+
+    const activeEntries = this.getActiveEntriesForBroadcast();
+    if (targetWinIdx !== undefined) {
+      for (const candidate of activeEntries) {
+        if (this.getAssignedWindowSetForEntry(candidate).has(targetWinIdx)) {
+          return candidate;
+        }
+      }
+    }
+
+    if (agentEntry !== undefined) {
+      return agentEntry;
+    }
+
+    const primary = activeEntries[0];
+    if (!primary) {
+      throw new WorkerAccessError({
+        message: "No enabled sandbox worker is available for MCP resource access",
+        statusCode: 503,
+        code: "NO_WORKER_AVAILABLE",
+      });
+    }
+    return primary;
+  }
+
   public async applyEnvironment(ctx: SandContext, update: BoxEnvironmentUpdate): Promise<void> {
     const effectiveCtx = ensureSandContext(ctx, "routingApplyEnvironment");
     const entries = this.getActiveEntriesForBroadcast();
@@ -2539,28 +2919,150 @@ export class RoutingWorkerSandBox implements IRoutingWorkerSandBox, IRemoteFileB
 
   public async loadMcpServers(ctx: SandContext, configJson: string): Promise<unknown> {
     const effectiveCtx = ensureSandContext(ctx, "routingLoadMcpServers");
-    const entries = this.getActiveEntriesForBroadcast();
+    this.lastLoadedMcpConfigJson = configJson;
+    const entries = this.resolveTargetEntriesForMcpLoad(effectiveCtx);
     if (entries.length === 0) {
       return [];
     }
     const results = await Promise.all(
-      entries.map((entry) => entry.sharedBox.loadMcpServers(effectiveCtx, configJson)),
+      entries.map(async (entry) => {
+        const workerConfig = this.filterMcpConfigForWorkerEntry(entry, configJson, entries);
+        const res = await entry.sharedBox.loadMcpServers(effectiveCtx, workerConfig);
+        this.workerLoadedMcpConfigJson.set(entry.workerId, workerConfig);
+        return res;
+      }),
     );
     return results[0];
   }
 
   public async mcpResourceAccessor(ctx: SandContext): Promise<ExecutorResourceAccessor> {
     const effectiveCtx = ensureSandContext(ctx, "routingMcpResourceAccessor");
-    const entries = this.getActiveEntriesForBroadcast();
-    const primary = entries[0];
-    if (!primary) {
-      throw new WorkerAccessError({
-        message: "No enabled sandbox worker is available for MCP resource access",
-        statusCode: 503,
-        code: "NO_WORKER_AVAILABLE",
-      });
-    }
-    return await primary.sharedBox.mcpResourceAccessor(effectiveCtx);
+    const primaryEntry = this.resolveWorkerEntryForMcpCall(effectiveCtx);
+    const primaryAccessor = await primaryEntry.sharedBox.mcpResourceAccessor(effectiveCtx);
+    const self = this;
+
+    return {
+      get<T = any>(resource: any): T {
+        const resourceName = typeof resource?.name === "string" ? resource.name : "";
+
+        if (resourceName === "mcp-executor") {
+          return {
+            isBackendRouted: () => false,
+            async execute(execCtx: SandContext, args: any, options?: unknown) {
+              const runCtx = ensureSandContext(execCtx, "routingMcpExecute");
+              const providerId =
+                typeof args?.providerIdentifier === "string" && args.providerIdentifier.length > 0
+                  ? args.providerIdentifier
+                  : typeof args?.serverIdentifier === "string"
+                    ? args.serverIdentifier
+                    : undefined;
+              const targetEntry = self.resolveWorkerEntryForMcpCall(runCtx, providerId);
+              const allEntries = self.resolveTargetEntriesForMcpLoad(runCtx);
+              await self.ensureWorkerEntryMcpConfigLoaded(runCtx, targetEntry, allEntries);
+              const targetAccessor = await targetEntry.sharedBox.mcpResourceAccessor(runCtx);
+              return await (targetAccessor.get(resource) as any).execute(runCtx, args, options);
+            },
+          } as unknown as T;
+        }
+
+        if (resourceName === "mcp-state-executor") {
+          return {
+            async execute(stateCtx: SandContext, args: any, options?: unknown) {
+              const runCtx = ensureSandContext(stateCtx, "routingMcpState");
+              const preferred = self.resolveWorkerEntryForMcpCall(runCtx);
+              const others = self
+                .resolveTargetEntriesForMcpLoad(runCtx)
+                .filter((e) => e.workerId !== preferred.workerId);
+              const orderedEntries = [preferred, ...others];
+
+              await Promise.all(
+                orderedEntries.map((entry) =>
+                  self.ensureWorkerEntryMcpConfigLoaded(runCtx, entry, orderedEntries),
+                ),
+              );
+
+              if (orderedEntries.length === 1) {
+                const acc = await orderedEntries[0]!.sharedBox.mcpResourceAccessor(runCtx);
+                return await (acc.get(resource) as any).execute(runCtx, args, options);
+              }
+
+              const settled = await Promise.allSettled(
+                orderedEntries.map(async (entry) => {
+                  const acc = await entry.sharedBox.mcpResourceAccessor(runCtx);
+                  return await (acc.get(resource) as any).execute(runCtx, args, options);
+                }),
+              );
+
+              let containerResult: any;
+              const mergedById = new Map<string, any>();
+              const rankStatus = (srv: any): number => {
+                const st = String(srv?.status ?? "");
+                const toolsLen = Array.isArray(srv?.tools) ? srv.tools.length : 0;
+                if (st === "connected" && toolsLen > 0) return 4;
+                if (st === "connected") return 3;
+                if (st === "loading") return 2;
+                if (st === "error") return 1;
+                return 0;
+              };
+
+              for (const outcome of settled) {
+                if (outcome.status !== "fulfilled") {
+                  continue;
+                }
+                const res = outcome.value;
+                if (res?.result?.case !== "success") {
+                  containerResult ??= res;
+                  continue;
+                }
+                containerResult ??= res;
+                const servers: any[] = Array.isArray(res.result.value?.servers)
+                  ? res.result.value.servers
+                  : [];
+                for (const srv of servers) {
+                  const id = String(srv?.serverIdentifier ?? "");
+                  if (!id) continue;
+                  const existing = mergedById.get(id);
+                  if (existing === undefined || rankStatus(srv) > rankStatus(existing)) {
+                    mergedById.set(id, srv);
+                  }
+                }
+              }
+
+              if (containerResult === undefined) {
+                const firstRejected = settled.find((o) => o.status === "rejected") as
+                  | PromiseRejectedResult
+                  | undefined;
+                if (firstRejected) {
+                  throw firstRejected.reason;
+                }
+                const acc = await preferred.sharedBox.mcpResourceAccessor(runCtx);
+                return await (acc.get(resource) as any).execute(runCtx, args, options);
+              }
+
+              if (containerResult?.result?.case === "success" && containerResult.result.value) {
+                containerResult.result.value.servers = [...mergedById.values()];
+              }
+              return containerResult;
+            },
+          } as unknown as T;
+        }
+
+        if (resourceName === "read-mcp-resource-executor") {
+          return {
+            async execute(readCtx: SandContext, args: any, options?: unknown) {
+              const runCtx = ensureSandContext(readCtx, "routingReadMcpResource");
+              const targetEntry = self.resolveWorkerEntryForMcpCall(runCtx, args?.server);
+              const allEntries = self.resolveTargetEntriesForMcpLoad(runCtx);
+              await self.ensureWorkerEntryMcpConfigLoaded(runCtx, targetEntry, allEntries);
+              const targetAccessor = await targetEntry.sharedBox.mcpResourceAccessor(runCtx);
+              return await (targetAccessor.get(resource) as any).execute(runCtx, args, options);
+            },
+          } as unknown as T;
+        }
+
+        return primaryAccessor.get(resource);
+      },
+    };
   }
 
   public listBoxes(): WorkerEndpoint[] {

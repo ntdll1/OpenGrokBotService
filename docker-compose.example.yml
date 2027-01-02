@@ -30,6 +30,8 @@ services:
       LISTEN_PORT: "8443"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://127.0.0.1:8443}"
       DATA_DIR: "/data"
+      MANAGED_SKILLS_DIR: "/app/config/managed-skills"
+      PROMPT_OVERRIDES_FILE: "/app/config/prompt-overrides.json"
       ADMIN_LOGIN_PASSWORD: "${ADMIN_LOGIN_PASSWORD:-change-me-admin-password}"
       JWT_SECRET: "${JWT_SECRET:-}"
       OIDC_JWKS_MODE: "${OIDC_JWKS_MODE:-false}"
@@ -69,6 +71,10 @@ services:
       - ogbs-data:/data
       # Mode 2 (default): mount pre-extracted `src/ported` read-only from host (`npm run extract:core`)
       - ./src/ported:/app/src/ported:ro
+      # Editable managed skills (19 unmodified builtin SKILL.md files by default) & optional prompt overrides
+      # mounted read-only; live edits on the host take effect on the next turn / Read without restarting
+      - ./config/managed-skills:/app/config/managed-skills:ro
+      - ./config/prompt-overrides.json:/app/config/prompt-overrides.json:ro
       # Mode 1 (alternative): remove `./src/ported:/app/src/ported:ro` above and either pre-populate
       # `/data/ported-cache` on `ogbs-data`, or mount a read-only official `sand-host` directory
       # (`E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`) and/or `ogbs-ported-cache`:

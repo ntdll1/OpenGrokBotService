@@ -43,6 +43,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 COPY tsconfig.json ./
 COPY bin ./bin
 COPY tools ./tools
+COPY config ./config
 COPY src ./src
 
 # Enforce zero proprietary runtime bundle in default/public image layers, normalize file permissions
@@ -50,6 +51,8 @@ COPY src ./src
 RUN if [ "${OGBS_ALLOW_PRIVATE_CORE_BAKE}" != "1" ]; then test ! -e /app/src/ported/e4c9fc7-core.cjs; fi \
   && test -f /app/src/ported/e4c9fc7-core.d.ts \
   && test -f /app/src/ported/e4c9fc7-core.d.cts \
+  && test -f /app/config/prompt-overrides.json \
+  && test -f /app/config/managed-skills/box-desktop/SKILL.md \
   && mkdir -p /app/src/ported /app/ported-cache /data \
   && chmod -R u+rwX,go+rX /app \
   && chmod 0755 /app/bin/ogbs-steer-hook.mjs /app/tools/extract-e4c9fc7.mjs \

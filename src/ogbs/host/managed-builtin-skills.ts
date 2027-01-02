@@ -227,6 +227,182 @@ export function serializeManagedSkillMarkdown(skill: ManagedBuiltinSkill): strin
   return lines.join("\n");
 }
 
+function parseFrontmatterScalarValue(rawVal: string): string {
+  const trimmed = rawVal.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") {
+        return parsed;
+      }
+    } catch {
+      // Fallback to unquoted slice if non-JSON escape sequence appears.
+    }
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed.length >= 2 && trimmed.startsWith("'") && trimmed.endsWith("'")) {
+    return trimmed.slice(1, -1).replace(/''/g, "'");
+  }
+  return trimmed;
+}
+
+export function parseManagedSkillMarkdown(
+  skillId: string,
+  markdownText: string,
+  fallback?: Partial<Pick<ManagedBuiltinSkill, "name" | "description" | "body">>,
+): ManagedBuiltinSkill {
+  const normalized = String(markdownText ?? "").replace(/\r\n/g, "\n");
+  const fmMatch = /^(?:\uFEFF)?---[ \t]*\n([\s\S]*?\n)?---[ \t]*(?:\n([\s\S]*))?$/.exec(
+    normalized,
+  );
+
+  let parsedName: string | undefined;
+  let parsedDescription: string | undefined;
+  let hasDescriptionKey = false;
+  let rawBody = normalized;
+
+  if (fmMatch !== null) {
+    const frontmatter = fmMatch[1] ?? "";
+    rawBody = fmMatch[2] ?? "";
+    for (const line of frontmatter.split("\n")) {
+      const trimmedLine = line.trim();
+      if (trimmedLine.length === 0 || trimmedLine.startsWith("#")) {
+        continue;
+      }
+      const kvMatch = /^([A-Za-z0-9_-]+)[ \t]*:[ \t]*(.*)$/.exec(line);
+      if (!kvMatch) {
+        continue;
+      }
+      const key = kvMatch[1]!;
+      const val = parseFrontmatterScalarValue(kvMatch[2] ?? "");
+      if (key === "name") {
+        parsedName = val;
+      } else if (key === "description") {
+        hasDescriptionKey = true;
+        parsedDescription = val;
+      }
+    }
+  }
+
+  const name =
+    parsedName !== undefined && parsedName.length > 0
+      ? parsedName
+      : (fallback?.name ?? skillId);
+  const description = hasDescriptionKey
+    ? (parsedDescription ?? "")
+    : (fallback?.description ?? "");
+  const trimmedBody = rawBody.trim();
+  const body =
+    trimmedBody.length > 0
+      ? trimmedBody
+      : (fallback?.body?.trim() || `# ${name}`);
+
+  return {
+    id: skillId,
+    name,
+    description,
+    body,
+  };
+}
+
+function safeIsFile(candidatePath: string): boolean {
+  try {
+    return fs.statSync(candidatePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function safeIsDirectory(candidatePath: string): boolean {
+  try {
+    return fs.statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+const scratchExternalSkillsDirMap = new Map<string, string>();
+let lastManagedSkillsFetchedAt = 0;
+
+export function registerExternalManagedSkillsDir(
+  sandRoot: string,
+  externalSkillsDir: string | undefined,
+): void {
+  const resolvedRoot = path.resolve(sandRoot);
+  if (typeof externalSkillsDir === "string" && externalSkillsDir.trim().length > 0) {
+    scratchExternalSkillsDirMap.set(resolvedRoot, path.resolve(externalSkillsDir.trim()));
+  } else {
+    scratchExternalSkillsDirMap.delete(resolvedRoot);
+  }
+}
+
+export function resolveExternalManagedSkillsDir(
+  sandRoot?: string,
+  externalSkillsDir?: string,
+): string | undefined {
+  if (typeof externalSkillsDir === "string" && externalSkillsDir.trim().length > 0) {
+    return path.resolve(externalSkillsDir.trim());
+  }
+  const resolvedSandRoot =
+    typeof sandRoot === "string" && sandRoot.trim().length > 0
+      ? path.resolve(sandRoot)
+      : undefined;
+  if (resolvedSandRoot !== undefined) {
+    const registered = scratchExternalSkillsDirMap.get(resolvedSandRoot);
+    if (registered !== undefined) {
+      return registered;
+    }
+  }
+  if (
+    typeof process.env.MANAGED_SKILLS_DIR === "string" &&
+    process.env.MANAGED_SKILLS_DIR.trim().length > 0
+  ) {
+    return path.resolve(process.env.MANAGED_SKILLS_DIR.trim());
+  }
+  if (
+    resolvedSandRoot !== undefined &&
+    typeof process.env.DATA_DIR === "string" &&
+    process.env.DATA_DIR.trim().length > 0
+  ) {
+    const envDataDir = path.resolve(process.env.DATA_DIR.trim());
+    if (resolvedSandRoot === path.join(envDataDir, "cursor-scratch")) {
+      return path.join(envDataDir, MANAGED_SKILLS_DIRNAME);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Seeds missing builtin `<id>/SKILL.md` files into a writable `${DATA_DIR}/managed-skills` directory
+ * (e.g. single-volume Fly.io `/data/managed-skills`) while strictly preserving any existing user-edited files.
+ */
+export function ensureDefaultDataManagedSkillsSeeded(targetSkillsDir: string): void {
+  const resolvedTarget = path.resolve(targetSkillsDir);
+  fs.mkdirSync(resolvedTarget, { recursive: true, mode: AGENT_READABLE_SKILL_DIR_MODE });
+  try {
+    fs.chmodSync(resolvedTarget, AGENT_READABLE_SKILL_DIR_MODE);
+  } catch {
+    // Ignore non-fatal chmod error.
+  }
+  for (const skill of BUILTIN_MANAGED_SKILLS) {
+    if (!isSafeSkillFolderId(skill.id)) {
+      continue;
+    }
+    const skillFilePath = path.join(resolvedTarget, skill.id, "SKILL.md");
+    if (fs.existsSync(skillFilePath)) {
+      continue;
+    }
+    const skillDir = path.dirname(skillFilePath);
+    fs.mkdirSync(skillDir, { recursive: true, mode: AGENT_READABLE_SKILL_DIR_MODE });
+    try {
+      fs.chmodSync(skillDir, AGENT_READABLE_SKILL_DIR_MODE);
+    } catch {
+      // Ignore non-fatal chmod error.
+    }
+    writeFileAtomicSync(skillFilePath, serializeManagedSkillMarkdown(skill));
+  }
+}
+
 function writeFileAtomicSync(
   targetPath: string,
   content: string,
@@ -270,6 +446,7 @@ export function readManagedSkillsCache(cacheDir: string): ManagedSkillsCacheSnap
 export function materializeManagedSkillFiles(
   cacheDir: string,
   skills: readonly ManagedBuiltinSkill[],
+  rawMarkdownById?: ReadonlyMap<string, string>,
 ): void {
   const resolvedCacheDir = path.resolve(cacheDir);
   const filesDir = path.join(resolvedCacheDir, MANAGED_SKILL_FILES_DIRNAME);
@@ -298,7 +475,7 @@ export function materializeManagedSkillFiles(
     } catch {
       // Ignore non-fatal chmod error.
     }
-    const content = serializeManagedSkillMarkdown(skill);
+    const content = rawMarkdownById?.get(skill.id) ?? serializeManagedSkillMarkdown(skill);
     writeFileAtomicSync(getManagedSkillFilePath(resolvedCacheDir, skill.id), content);
   }
 }
@@ -309,9 +486,13 @@ export function materializeManagedSkillFiles(
 export function writeManagedSkillsCache(
   cacheDir: string,
   skills: readonly ManagedBuiltinSkill[] = BUILTIN_MANAGED_SKILLS,
+  rawMarkdownById?: ReadonlyMap<string, string>,
 ): ManagedSkillsCacheSnapshot {
   const resolvedCacheDir = path.resolve(cacheDir);
-  const fetchedAt = Date.now();
+  const now = Date.now();
+  lastManagedSkillsFetchedAt =
+    now > lastManagedSkillsFetchedAt ? now : lastManagedSkillsFetchedAt + 1;
+  const fetchedAt = lastManagedSkillsFetchedAt;
   const body = `${JSON.stringify({ fetchedAt, skills }, null, 2)}\n`;
   fs.mkdirSync(resolvedCacheDir, { recursive: true, mode: AGENT_READABLE_SKILL_DIR_MODE });
   try {
@@ -320,45 +501,134 @@ export function writeManagedSkillsCache(
     // Ignore non-fatal chmod error.
   }
   writeFileAtomicSync(getManagedSkillsCachePath(resolvedCacheDir), body);
-  materializeManagedSkillFiles(resolvedCacheDir, skills);
+  materializeManagedSkillFiles(resolvedCacheDir, skills, rawMarkdownById);
   return { fetchedAt, skills };
 }
 
 /**
- * Ensures all 17 `GROK_BOT_BUILTIN_SKILL_IDS` (starting with `box-desktop`) and core managed
- * skills are materialized in `<sandRoot>/managed-skills/cache.json` and
- * `<sandRoot>/managed-skills/skills/<id>/SKILL.md`, preserving any extra custom managed skills.
+ * Ensures all 19 `BUILTIN_MANAGED_SKILLS` (starting with `box-desktop`) and any external
+ * `<id>/SKILL.md` overrides/additions are materialized and kept in sync with
+ * `<sandRoot>/managed-skills/cache.json` and `<sandRoot>/managed-skills/skills/<id>/SKILL.md`.
+ * Never writes into `externalSkillsDir` (100% safe for `:ro` bind mounts).
  */
 export function ensureBuiltinManagedSkillsMaterialized(
   sandRoot: string,
+  externalSkillsDir?: string,
 ): ManagedSkillsCacheSnapshot {
+  if (typeof externalSkillsDir === "string" && externalSkillsDir.trim().length > 0) {
+    registerExternalManagedSkillsDir(sandRoot, externalSkillsDir);
+  }
+  const effectiveExternalDir = resolveExternalManagedSkillsDir(sandRoot, externalSkillsDir);
   const cacheDir = getManagedSkillsDir(sandRoot);
   const existing = readManagedSkillsCache(cacheDir);
 
-  if (existing !== null) {
-    const existingById = new Map(existing.skills.map((s) => [s.id, s]));
-    const allBuiltinsReady =
-      existing.skills[0]?.id === GROK_BOT_BUILTIN_SKILL_IDS.boxDesktop &&
-      BUILTIN_MANAGED_SKILLS.every(
-        (b) =>
-          existingById.has(b.id) &&
-          fs.existsSync(getManagedSkillFilePath(cacheDir, b.id)),
-      );
-    if (allBuiltinsReady) {
-      return existing;
-    }
+  const builtinById = new Map(BUILTIN_MANAGED_SKILLS.map((s) => [s.id, s]));
+  const externalSkillsById = new Map<string, ManagedBuiltinSkill>();
+  const rawMarkdownById = new Map<string, string>();
+  const hasExternalDir =
+    effectiveExternalDir !== undefined && safeIsDirectory(effectiveExternalDir);
 
-    const merged: ManagedBuiltinSkill[] = [...BUILTIN_MANAGED_SKILLS];
-    const builtinIds = new Set(BUILTIN_MANAGED_SKILLS.map((s) => s.id));
-    for (const extra of existing.skills) {
-      if (!builtinIds.has(extra.id)) {
-        merged.push(extra);
+  if (hasExternalDir && effectiveExternalDir !== undefined) {
+    let entries: fs.Dirent[] = [];
+    try {
+      entries = fs.readdirSync(effectiveExternalDir, { withFileTypes: true });
+    } catch {
+      entries = [];
+    }
+    for (const entry of entries) {
+      if (!isSafeSkillFolderId(entry.name)) {
+        continue;
+      }
+      const entryPath = path.join(effectiveExternalDir, entry.name);
+      if (!entry.isDirectory() && !(entry.isSymbolicLink() && safeIsDirectory(entryPath))) {
+        continue;
+      }
+      const skillFilePath = path.join(entryPath, "SKILL.md");
+      if (!safeIsFile(skillFilePath)) {
+        continue;
+      }
+      try {
+        const rawMarkdown = fs.readFileSync(skillFilePath, "utf8").replace(/\r\n/g, "\n");
+        const parsed = parseManagedSkillMarkdown(
+          entry.name,
+          rawMarkdown,
+          builtinById.get(entry.name),
+        );
+        externalSkillsById.set(entry.name, parsed);
+        rawMarkdownById.set(entry.name, rawMarkdown);
+      } catch {
+        // Ignore unreadable external skill file and fall back cleanly.
       }
     }
-    return writeManagedSkillsCache(cacheDir, merged);
   }
 
-  return writeManagedSkillsCache(cacheDir, BUILTIN_MANAGED_SKILLS);
+  const desiredSkills: ManagedBuiltinSkill[] = BUILTIN_MANAGED_SKILLS.map(
+    (builtin) => externalSkillsById.get(builtin.id) ?? builtin,
+  );
+
+  if (hasExternalDir) {
+    const customIds = [...externalSkillsById.keys()]
+      .filter((id) => !builtinById.has(id))
+      .sort((a, b) => a.localeCompare(b));
+    for (const customId of customIds) {
+      desiredSkills.push(externalSkillsById.get(customId)!);
+    }
+  } else if (existing !== null) {
+    for (const extra of existing.skills) {
+      if (!builtinById.has(extra.id)) {
+        desiredSkills.push(extra);
+      }
+    }
+  }
+
+  if (existing !== null && existing.skills.length === desiredSkills.length) {
+    let allInSync = true;
+    for (let i = 0; i < desiredSkills.length; i++) {
+      const curr = existing.skills[i]!;
+      const want = desiredSkills[i]!;
+      if (
+        curr.id !== want.id ||
+        curr.name !== want.name ||
+        curr.description !== want.description ||
+        curr.body !== want.body
+      ) {
+        allInSync = false;
+        break;
+      }
+      const matFilePath = getManagedSkillFilePath(cacheDir, want.id);
+      const expectedFileContent =
+        rawMarkdownById.get(want.id) ?? serializeManagedSkillMarkdown(want);
+      try {
+        const actualContent = fs.readFileSync(matFilePath, "utf8").replace(/\r\n/g, "\n");
+        if (actualContent !== expectedFileContent) {
+          allInSync = false;
+          break;
+        }
+      } catch {
+        allInSync = false;
+        break;
+      }
+    }
+
+    if (allInSync) {
+      try {
+        const filesDir = path.join(path.resolve(cacheDir), MANAGED_SKILL_FILES_DIRNAME);
+        const wantedIds = new Set(desiredSkills.map((s) => s.id));
+        const presentEntries = fs.readdirSync(filesDir, { withFileTypes: true });
+        if (presentEntries.some((entry) => !wantedIds.has(entry.name))) {
+          allInSync = false;
+        }
+      } catch {
+        allInSync = false;
+      }
+    }
+
+    if (allInSync) {
+      return existing;
+    }
+  }
+
+  return writeManagedSkillsCache(cacheDir, desiredSkills, rawMarkdownById);
 }
 
 function extractSkillIdUnderRoots(
@@ -393,6 +663,7 @@ function extractSkillIdUnderRoots(
 export function extractManagedSkillIdFromPath(
   rawPath: string,
   sandRoot?: string,
+  externalSkillsDir?: string,
 ): string | undefined {
   const roots: string[] = [
     `${SAND_BOX_MODEL_VISIBLE_DATA_ROOT}/managed-skills/skills`,
@@ -400,6 +671,10 @@ export function extractManagedSkillIdFromPath(
   ];
   if (typeof sandRoot === "string" && sandRoot.trim().length > 0) {
     roots.push(path.join(path.resolve(sandRoot), MANAGED_SKILLS_DIRNAME, MANAGED_SKILL_FILES_DIRNAME));
+  }
+  const effectiveExternalDir = resolveExternalManagedSkillsDir(sandRoot, externalSkillsDir);
+  if (effectiveExternalDir !== undefined) {
+    roots.push(effectiveExternalDir);
   }
   return extractSkillIdUnderRoots(rawPath, roots);
 }
@@ -421,6 +696,7 @@ export function extractUserSkillIdFromPath(
 export function resolveHostManagedSkillFilePath(
   rawPath: string,
   sandRoot?: string,
+  externalSkillsDir?: string,
 ): { skillId: string; hostFilePath: string } | undefined {
   const effectiveSandRoot =
     typeof sandRoot === "string" && sandRoot.trim().length > 0
@@ -428,17 +704,27 @@ export function resolveHostManagedSkillFilePath(
       : typeof process.env.SAND_DATA_ROOT === "string" && process.env.SAND_DATA_ROOT.trim().length > 0
         ? path.resolve(process.env.SAND_DATA_ROOT)
         : undefined;
-  if (!effectiveSandRoot) {
+  const effectiveExternalDir = resolveExternalManagedSkillsDir(
+    effectiveSandRoot,
+    externalSkillsDir,
+  );
+  const skillId = extractManagedSkillIdFromPath(rawPath, effectiveSandRoot, effectiveExternalDir);
+  if (!skillId) {
     return undefined;
   }
-  const skillId = extractManagedSkillIdFromPath(rawPath, effectiveSandRoot);
-  if (!skillId) {
+  if (effectiveExternalDir !== undefined) {
+    const extSkillPath = path.join(effectiveExternalDir, skillId, "SKILL.md");
+    if (safeIsFile(extSkillPath)) {
+      return { skillId, hostFilePath: extSkillPath };
+    }
+  }
+  if (!effectiveSandRoot) {
     return undefined;
   }
   const cacheDir = getManagedSkillsDir(effectiveSandRoot);
   let hostFilePath = getManagedSkillFilePath(cacheDir, skillId);
   if (!fs.existsSync(hostFilePath)) {
-    ensureBuiltinManagedSkillsMaterialized(effectiveSandRoot);
+    ensureBuiltinManagedSkillsMaterialized(effectiveSandRoot, effectiveExternalDir);
     hostFilePath = getManagedSkillFilePath(cacheDir, skillId);
   }
   if (!fs.existsSync(hostFilePath)) {
@@ -569,9 +855,10 @@ export function readHostManagedSkillResult(
   args: { path?: string; [key: string]: unknown },
   sandRoot?: string,
   ctx?: SandContext,
+  externalSkillsDir?: string,
 ): Promise<any> | undefined {
   const requestedPath = typeof args?.path === "string" ? args.path : "";
-  const resolved = resolveHostManagedSkillFilePath(requestedPath, sandRoot);
+  const resolved = resolveHostManagedSkillFilePath(requestedPath, sandRoot, externalSkillsDir);
   if (!resolved) {
     return undefined;
   }
@@ -595,9 +882,10 @@ export function readHostManagedOrUserSkillResult(
   args: { path?: string; [key: string]: unknown },
   sandRoot?: string,
   ctx?: SandContext,
+  externalSkillsDir?: string,
 ): Promise<any> | undefined {
   return (
-    readHostManagedSkillResult(args, sandRoot, ctx) ??
+    readHostManagedSkillResult(args, sandRoot, ctx, externalSkillsDir) ??
     readHostUserSkillResult(args, sandRoot, ctx)
   );
 }

@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import { createRequire } from "node:module";
+import path from "node:path";
 
 import type {
   BasePromptExecutor as BasePromptExecutorType,
@@ -32,9 +34,182 @@ export interface OpenAIChatExecutorConfig {
   openaiApiKey: string;
   openaiModel: string;
   maxVisualSteps?: number;
+  promptOverridesFile?: string;
   onRequestId?: (requestId: string) => void;
   fetchImpl?: typeof fetch;
   extraHeaders?: Record<string, string>;
+}
+
+export interface PromptOverrideReplacement {
+  target: string;
+  replacement: string;
+}
+
+export interface PromptOverridesConfig {
+  baseSystemPromptFile: string | null;
+  appendSystemPrompt: string;
+  replacements: PromptOverrideReplacement[];
+}
+
+export const DEFAULT_CONTAINER_PROMPT_OVERRIDES_FILE = "/app/config/prompt-overrides.json";
+
+export const DEFAULT_PROMPT_OVERRIDES_CONFIG: Readonly<PromptOverridesConfig> = Object.freeze({
+  baseSystemPromptFile: null,
+  appendSystemPrompt: "",
+  replacements: [],
+});
+
+export function ensureDefaultPromptOverridesSeeded(targetFilePath: string): void {
+  const resolvedTarget = path.resolve(targetFilePath);
+  if (fs.existsSync(resolvedTarget)) {
+    return;
+  }
+  const parentDir = path.dirname(resolvedTarget);
+  fs.mkdirSync(parentDir, { recursive: true });
+  const tmpPath = `${resolvedTarget}.tmp.${process.pid}.${Date.now()}.${crypto
+    .randomBytes(4)
+    .toString("hex")}`;
+  const serialized = `${JSON.stringify(DEFAULT_PROMPT_OVERRIDES_CONFIG, null, 2)}\n`;
+  fs.writeFileSync(tmpPath, serialized, { encoding: "utf8", mode: 0o644 });
+  fs.renameSync(tmpPath, resolvedTarget);
+}
+
+export function resolveActivePromptOverridesFile(configuredFile?: string): string | undefined {
+  if (configuredFile === "") {
+    return undefined;
+  }
+  const primaryCandidate =
+    typeof configuredFile === "string" && configuredFile.trim().length > 0
+      ? path.resolve(configuredFile.trim())
+      : typeof process.env.PROMPT_OVERRIDES_FILE === "string" &&
+          process.env.PROMPT_OVERRIDES_FILE.trim().length > 0
+        ? path.resolve(process.env.PROMPT_OVERRIDES_FILE.trim())
+        : typeof process.env.DATA_DIR === "string" && process.env.DATA_DIR.trim().length > 0
+          ? path.join(path.resolve(process.env.DATA_DIR.trim()), "prompt-overrides.json")
+          : undefined;
+
+  if (primaryCandidate !== undefined && fs.existsSync(primaryCandidate)) {
+    return primaryCandidate;
+  }
+  if (fs.existsSync(DEFAULT_CONTAINER_PROMPT_OVERRIDES_FILE)) {
+    return DEFAULT_CONTAINER_PROMPT_OVERRIDES_FILE;
+  }
+  return undefined;
+}
+
+export function applyPromptOverridesToOpenAIRequest(
+  messages: OpenAIChatRequestMessage[],
+  tools: OpenAIChatFunctionToolWire[],
+  configuredOverridesFile?: string,
+): void {
+  const resolvedFile = resolveActivePromptOverridesFile(configuredOverridesFile);
+  if (!resolvedFile) {
+    return;
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = fs.readFileSync(resolvedFile, "utf8");
+    const json = JSON.parse(raw);
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return;
+    }
+    parsed = json as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const rawBaseFile =
+    typeof parsed.baseSystemPromptFile === "string" &&
+    parsed.baseSystemPromptFile.trim().length > 0
+      ? parsed.baseSystemPromptFile.trim()
+      : null;
+  const appendText =
+    typeof parsed.appendSystemPrompt === "string" ? parsed.appendSystemPrompt : "";
+  const validReplacements: PromptOverrideReplacement[] = Array.isArray(parsed.replacements)
+    ? parsed.replacements.filter(
+        (item): item is PromptOverrideReplacement =>
+          Boolean(
+            item &&
+              typeof item === "object" &&
+              typeof (item as PromptOverrideReplacement).target === "string" &&
+              (item as PromptOverrideReplacement).target.length > 0 &&
+              typeof (item as PromptOverrideReplacement).replacement === "string" &&
+              (item as PromptOverrideReplacement).target !==
+                (item as PromptOverrideReplacement).replacement,
+          ),
+      )
+    : [];
+
+  // Fast-path no-op: default empty config leaves messages & tools 100% byte-for-byte untouched.
+  if (rawBaseFile === null && appendText.length === 0 && validReplacements.length === 0) {
+    return;
+  }
+
+  if (rawBaseFile !== null) {
+    const baseFilePath = path.isAbsolute(rawBaseFile)
+      ? rawBaseFile
+      : path.resolve(path.dirname(resolvedFile), rawBaseFile);
+    try {
+      const baseContent = fs.readFileSync(baseFilePath, "utf8").replace(/\r\n/g, "\n");
+      const firstSysIdx = messages.findIndex((m) => m.role === "system");
+      if (firstSysIdx >= 0) {
+        messages[firstSysIdx] = { role: "system", content: baseContent };
+      } else {
+        messages.unshift({ role: "system", content: baseContent });
+      }
+    } catch {
+      // Ignore missing/unreadable baseSystemPromptFile so live turns remain resilient.
+    }
+  }
+
+  if (validReplacements.length > 0) {
+    for (let i = 0; i < messages.length; i++) {
+      const msg = messages[i]!;
+      if (msg.role !== "system") {
+        continue;
+      }
+      let nextContent = msg.content;
+      for (const rule of validReplacements) {
+        if (nextContent.includes(rule.target)) {
+          nextContent = nextContent.split(rule.target).join(rule.replacement);
+        }
+      }
+      if (nextContent !== msg.content) {
+        messages[i] = { role: "system", content: nextContent };
+      }
+    }
+
+    for (let j = 0; j < tools.length; j++) {
+      const tool = tools[j]!;
+      let nextDesc = tool.function.description;
+      for (const rule of validReplacements) {
+        if (nextDesc.includes(rule.target)) {
+          nextDesc = nextDesc.split(rule.target).join(rule.replacement);
+        }
+      }
+      if (nextDesc !== tool.function.description) {
+        tools[j] = {
+          ...tool,
+          function: {
+            ...tool.function,
+            description: nextDesc,
+          },
+        };
+      }
+    }
+  }
+
+  if (appendText.length > 0) {
+    const firstSysIdx = messages.findIndex((m) => m.role === "system");
+    if (firstSysIdx >= 0) {
+      const current = (messages[firstSysIdx] as { role: "system"; content: string }).content;
+      const sep =
+        current.length > 0 && !current.endsWith("\n") && !/^\s/.test(appendText) ? "\n" : "";
+      messages[firstSysIdx] = { role: "system", content: `${current}${sep}${appendText}` };
+    } else {
+      messages.unshift({ role: "system", content: appendText });
+    }
+  }
 }
 
 export interface OpenAIChatTextContentPart {
@@ -793,6 +968,11 @@ export class OpenAIChatPromptExecutor extends BasePromptExecutor {
       this.cfg.maxVisualSteps,
     );
     const openaiTools = convertToolsToOpenAI(tools);
+    applyPromptOverridesToOpenAIRequest(
+      openaiMessages,
+      openaiTools,
+      this.cfg.promptOverridesFile,
+    );
 
     let resolveResponse!: (value: SandPromptStreamResponse) => void;
     let rejectResponse!: (reason?: unknown) => void;

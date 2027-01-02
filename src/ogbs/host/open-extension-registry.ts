@@ -43,9 +43,11 @@ import {
   isOpenAIInferenceConfigured,
   resolveOpenHostSessionModelId,
 } from "../inference/open-host-inference.ts";
+import { ensureDefaultPromptOverridesSeeded } from "../inference/openai-chat-prompt-executor.ts";
 import {
   createInMemoryFileNotFoundReadResult,
   ensureBuiltinManagedSkillsMaterialized,
+  ensureDefaultDataManagedSkillsSeeded,
   readHostManagedOrUserSkillResult,
   readHostManagedSkillResult,
   readHostUserSkillResult,
@@ -538,9 +540,14 @@ async function buildOfflineNotFoundReadResult(
  * M1/M2 offline `forever-box` null stub implementing all 12+ `forever-box` & `.box` properties/methods
  * while still allowing `Read` of host-materialized Cursor-managed & user skills when sandbox is disabled.
  */
-export function createNullForeverBoxStub(config?: Pick<OpenGrokBotConfig, "cursorScratchDir">) {
+export function createNullForeverBoxStub(
+  config?: Pick<OpenGrokBotConfig, "cursorScratchDir" | "managedSkillsDir">,
+) {
   const scratchRoot = config?.cursorScratchDir
     ? path.resolve(config.cursorScratchDir)
+    : undefined;
+  const externalSkillsDir = config?.managedSkillsDir
+    ? path.resolve(config.managedSkillsDir)
     : undefined;
   const terminalsDir = scratchRoot
     ? path.join(scratchRoot, "terminals")
@@ -553,7 +560,12 @@ export function createNullForeverBoxStub(config?: Pick<OpenGrokBotConfig, "curso
       if (isRead) {
         return {
           async execute(execCtx: SandContext, args: any) {
-            const skillRes = await readHostManagedOrUserSkillResult(args, scratchRoot, execCtx);
+            const skillRes = await readHostManagedOrUserSkillResult(
+              args,
+              scratchRoot,
+              execCtx,
+              externalSkillsDir,
+            );
             if (skillRes !== undefined) {
               return skillRes;
             }
@@ -931,6 +943,9 @@ function buildOfflineStubDeclarations(
   options?: OpenHostExtensionOptions,
 ): Map<HostExtensionId, HostExtensionDeclaration> {
   const scratchDir = path.resolve(config.cursorScratchDir);
+  const externalSkillsDir = config.managedSkillsDir
+    ? path.resolve(config.managedSkillsDir)
+    : path.join(path.resolve(config.dataDir), "managed-skills");
   const agentsRootDir = path.join(scratchDir, "agents");
   const terminalsDir = path.join(scratchDir, "terminals");
   const localJwt = buildOfflineLocalJwt(scratchDir);
@@ -1212,7 +1227,7 @@ function buildOfflineStubDeclarations(
 
   // 7. managed-setup — materializes 1:1 official Cursor-managed builtin skills (`box-desktop`, etc.)
   register(HostExtensions.ManagedSetup, () => {
-    ensureBuiltinManagedSkillsMaterialized(scratchDir);
+    ensureBuiltinManagedSkillsMaterialized(scratchDir, externalSkillsDir);
     return {
       dispose: () => {},
       skillsCatalog: async () => [] as unknown[],
@@ -1221,7 +1236,7 @@ function buildOfflineStubDeclarations(
         if (trimmed.length === 0) {
           return false;
         }
-        const snapshot = ensureBuiltinManagedSkillsMaterialized(scratchDir);
+        const snapshot = ensureBuiltinManagedSkillsMaterialized(scratchDir, externalSkillsDir);
         return snapshot.skills.some((skill) => skill.id === trimmed);
       },
       resolveTeamRules: async () => [] as string[],
@@ -1604,6 +1619,7 @@ function prepareOfficialBoxRunner<T>(
   scratchDir: string,
   agentId?: string,
   host?: SandHostType,
+  externalSkillsDir?: string,
 ): T {
   const target = runner as any;
   if (target && typeof target === "object") {
@@ -1612,33 +1628,34 @@ function prepareOfficialBoxRunner<T>(
     target.skillReads = {
       ...prevReads,
       readManagedSkill: (args: { path?: string; [key: string]: unknown }) =>
-        readHostManagedSkillResult(args, scratchDir),
+        readHostManagedSkillResult(args, scratchDir, undefined, externalSkillsDir),
       readUserSkill: (args: { path?: string; [key: string]: unknown }) =>
         readHostUserSkillResult(args, scratchDir),
     };
   }
 
-  if (
-    target &&
-    typeof target.run === "function" &&
-    !target.__ogbsRunPrewarmWrapped &&
-    agentId &&
-    host
-  ) {
+  if (target && typeof target.run === "function" && !target.__ogbsRunPrewarmWrapped) {
     target.__ogbsRunPrewarmWrapped = true;
     const origRun = target.run;
     target.run = async function patchedRunnerRun(this: any, ...runArgs: any[]) {
       const runOpts = runArgs[1];
       if (runOpts?.prewarm !== true) {
         try {
-          const mcpExt = (host as any).requireHostExtensions?.()?.api?.(
-            HostExtensions.Mcp,
-          ) as any;
-          if (typeof mcpExt?.ensureAgentBoxReady === "function") {
-            await mcpExt.ensureAgentBoxReady(agentId);
-          }
+          ensureBuiltinManagedSkillsMaterialized(scratchDir, externalSkillsDir);
         } catch {
-          // Non-fatal: allow native turn flow to surface any box unavailability cleanly.
+          // Non-fatal: retain previously materialized cache if transient disk error occurs.
+        }
+        if (agentId && host) {
+          try {
+            const mcpExt = (host as any).requireHostExtensions?.()?.api?.(
+              HostExtensions.Mcp,
+            ) as any;
+            if (typeof mcpExt?.ensureAgentBoxReady === "function") {
+              await mcpExt.ensureAgentBoxReady(agentId);
+            }
+          } catch {
+            // Non-fatal: allow native turn flow to surface any box unavailability cleanly.
+          }
         }
       }
       return await origRun.apply(this, runArgs);
@@ -1652,6 +1669,7 @@ function wrapDefaultTurnExecutionProviderForBoxMcp(
   provider: TurnExecutionProvider,
   scratchDir: string,
   host?: SandHostType,
+  externalSkillsDir?: string,
 ): TurnExecutionProvider {
   const p = provider as TurnExecutionProvider & Record<string, any>;
   if (!p || p.__ogbsBoxMcpProviderWrapped) {
@@ -1670,6 +1688,7 @@ function wrapDefaultTurnExecutionProviderForBoxMcp(
         scratchDir,
         resolveSessionAgentId(session),
         host,
+        externalSkillsDir,
       ),
     createGroupMemberRunner: (session: any, hooks: any, opts?: any) =>
       prepareOfficialBoxRunner(
@@ -1677,6 +1696,7 @@ function wrapDefaultTurnExecutionProviderForBoxMcp(
         scratchDir,
         resolveSessionAgentId(session),
         host,
+        externalSkillsDir,
       ),
     ...(typeof p.canAskLocalToolPermission === "function"
       ? { canAskLocalToolPermission: (agentId: string) => p.canAskLocalToolPermission(agentId) }
@@ -2478,12 +2498,24 @@ export async function bootOpenSandHost(
   options?: OpenHostExtensionOptions,
 ): Promise<BootedOpenSandHost> {
   const scratchDir = path.resolve(config.cursorScratchDir);
+  const externalSkillsDir = config.managedSkillsDir
+    ? path.resolve(config.managedSkillsDir)
+    : path.join(path.resolve(config.dataDir), "managed-skills");
+  const promptOverridesPath = config.promptOverridesFile
+    ? path.resolve(config.promptOverridesFile)
+    : path.join(path.resolve(config.dataDir), "prompt-overrides.json");
   fs.mkdirSync(scratchDir, { recursive: true });
   fs.mkdirSync(path.join(scratchDir, "agents"), { recursive: true });
   fs.mkdirSync(path.join(scratchDir, "tmp"), { recursive: true });
   fs.mkdirSync(path.join(scratchDir, "terminals"), { recursive: true });
   fs.mkdirSync(path.join(scratchDir, "sandbox-policies"), { recursive: true });
-  ensureBuiltinManagedSkillsMaterialized(scratchDir);
+  if (!config.managedSkillsDirExplicit) {
+    ensureDefaultDataManagedSkillsSeeded(externalSkillsDir);
+  }
+  if (!config.promptOverridesFileExplicit) {
+    ensureDefaultPromptOverridesSeeded(promptOverridesPath);
+  }
+  ensureBuiltinManagedSkillsMaterialized(scratchDir, externalSkillsDir);
 
   // Snapshot process.env keys that `e4c9fc7`'s `getSandRootDir()` & `getSandboxPolicyDirectory()` read directly.
   const prevEnv = {
@@ -2576,6 +2608,7 @@ export async function bootOpenSandHost(
         defaultProvider,
         scratchDir,
         targetHost,
+        externalSkillsDir,
       ),
       supervisor: acpSupervisor,
       mcpBridge: internalMcpBridge,
@@ -2620,6 +2653,7 @@ export async function bootOpenSandHost(
         fallbackExec,
         scratchDir,
         sandHost,
+        externalSkillsDir,
       ),
       supervisor: acpSupervisor,
       mcpBridge: internalMcpBridge,

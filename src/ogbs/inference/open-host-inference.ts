@@ -773,6 +773,7 @@ export function createOpenHostInference(
               openaiApiKey: config.openaiApiKey,
               openaiModel: modelId,
               maxVisualSteps: config.maxVisualSteps,
+              promptOverridesFile: config.promptOverridesFile,
               onRequestId,
               fetchImpl: options?.fetchImpl,
               extraHeaders: options?.extraHeaders,

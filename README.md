@@ -52,7 +52,7 @@ On startup, `/usr/local/bin/ogbs-entrypoint.sh` resolves `/app/src/ported/e4c9fc
    SAND_GATEWAY_TOKEN="<your-gateway-token>" \
    docker compose -f docker-compose.example.yml up -d --build
    ```
-   - **Mode 2 (Default in `docker-compose.example.yml`):** Mounts host-extracted `./src/ported:/app/src/ported:ro` read-only.
+   - **Mode 2 (Default in `docker-compose.example.yml`):** Mounts host-extracted `./src/ported:/app/src/ported:ro` read-only, along with `./config/managed-skills:/app/config/managed-skills:ro` (all 19 official `SKILL.md` files, 100% unmodified out of the box) and `./config/prompt-overrides.json:/app/config/prompt-overrides.json:ro` (default no-op overrides). Editing any mounted `SKILL.md` or `prompt-overrides.json` on the host takes effect live on the next `Read` / `/v1/chat/completions` turn without restarting the container or triggering `:ro` `EBUSY` writes.
    - **Mode 1 (Automatic Startup Extraction / Single-Volume Cache):** Instead of mounting `./src/ported`, either pre-seed `/data/ported-cache` inside `ogbs-data`, or mount an official `sand-host` directory read-only (`-v /path/to/sand-host:/opt/sand/sand-host:ro -e E4C9FC7_SOURCE_DIR=/opt/sand/sand-host`).
 
 3. Verify control-plane health:
@@ -258,7 +258,7 @@ fly machine restart -a ogbs-svc
 curl -fsSL https://ogbs-svc.fly.dev/healthz
 ```
 
-Once `/data/ported-cache/e4c9fc7-core.cjs` resides on the `ogbs_data` volume, every subsequent `fly deploy -c fly.svc.toml` automatically hydrates `/app/src/ported` from `/data/ported-cache` on boot with zero manual steps.
+Once `/data/ported-cache/e4c9fc7-core.cjs` resides on the `ogbs_data` volume, every subsequent `fly deploy -c fly.svc.toml` automatically hydrates `/app/src/ported` from `/data/ported-cache` on boot with zero manual steps. In single-volume mode (when `MANAGED_SKILLS_DIR` and `PROMPT_OVERRIDES_FILE` are not explicitly set), first boot also automatically seeds all 19 unmodified official `<id>/SKILL.md` files into `/data/managed-skills/` and a default no-op `/data/prompt-overrides.json` (existing files on `/data` are never overwritten across restarts or deploys, so live edits via `fly ssh console` persist and take effect immediately without restarting).
 
 ---
 
@@ -324,7 +324,9 @@ SAND_DISABLE_ANALYTICS=1 \
 | `LISTEN_HOST` | `127.0.0.1` (`0.0.0.0` in Docker) | Bind address for the HTTP/ConnectRPC edge server. |
 | `LISTEN_PORT` | `8443` | Northbound HTTP/WebSocket listen port (`0` selects an ephemeral port). |
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:${LISTEN_PORT}` | External base URL embedded in PKCE redirects, presigned blob URLs, and VNC proxy links. |
-| `DATA_DIR` | `./data` (`/data` in Docker) | Durable control-plane directory (`auth.db`, `transcript-ledger.db`, `fts-search.db`, `routines-automations.db`, `blobs/`, `cursor-scratch/`, and optional `ported-cache/`). |
+| `DATA_DIR` | `./data` (`/data` in Docker) | Durable control-plane directory (`auth.db`, `transcript-ledger.db`, `fts-search.db`, `routines-automations.db`, `blobs/`, `cursor-scratch/`, `managed-skills/`, `prompt-overrides.json`, and optional `ported-cache/`). |
+| `MANAGED_SKILLS_DIR` | `${DATA_DIR}/managed-skills` (`/app/config/managed-skills` in Compose) | Directory containing `<id>/SKILL.md` managed skills. Read-only safe when explicitly set (`:ro` bind-mount); when unset, missing builtin skills are auto-seeded once into `${DATA_DIR}/managed-skills` without overwriting user edits. |
+| `PROMPT_OVERRIDES_FILE` | `${DATA_DIR}/prompt-overrides.json` (`/app/config/prompt-overrides.json` in Compose) | JSON file (`baseSystemPromptFile`, `appendSystemPrompt`, `replacements`) evaluated live per `/v1/chat/completions` turn; default empty values perform 0 modifications to system prompts or tool descriptions. |
 | `ADMIN_LOGIN_PASSWORD` | `admin` | Password required by Mode A PKCE `/loginDeepControl`. Always set explicitly on non-loopback deployments. |
 | `JWT_SECRET` | Auto-generated in `${DATA_DIR}/.jwt-secret.key` | HMAC-SHA256 signing secret for access tokens, presigned blob URLs, VNC tokens, and FTS5 pagination cursors. |
 | `OIDC_JWKS_MODE` | `false` | Enables Mode B RS256 OIDC discovery & `/.well-known/jwks.json` endpoints. |

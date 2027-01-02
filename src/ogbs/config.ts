@@ -25,6 +25,10 @@ export interface OpenGrokBotConfig {
   publicBaseUrl: string;
   dataDir: string;
   cursorScratchDir: string;
+  managedSkillsDir: string;
+  managedSkillsDirExplicit: boolean;
+  promptOverridesFile: string;
+  promptOverridesFileExplicit: boolean;
   adminLoginPassword: string;
   jwtSecret: string;
   oidcJwksMode: boolean;
@@ -62,6 +66,18 @@ export function loadOpenGrokBotConfig(env: NodeJS.ProcessEnv = process.env): Ope
   const publicBaseUrl = (env.PUBLIC_BASE_URL?.trim() || `http://127.0.0.1:${listenPort || 8443}`).replace(/\/+$/, "");
   const dataDir = path.resolve(env.DATA_DIR?.trim() || path.join(process.cwd(), "data"));
   const cursorScratchDir = path.join(dataDir, "cursor-scratch");
+  const rawManagedSkillsDir = env.MANAGED_SKILLS_DIR?.trim();
+  const managedSkillsDirExplicit = Boolean(rawManagedSkillsDir && rawManagedSkillsDir.length > 0);
+  const managedSkillsDir = managedSkillsDirExplicit
+    ? path.resolve(rawManagedSkillsDir!)
+    : path.join(dataDir, "managed-skills");
+  const rawPromptOverridesFile = env.PROMPT_OVERRIDES_FILE?.trim();
+  const promptOverridesFileExplicit = Boolean(
+    rawPromptOverridesFile && rawPromptOverridesFile.length > 0,
+  );
+  const promptOverridesFile = promptOverridesFileExplicit
+    ? path.resolve(rawPromptOverridesFile!)
+    : path.join(dataDir, "prompt-overrides.json");
   const hasExplicitAdminPassword = Boolean(env.ADMIN_LOGIN_PASSWORD?.trim());
   const adminLoginPassword = env.ADMIN_LOGIN_PASSWORD?.trim() || "admin";
   const isLoopbackBind =
@@ -114,6 +130,10 @@ export function loadOpenGrokBotConfig(env: NodeJS.ProcessEnv = process.env): Ope
     publicBaseUrl,
     dataDir,
     cursorScratchDir,
+    managedSkillsDir,
+    managedSkillsDirExplicit,
+    promptOverridesFile,
+    promptOverridesFileExplicit,
     adminLoginPassword,
     jwtSecret,
     oidcJwksMode,
